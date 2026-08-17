@@ -2,7 +2,7 @@
 #include "imgui_impl_opengl3.h"
 
 #if defined( CINDER_MSW )
-#include "imgui/imgui_impl_dx12.h"
+#include "imgui_impl_dx12.h"
 #include "cinder/app/RendererD3d12.h"
 #include <d3d12.h>
 #endif

@@ -30,7 +30,11 @@
 
 // ImGui - uses CinderImGui for input handling, imgui_impl_dx12 for rendering
 #include "cinder/CinderImGui.h"
-#include "imgui/imgui_impl_dx12.h"
+#if ! defined( CINDER_IMGUI_EXTERNAL )
+	#include "imgui/imgui_impl_dx12.h"
+#else
+	#include "imgui_impl_dx12.h"
+#endif
 
 using namespace ci;
 using namespace ci::app;
