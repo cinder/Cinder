@@ -57,6 +57,9 @@
     <ClCompile Include="..\src\CameraTest.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\GeomTangentsTest.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\signals\SignalsTest.cpp">
       <Filter>Source Files\signals</Filter>
     </ClCompile>

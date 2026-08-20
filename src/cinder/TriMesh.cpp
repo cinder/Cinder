@@ -781,19 +781,23 @@ bool TriMesh::recalculateNormals( bool smooth, bool weighted )
 
 bool TriMesh::recalculateTangents()
 {
-	// requires valid 2D texture coords and 3D normals
-	if( mTexCoords0.empty() || mTexCoords0Dims != 2 )
+	// Requires 3D positions, 3D normals, and 2D texture coordinates matching the vertex count.
+	if( mPositions.empty() || mPositionsDims != 3 )
 		return false;
 
-	if( ! hasNormals() )
+	const size_t numVertices = getNumVertices();
+	if( ! hasNormals() || mNormals.size() < numVertices )
+		return false;
+
+	if( mTexCoords0.empty() || mTexCoords0Dims != 2 || mTexCoords0.size() / 2 < numVertices )
 		return false;
 
 	mTangents.clear();
 
 	const vec3 *positions = reinterpret_cast<const vec3*>( mPositions.data() );
-	const vec3 *normals = reinterpret_cast<const vec3*>( mNormals.data() );
+	const vec3 *normals = mNormals.data();
 	const vec2 *texCoords = reinterpret_cast<const vec2*>( mTexCoords0.data() );
-	geom::calculateTangents( mIndices.size(), mIndices.data(), mPositions.size() / 3, positions, normals, texCoords, &mTangents, nullptr );
+	geom::calculateTangents( mIndices.size(), mIndices.data(), numVertices, positions, normals, texCoords, &mTangents, nullptr );
 
 	mTangentsDims = 3;
 
@@ -802,16 +806,36 @@ bool TriMesh::recalculateTangents()
 
 bool TriMesh::recalculateBitangents()
 {
-	// requires valid 3D tangents and normals
-	if( ! ( hasTangents() || recalculateTangents() ) )
+	if( ! hasNormals() )
 		return false;
 
-	mBitangents.assign( mNormals.size(), vec3() );
+	const size_t numVertices = getNumVertices();
+	if( numVertices == 0 || mNormals.size() < numVertices )
+		return false;
 
-	size_t n = getNumVertices();
-	for( size_t i = 0; i < n; ++i )
-		mBitangents[i] = normalize( cross( mNormals[i], mTangents[i] ) );
+	const bool has3dPositions = ! mPositions.empty() && mPositionsDims == 3;
+	const bool has2dTexCoords = ! mTexCoords0.empty() && mTexCoords0Dims == 2 && mTexCoords0.size() / 2 >= numVertices;
+	const bool hasValidTangents = hasTangents() && mTangents.size() >= numVertices;
 
+	if( has3dPositions && has2dTexCoords ) {
+		const vec3 *positions = reinterpret_cast<const vec3*>( mPositions.data() );
+		const vec2 *texCoords = reinterpret_cast<const vec2*>( mTexCoords0.data() );
+		if( hasValidTangents ) {
+			geom::calculateBitangents( mIndices.size(), mIndices.data(), numVertices, positions, mNormals.data(), mTangents.data(), texCoords, &mBitangents );
+		}
+		else {
+			geom::calculateTangents( mIndices.size(), mIndices.data(), numVertices, positions, mNormals.data(), texCoords, &mTangents, &mBitangents );
+			mTangentsDims = 3;
+		}
+		mBitangentsDims = 3;
+		return true;
+	}
+
+	// Without 3D positions and 2D UVs, UV handedness cannot be recovered; preserve legacy right-handed cross(N, T) when tangents are already present.
+	if( ! hasValidTangents )
+		return false;
+
+	geom::calculateBitangents( 0, nullptr, numVertices, nullptr, mNormals.data(), mTangents.data(), static_cast<const vec2*>( nullptr ), &mBitangents );
 	mBitangentsDims = 3;
 
 	return true;
