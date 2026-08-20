@@ -338,9 +338,9 @@ class CI_API TriMesh : public geom::Source {
 		nor will it affect texture mapping. If \a weighted is TRUE, larger polygons contribute more to
 		the calculated normal. Renormalization requires 3D vertices. */
 	bool		recalculateNormals( bool smooth = false, bool weighted = false );
-	//! Adds or replaces tangents by calculating them from the normals and texture coordinates. Requires 3D normals and 2D texture coordinates.
+	//! Adds or replaces tangents by calculating them from the positions, normals, and texture coordinates. Requires 3D positions, 3D normals, and 2D texture coordinates.
 	bool		recalculateTangents();
-	//! Adds or replaces bitangents by calculating them from the normals and tangents. Requires 3D normals and tangents.
+	//! Adds or replaces bitangents from the normals and tangents (calculating tangents when absent). When 3D positions and 2D texture coordinates are present, bitangents follow the UV +v handedness; otherwise falls back to normalized cross(normal, tangent).
 	bool		recalculateBitangents();
 
 	/*! Subdivide each triangle of the TriMesh into \a division times division triangles. Division less than 2 leaves the mesh unaltered.
