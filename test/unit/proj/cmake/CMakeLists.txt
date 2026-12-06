@@ -29,10 +29,11 @@ set( SOURCES
 	${UNIT_DIR}/src/signals/SignalsTest.cpp
 )
 
-# Windows-specific tests for COM smart pointer
+# Windows-specific tests for COM smart pointer and audio MSW utilities
 if( MSVC OR WIN32 )
 	list( APPEND SOURCES
 		${UNIT_DIR}/src/ComPtrTest.cpp
+		${UNIT_DIR}/src/audio/MswUtilUnit.cpp
 	)
 endif()
 

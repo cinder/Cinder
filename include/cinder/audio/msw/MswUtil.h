@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include "cinder/Export.h"
 #include "cinder/audio/SampleType.h"
 
 #include <Objidl.h>
@@ -36,19 +37,23 @@ namespace cinder { namespace audio { namespace msw {
 
 //! Constructs and returns an appropriate WAVEFORMATEXTENSIBLE for the given parameters. Always interleaved.
 //! If \t bitPerSample is non-zero then it will be used for the WAVEFORMATEX's wBitsPerSample property, which may be larger than wValidBitsPerSample for alignment purposes.
-//! If \t useExtensible is true, sets the wFormatTag to WAVE_FORMAT_EXTENSIBLE, otherwise to WAVE_FORMAT_PCM
-::WAVEFORMATEXTENSIBLE makeWaveFormat( SampleType sampleType, size_t sampleRate, size_t numChannels, size_t bitsPerSample = 0, bool useExtensible = true );
-//! Copies \t source format to \t dest. If source.wFormatTag == WAVE_FORMAT_EXTENSIBLE, copies a WAVEFORMATEXTENSIBLE, otherwise copies a WAVEFORMATEX.
-void copyWaveFormat( const ::WAVEFORMATEX &source, ::WAVEFORMATEX *dest );
+//! If \t useExtensible is true, sets the wFormatTag to WAVE_FORMAT_EXTENSIBLE, otherwise to WAVE_FORMAT_IEEE_FLOAT (for FLOAT_32) or WAVE_FORMAT_PCM.
+CI_API ::WAVEFORMATEXTENSIBLE makeWaveFormat( SampleType sampleType, size_t sampleRate, size_t numChannels, size_t bitsPerSample = 0, bool useExtensible = true );
+//! Copies \t source format to \t dest. Copies sizeof(WAVEFORMATEX) plus up to source.cbSize extra bytes when source.wFormatTag == WAVE_FORMAT_EXTENSIBLE, clamping dest->cbSize to the copied extension size.
+CI_API void copyWaveFormat( const ::WAVEFORMATEX &source, ::WAVEFORMATEX *dest );
 //! Prints a WAVEFORMATEX or WAVEFORMATEXTENSIBLE to string and returns it
-std::string	waveFormatToString( const ::WAVEFORMATEX &wfx );
+CI_API std::string	waveFormatToString( const ::WAVEFORMATEX &wfx );
 //! Prints a WAVEFORMATEXTENSIBLE to string and returns it
-std::string	waveFormatToString( const ::WAVEFORMATEXTENSIBLE &wfx );
+CI_API std::string	waveFormatToString( const ::WAVEFORMATEXTENSIBLE &wfx );
 //! Converts frames to 100-nanoseconds
-::REFERENCE_TIME framesToHundredNanoSeconds( size_t frames, size_t sampleRate );
+CI_API ::REFERENCE_TIME framesToHundredNanoSeconds( size_t frames, size_t sampleRate );
 //! Converts 100-nanoseconds to frames
-size_t hundredNanoSecondsToFrames( ::REFERENCE_TIME refTime, size_t sampleRate );
+CI_API size_t hundredNanoSecondsToFrames( ::REFERENCE_TIME refTime, size_t sampleRate );
+//! Converts seconds to 100-nanoseconds
+CI_API ::REFERENCE_TIME secondsToHundredNanoSeconds( double seconds );
+//! Converts 100-nanoseconds to seconds
+CI_API double hundredNanoSecondsToSeconds( ::REFERENCE_TIME refTime );
 //! Returns a string representation of \c hr
-const char* hresultToString( ::HRESULT hr );
+CI_API const char* hresultToString( ::HRESULT hr );
 
 } } } // namespace cinder::audio::msw
