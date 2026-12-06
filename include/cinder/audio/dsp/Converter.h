@@ -116,7 +116,7 @@ void convertInt24ToFloat( const char *sourceArray, FloatT *destArray, size_t len
 	const FloatT floatNormalizer = (FloatT)1 / (FloatT)8388607;
 
 	for( size_t i = 0; i < length; i++ ) {
-		int32_t sample = (int32_t)( ( (int32_t)sourceArray[2] ) << 16 ) | ( ( (int32_t)(uint8_t)sourceArray[1] ) << 8 ) | ( (int32_t)(uint8_t)sourceArray[0] );
+		int32_t sample = ( (int32_t)(int8_t)sourceArray[2] * 65536 ) | ( ( (int32_t)(uint8_t)sourceArray[1] ) << 8 ) | ( (int32_t)(uint8_t)sourceArray[0] );
 		destArray[i] = (FloatT)sample * floatNormalizer;
 		sourceArray += 3;
 	}
@@ -129,7 +129,9 @@ void convertFloatToInt24( const FloatT *sourceArray, char *destArray, size_t len
 	const FloatT intNormalizer = 8388607;
 
 	for( size_t i = 0; i < length; i++ ) {
-		int32_t sample = int32_t( sourceArray[i] * intNormalizer );
+		FloatT val = sourceArray[i];
+		FloatT clamped = ( val >= (FloatT)-1 ) ? ( ( val <= (FloatT)1 ) ? val : (FloatT)1 ) : ( ( val < (FloatT)-1 ) ? (FloatT)-1 : (FloatT)0 );
+		int32_t sample = int32_t( clamped * intNormalizer );
 		*(destArray++) = (char)( sample & 255 );
 		*(destArray++) = (char)( ( sample >> 8 ) & 255 );
 		*(destArray++) = (char)( ( sample >> 16 ) & 255 );
@@ -196,6 +198,29 @@ void deinterleave( const int16_t *interleavedInt16SourceArray, FloatT *nonInterl
 	}
 }
 
+//! Interleaves \a numCopyFrames of \a nonInterleavedFloatSourceArray and converts from floating point to 24-bit int precision,
+//! placing the result in \a interleavedInt24DestArray. \a numFramesPerChannel and \a numChannels describe the layout of the non-interleaved array.
+template<typename FloatT>
+void interleaveFloatToInt24( const FloatT *nonInterleavedFloatSourceArray, char *interleavedInt24DestArray, size_t numFramesPerChannel, size_t numChannels, size_t numCopyFrames )
+{
+	const FloatT intNormalizer = 8388607;
+
+	for( size_t ch = 0; ch < numChannels; ch++ ) {
+		size_t x = ch;
+		const FloatT *sourceChannel = &nonInterleavedFloatSourceArray[ch * numFramesPerChannel];
+		for( size_t i = 0; i < numCopyFrames; i++ ) {
+			FloatT val = sourceChannel[i];
+			FloatT clamped = ( val >= (FloatT)-1 ) ? ( ( val <= (FloatT)1 ) ? val : (FloatT)1 ) : ( ( val < (FloatT)-1 ) ? (FloatT)-1 : (FloatT)0 );
+			int32_t sample = int32_t( clamped * intNormalizer );
+			char *dst = interleavedInt24DestArray + x * 3;
+			dst[0] = (char)( sample & 255 );
+			dst[1] = (char)( ( sample >> 8 ) & 255 );
+			dst[2] = (char)( ( sample >> 16 ) & 255 );
+			x += numChannels;
+		}
+	}
+}
+
 //! De-interleaves \a numCopyFrames of \a interleavedInt24SourceArray and converts from 24-bit int to floating point precision at the same time, placing the result in \a nonInterleavedFloatDestArray. \a numFramesPerChannel and \a numChannels describe the layout of the non-interleaved array.
 template<typename FloatT>
 void deinterleaveInt24ToFloat( const char *interleavedInt24SourceArray, FloatT *nonInterleavedFloatDestArray, size_t numFramesPerChannel, size_t numChannels, size_t numCopyFrames )
@@ -206,7 +231,8 @@ void deinterleaveInt24ToFloat( const char *interleavedInt24SourceArray, FloatT *
 		size_t x = ch;
 		FloatT *destChannel = &nonInterleavedFloatDestArray[ch * numFramesPerChannel];
 		for( size_t i = 0; i < numCopyFrames; i++ ) {
-			int32_t sample = (int32_t)( ( (int32_t)interleavedInt24SourceArray[2] ) << 16 ) | ( ( (int32_t)(uint8_t)interleavedInt24SourceArray[1] ) << 8 ) | ( (int32_t)(uint8_t)interleavedInt24SourceArray[0] );
+			const char *src = interleavedInt24SourceArray + x * 3;
+			int32_t sample = ( (int32_t)(int8_t)src[2] * 65536 ) | ( ( (int32_t)(uint8_t)src[1] ) << 8 ) | ( (int32_t)(uint8_t)src[0] );
 			destChannel[i] = (FloatT)sample * floatNormalizer;
 			x += numChannels;
 		}
