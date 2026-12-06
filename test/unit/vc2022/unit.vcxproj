@@ -513,6 +513,7 @@ xcopy /y "..\..\..\lib\msw\x86\d3dcompiler_46.dll" "$(OutDir)"</Command>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\src\audio\BufferUnit.cpp" />
+    <ClCompile Include="..\src\audio\ContextUnit.cpp" />
     <ClCompile Include="..\src\audio\FftUnit.cpp" />
     <ClCompile Include="..\src\audio\MswUtilUnit.cpp" />
     <ClCompile Include="..\src\audio\RingBufferUnit.cpp" />

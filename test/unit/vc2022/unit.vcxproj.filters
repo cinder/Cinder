@@ -54,6 +54,9 @@
     <ClCompile Include="..\src\audio\BufferUnit.cpp">
       <Filter>Source Files\audio</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\audio\ContextUnit.cpp">
+      <Filter>Source Files\audio</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\audio\FftUnit.cpp">
       <Filter>Source Files\audio</Filter>
     </ClCompile>
