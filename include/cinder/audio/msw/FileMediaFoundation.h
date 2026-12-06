@@ -37,7 +37,7 @@ struct IMFByteStream;
 
 namespace cinder { namespace audio { namespace msw {
 
-class SourceFileMediaFoundation : public SourceFile {
+class CI_API SourceFileMediaFoundation : public SourceFile {
   public:
 	SourceFileMediaFoundation();
 	SourceFileMediaFoundation( const DataSourceRef &dataSource, size_t sampleRate );
@@ -70,15 +70,16 @@ class SourceFileMediaFoundation : public SourceFile {
 	bool				mCanSeek;
 	size_t				mReadBufferPos;
 	size_t				mFramesRemainingInReadBuffer;
+	size_t				mSeekTargetFrame = 0;
+	bool				mPendingSeekTrim = false;
 
 	BufferDynamic				mReadBuffer;			// used to marshal the number of samples read to the number requested, conversions
-	BufferDynamicInterleaved	mBitConverterBuffer;	// only used when bit conversion and de-interleaving are done in separate steps (ex. 24-bit stereo).
 };
 
 //! \brief TargetFile implementation using Microsoft's Media Foundation Framework.
 //!
 //! Currently can encode WAV in 16-bit signed or 32-bit floating point samples (file extension is ignored).
-class TargetFileMediaFoundation : public TargetFile {
+class CI_API TargetFileMediaFoundation : public TargetFile {
   public:
 	TargetFileMediaFoundation( const DataTargetRef &dataTarget, size_t sampleRate, size_t numChannels, SampleType sampleType, const std::string &extension );
 	virtual ~TargetFileMediaFoundation();
@@ -90,15 +91,15 @@ class TargetFileMediaFoundation : public TargetFile {
 
 	  DWORD						mStreamIndex;
 	  size_t					mSampleSize;
-	  BufferDynamicInterleaved	mBitConverterBuffer;	// only used when bit conversion and interleaving are done in separate steps (ex. 24-bit stereo).
-	  bool						mSamplesWritten = false;
+	  uint64_t					mNumFramesWritten = 0;
 };
 
-class MediaFoundationInitializer {
+class CI_API MediaFoundationInitializer {
   public:
 	//! Called automatically whenever a SourceFileMediaFoundation is constructed.
 	static void		initMediaFoundation();
 	//! This function is not called automatically, but users may if they wish to free up memory used by Media Foundation.
+	//! \note Callers must ensure no SourceFileMediaFoundation or TargetFileMediaFoundation instances remain active before calling.
 	static void		shutdownMediaFoundation();
 
   private:
