@@ -66,6 +66,22 @@ struct DeviceManagerWasapi::Impl : public ::IMMNotificationClient {
 
 namespace {
 
+struct ScopedPropVariant {
+	::PROPVARIANT value;
+
+	ScopedPropVariant()
+	{
+		::PropVariantInit( &value );
+	}
+	~ScopedPropVariant()
+	{
+		::PropVariantClear( &value );
+	}
+
+	ScopedPropVariant( const ScopedPropVariant & ) = delete;
+	ScopedPropVariant& operator=( const ScopedPropVariant & ) = delete;
+};
+
 const char*	deviceStateToStr( DWORD state )
 {
 	switch( state ) {
@@ -113,67 +129,72 @@ DeviceManagerWasapi::DeviceManagerWasapi()
 {
 	ci::msw::initializeCom();
 
-	::IMMDeviceEnumerator *enumerator;
-	HRESULT hr = ::CoCreateInstance( __uuidof(::MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(::IMMDeviceEnumerator), (void**)&enumerator );
-	CI_ASSERT( hr == S_OK );
+	::IMMDeviceEnumerator *enumerator = nullptr;
+	HRESULT hr = ::CoCreateInstance( __uuidof( ::MMDeviceEnumerator ), NULL, CLSCTX_ALL, __uuidof( ::IMMDeviceEnumerator ), (void**)&enumerator );
+	if( FAILED( hr ) || ! enumerator ) {
+		CI_LOG_E( "Failed to create IMMDeviceEnumerator: " << hresultToString( hr ) );
+		return;
+	}
 	mImpl->mIMMDeviceEnumerator = ci::msw::makeComUnique( enumerator );	// TODO: use throughout
 
-	mImpl->mIMMDeviceEnumerator->RegisterEndpointNotificationCallback( mImpl.get() );
+	hr = mImpl->mIMMDeviceEnumerator->RegisterEndpointNotificationCallback( mImpl.get() );
+	if( FAILED( hr ) )
+		CI_LOG_W( "Failed to register endpoint notification callback: " << hresultToString( hr ) );
 }
 
 DeviceManagerWasapi::~DeviceManagerWasapi()
 {
-	mImpl->mIMMDeviceEnumerator->UnregisterEndpointNotificationCallback( mImpl.get() );
+	if( mImpl && mImpl->mIMMDeviceEnumerator )
+		mImpl->mIMMDeviceEnumerator->UnregisterEndpointNotificationCallback( mImpl.get() );
 }
 
 DeviceRef DeviceManagerWasapi::getDefaultOutput()
 {
-	::IMMDeviceEnumerator *enumerator;
-	HRESULT hr = ::CoCreateInstance( __uuidof(::MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(::IMMDeviceEnumerator), (void**)&enumerator );
-	CI_ASSERT( hr == S_OK );
+	::IMMDeviceEnumerator *enumerator = nullptr;
+	HRESULT hr = ::CoCreateInstance( __uuidof( ::MMDeviceEnumerator ), NULL, CLSCTX_ALL, __uuidof( ::IMMDeviceEnumerator ), (void**)&enumerator );
+	if( FAILED( hr ) || ! enumerator )
+		return nullptr;
 	auto enumeratorPtr = ci::msw::makeComUnique( enumerator );
 
-	::IMMDevice *device;
+	::IMMDevice *device = nullptr;
 	hr = enumerator->GetDefaultAudioEndpoint( eRender, eConsole, &device );
-	if( hr == E_NOTFOUND ) {
+	if( FAILED( hr ) || ! device )
 		return nullptr; // no device available
-	}
-	CI_ASSERT( hr == S_OK );
 
 	auto devicePtr = ci::msw::makeComUnique( device );
 
-	::LPWSTR idStr;
-	device->GetId( &idStr );
-	CI_ASSERT( idStr );
+	::LPWSTR idStrRaw = nullptr;
+	hr = device->GetId( &idStrRaw );
+	if( FAILED( hr ) || ! idStrRaw )
+		return nullptr;
+	unique_ptr<WCHAR, decltype( &::CoTaskMemFree )> idStr( idStrRaw, &::CoTaskMemFree );
 
-	string key( ci::msw::toUtf8String( idStr ) );
-	::CoTaskMemFree( idStr );
+	string key( ci::msw::toUtf8String( idStr.get() ) );
 	return findDeviceByKey( key );
 }
 
 DeviceRef DeviceManagerWasapi::getDefaultInput()
 {
-	::IMMDeviceEnumerator *enumerator;
-	HRESULT hr = ::CoCreateInstance( __uuidof(::MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(::IMMDeviceEnumerator), (void**)&enumerator );
-	CI_ASSERT( hr == S_OK );
+	::IMMDeviceEnumerator *enumerator = nullptr;
+	HRESULT hr = ::CoCreateInstance( __uuidof( ::MMDeviceEnumerator ), NULL, CLSCTX_ALL, __uuidof( ::IMMDeviceEnumerator ), (void**)&enumerator );
+	if( FAILED( hr ) || ! enumerator )
+		return nullptr;
 	auto enumeratorPtr = ci::msw::makeComUnique( enumerator );
 
-	::IMMDevice *device;
+	::IMMDevice *device = nullptr;
 	hr = enumerator->GetDefaultAudioEndpoint( eCapture, eConsole, &device );
-	if( hr == E_NOTFOUND ) {
+	if( FAILED( hr ) || ! device )
 		return nullptr; // no device available
-	}
-	CI_ASSERT( hr == S_OK );
 
 	auto devicePtr = ci::msw::makeComUnique( device );
 
-	::LPWSTR idStr;
-	device->GetId( &idStr );
-	CI_ASSERT( idStr );
+	::LPWSTR idStrRaw = nullptr;
+	hr = device->GetId( &idStrRaw );
+	if( FAILED( hr ) || ! idStrRaw )
+		return nullptr;
+	unique_ptr<WCHAR, decltype( &::CoTaskMemFree )> idStr( idStrRaw, &::CoTaskMemFree );
 
-	string key( ci::msw::toUtf8String( idStr ) );
-	::CoTaskMemFree( idStr );
-
+	string key( ci::msw::toUtf8String( idStr.get() ) );
 	return findDeviceByKey( key );
 }
 
@@ -242,17 +263,19 @@ void DeviceManagerWasapi::setFramesPerBlock( const DeviceRef &device, size_t fra
 
 shared_ptr<::IMMDevice> DeviceManagerWasapi::getIMMDevice( const DeviceRef &device )
 {
-	::IMMDeviceEnumerator *enumerator;
-	HRESULT hr = ::CoCreateInstance( __uuidof(::MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(::IMMDeviceEnumerator), (void**)&enumerator );
-	CI_ASSERT( hr == S_OK );
+	::IMMDeviceEnumerator *enumerator = nullptr;
+	HRESULT hr = ::CoCreateInstance( __uuidof( ::MMDeviceEnumerator ), NULL, CLSCTX_ALL, __uuidof( ::IMMDeviceEnumerator ), (void**)&enumerator );
+	if( FAILED( hr ) || ! enumerator )
+		return nullptr;
 	auto enumeratorPtr = ci::msw::makeComUnique( enumerator );
 
-	::IMMDevice *deviceImm;
+	::IMMDevice *deviceImm = nullptr;
 	const wstring &endpointId = getDeviceInfo( device ).mEndpointId;
 	hr = enumerator->GetDevice( endpointId.c_str(), &deviceImm );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) || ! deviceImm )
+		return nullptr;
 
-	return 	ci::msw::makeComShared( deviceImm );
+	return ci::msw::makeComShared( deviceImm );
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -266,6 +289,7 @@ DeviceManagerWasapi::DeviceInfo& DeviceManagerWasapi::getDeviceInfo( const Devic
 
 void DeviceManagerWasapi::rebuildDeviceInfoSet()
 {
+	mDevices.clear();
 	mDeviceInfoSet.clear();
 	parseDevices( DeviceInfo::Usage::INPUT );
 	parseDevices( DeviceInfo::Usage::OUTPUT );
@@ -277,91 +301,101 @@ void DeviceManagerWasapi::rebuildDeviceInfoSet()
 // TODO: this isn't true any more, at the moment there are no Device subclasses, just DeviceManager subclasses
 void DeviceManagerWasapi::parseDevices( DeviceInfo::Usage usage )
 {
-	const size_t kMaxPropertyStringLength = 2048;
-
-	::IMMDeviceEnumerator *enumerator;
+	::IMMDeviceEnumerator *enumerator = nullptr;
 	const ::CLSID CLSID_MMDeviceEnumerator = __uuidof( ::MMDeviceEnumerator );
 	const ::IID IID_IMMDeviceEnumerator = __uuidof( ::IMMDeviceEnumerator );
 	HRESULT hr = CoCreateInstance( CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumerator, (void**)&enumerator );
-	CI_ASSERT( hr == S_OK );
-	auto enumeratorPtr =  ci::msw::makeComUnique( enumerator );
+	if( FAILED( hr ) || ! enumerator ) {
+		CI_LOG_E( "Failed to create IMMDeviceEnumerator in parseDevices: " << hresultToString( hr ) );
+		return;
+	}
+	auto enumeratorPtr = ci::msw::makeComUnique( enumerator );
 
 	::EDataFlow dataFlow = ( usage == DeviceInfo::Usage::INPUT ? eCapture : eRender );
-	::IMMDeviceCollection *devices;
+	::IMMDeviceCollection *devices = nullptr;
 	hr = enumerator->EnumAudioEndpoints( dataFlow, DEVICE_STATE_ACTIVE, &devices );
-
-	// TODO: consider parsing all devices
-	// - so users can at least see a headphone jack if it is unplugged (only some sound cards act this way)
-	// - note that PKEY_AudioEngine_DeviceFormat returns null below when parsing an unplugged device
-	//hr = enumerator->EnumAudioEndpoints( dataFlow, DEVICE_STATEMASK_ALL, &devices );
-
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) || ! devices ) {
+		CI_LOG_E( "EnumAudioEndpoints failed: " << hresultToString( hr ) );
+		return;
+	}
 	auto devicesPtr = ci::msw::makeComUnique( devices );
 
-	UINT numDevices;
+	UINT numDevices = 0;
 	hr = devices->GetCount( &numDevices );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		return;
 
-	for ( UINT i = 0; i < numDevices; i++ )	{
+	for( UINT i = 0; i < numDevices; i++ ) {
 		DeviceInfo devInfo;
 		devInfo.mUsage = usage;
 
-		::IMMDevice *deviceImm;
+		::IMMDevice *deviceImm = nullptr;
 		hr = devices->Item( i, &deviceImm );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) || ! deviceImm )
+			continue;
 		auto devicePtr = ci::msw::makeComUnique( deviceImm );
 
-		::IPropertyStore *properties;
+		::IPropertyStore *properties = nullptr;
 		hr = deviceImm->OpenPropertyStore( STGM_READ, &properties );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) || ! properties )
+			continue;
 		auto propertiesPtr = ci::msw::makeComUnique( properties );
 
-		::PROPVARIANT nameVar;
-		hr = properties->GetValue( PKEY_Device_FriendlyName, &nameVar );
-		CI_ASSERT( hr == S_OK );
-		devInfo.mName = ci::msw::toUtf8String( nameVar.pwszVal );
+		ScopedPropVariant nameVar;
+		hr = properties->GetValue( PKEY_Device_FriendlyName, &nameVar.value );
+		if( FAILED( hr ) || nameVar.value.vt != VT_LPWSTR || ! nameVar.value.pwszVal )
+			continue;
+		devInfo.mName = ci::msw::toUtf8String( nameVar.value.pwszVal );
 
-		LPWSTR endpointIdLpwStr;
-		hr = deviceImm->GetId( &endpointIdLpwStr );
-		CI_ASSERT( hr == S_OK );
-
-		DWORD endpointState;
-		hr = deviceImm->GetState( &endpointState );
-		CI_ASSERT( hr == S_OK );
-
-		devInfo.mEndpointId = wstring( endpointIdLpwStr );
+		LPWSTR endpointIdRaw = nullptr;
+		hr = deviceImm->GetId( &endpointIdRaw );
+		if( FAILED( hr ) || ! endpointIdRaw )
+			continue;
+		unique_ptr<WCHAR, decltype( &::CoTaskMemFree )> endpointIdPtr( endpointIdRaw, &::CoTaskMemFree );
+		devInfo.mEndpointId = wstring( endpointIdPtr.get() );
 		devInfo.mKey = ci::msw::toUtf8String( devInfo.mEndpointId );
+
+		DWORD endpointState = 0;
+		hr = deviceImm->GetState( &endpointState );
+		if( FAILED( hr ) )
+			continue;
 		devInfo.mState = endpointState;
-		::CoTaskMemFree( endpointIdLpwStr );
-		
-		::PROPVARIANT formatVar;
-		hr = properties->GetValue( PKEY_AudioEngine_DeviceFormat, &formatVar );
-		CI_ASSERT( hr == S_OK );
-		::WAVEFORMATEX *format = (::WAVEFORMATEX *)formatVar.blob.pBlobData;
+
+		ScopedPropVariant formatVar;
+		hr = properties->GetValue( PKEY_AudioEngine_DeviceFormat, &formatVar.value );
+		if( FAILED( hr ) || formatVar.value.vt != VT_BLOB || ! formatVar.value.blob.pBlobData || formatVar.value.blob.cbSize < sizeof( ::WAVEFORMATEX ) ) {
+			CI_LOG_W( "Skipping device '" << devInfo.mName << "' with missing or invalid PKEY_AudioEngine_DeviceFormat." );
+			continue;
+		}
+		::WAVEFORMATEX *format = (::WAVEFORMATEX *)formatVar.value.blob.pBlobData;
 
 		devInfo.mNumChannels = format->nChannels;
 		devInfo.mSampleRate = format->nSamplesPerSec;
+		if( devInfo.mNumChannels == 0 || devInfo.mSampleRate == 0 )
+			continue;
 
 		// activate IAudioClient to get the default device period (for frames-per-block)
 		{
-			::IAudioClient *audioClient;
-			HRESULT hr = deviceImm->Activate( __uuidof( ::IAudioClient ), CLSCTX_ALL, NULL, (void**)&audioClient );
-			ASSERT_HR_OK( hr );
+			::IAudioClient *audioClient = nullptr;
+			hr = deviceImm->Activate( __uuidof( ::IAudioClient ), CLSCTX_ALL, NULL, (void**)&audioClient );
+			if( FAILED( hr ) || ! audioClient ) {
+				CI_LOG_W( "Failed to activate IAudioClient for device '" << devInfo.mName << "': " << hresultToString( hr ) );
+				continue;
+			}
 
 			auto audioClientPtr = ci::msw::makeComUnique( audioClient );
 
 			::REFERENCE_TIME defaultDevicePeriod = 0; // engine time, this is for shared mode
 			::REFERENCE_TIME minDevicePeriod = 0; // this is for exclusive mode
 			hr = audioClient->GetDevicePeriod( &defaultDevicePeriod, &minDevicePeriod );
-			if( hr == AUDCLNT_E_UNSUPPORTED_FORMAT ) {
+			if( FAILED( hr ) ) {
 				// noticed this once in a blue moon when a device is re-plugged in.
-				CI_LOG_W( "IAudioClient::GetDevicePeriod() failed with return code AUDCLNT_E_UNSUPPORTED_FORMAT for "
-					<< ( usage ==  DeviceInfo::Usage::INPUT ? "input" : "output" ) <<" Device named: '" << devInfo.mName << "'" );
+				CI_LOG_W( "IAudioClient::GetDevicePeriod() failed (" << hresultToString( hr ) << ") for "
+					<< ( usage == DeviceInfo::Usage::INPUT ? "input" : "output" ) << " Device named: '" << devInfo.mName << "'" );
 
 				devInfo.mFramesPerBlock = 512; // set to a reasonable default for windows.
 			}
 			else {
-				ASSERT_HR_OK( hr );
 				devInfo.mFramesPerBlock = hundredNanoSecondsToFrames( defaultDevicePeriod, devInfo.mSampleRate );
 			}
 		}
@@ -467,14 +501,16 @@ HRESULT DeviceManagerWasapi::Impl::OnDefaultDeviceChanged( EDataFlow flow, ERole
 
 HRESULT DeviceManagerWasapi::Impl::OnDeviceAdded( LPCWSTR device_id )
 {
-	auto devName = getDevice( device_id )->getName();
+	auto device = getDevice( device_id );
+	string devName = device ? device->getName() : "(unknown)";
 	CI_LOG_I( "device name: " << devName );
 	return S_OK;
 }
 
 HRESULT DeviceManagerWasapi::Impl::OnDeviceRemoved( LPCWSTR device_id )
 {
-	auto devName = getDevice( device_id )->getName();
+	auto device = getDevice( device_id );
+	string devName = device ? device->getName() : "(unknown)";
 	CI_LOG_I( "device name: " << devName );
 	return S_OK;
 }
