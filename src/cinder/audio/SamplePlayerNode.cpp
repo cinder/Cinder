@@ -23,7 +23,9 @@
 
 #include "cinder/audio/SamplePlayerNode.h"
 #include "cinder/audio/Context.h"
+#include "cinder/audio/Exception.h"
 #include "cinder/CinderMath.h"
+#include "cinder/Log.h"
 
 using namespace ci;
 using namespace std;
@@ -391,7 +393,10 @@ void FilePlayerNode::process( Buffer *buffer )
 		// TODO: if looping, should fill with samples from the beginning of file
 		// - these should also already be in the ringbuffer, since a seek is done there as well. Rethink this path.
 		readPos += readCount;
-		if( mLoop && readPos >= mLoopEnd )
+		if( mIsEof ) {
+			disable();
+		}
+		else if( mLoop && readPos >= mLoopEnd )
 			seekImpl( mLoopBegin );
 		else if( readPos >= mNumFrames ) {
 			mIsEof = true;
@@ -411,10 +416,17 @@ void FilePlayerNode::readAsyncImpl()
 			return;
 
 		size_t readPos = mReadPos;
-		if( readPos != lastReadPos )
-			mSourceFile->seek( readPos );
+		try {
+			if( readPos != lastReadPos )
+				mSourceFile->seek( readPos );
 
-		readImpl();
+			readImpl();
+		}
+		catch( const AudioFileExc &exc ) {
+			CI_LOG_E( "FilePlayerNode async read failed: " << exc.what() );
+			mIsEof = true;
+			mReadPos = mNumFrames;
+		}
 		lastReadPos = mReadPos;
 	}
 }
@@ -431,20 +443,27 @@ void FilePlayerNode::readImpl()
 		return;
 	}
 
-	// safety check that the SourceFile is on the correct read position, which could happen if two users are simultaneously reading from the same file.
-	if( readPos != mSourceFile->getReadPosition() )
-		mSourceFile->seek( readPos );
+	try {
+		// safety check that the SourceFile is on the correct read position, which could happen if two users are simultaneously reading from the same file.
+		if( readPos != mSourceFile->getReadPosition() )
+			mSourceFile->seek( readPos );
 
-	mIoBuffer.setNumFrames( numFramesToRead );
+		mIoBuffer.setNumFrames( numFramesToRead );
 
-	size_t numRead = mSourceFile->read( &mIoBuffer );
-	mReadPos += numRead;
+		size_t numRead = mSourceFile->read( &mIoBuffer );
+		mReadPos += numRead;
 
-	for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
-		if( ! mRingBuffers[ch].write( mIoBuffer.getChannel( ch ), numRead ) ) {
-			mLastOverrun = getContext()->getNumProcessedFrames();
-			return;
+		for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+			if( ! mRingBuffers[ch].write( mIoBuffer.getChannel( ch ), numRead ) ) {
+				mLastOverrun = getContext()->getNumProcessedFrames();
+				return;
+			}
 		}
+	}
+	catch( const AudioFileExc &exc ) {
+		CI_LOG_E( "FilePlayerNode read failed: " << exc.what() );
+		mIsEof = true;
+		mReadPos = mNumFrames;
 	}
 }
 
@@ -457,8 +476,16 @@ void FilePlayerNode::seekImpl( size_t readPos )
 	mReadPos = math<size_t>::clamp( readPos, 0, mNumFrames );
 
 	// if async mode, readAsyncImpl() will notice mReadPos was updated and do the seek there.
-	if( ! mIsReadAsync )
-		mSourceFile->seek( mReadPos );
+	if( ! mIsReadAsync ) {
+		try {
+			mSourceFile->seek( mReadPos );
+		}
+		catch( const AudioFileExc &exc ) {
+			CI_LOG_E( "FilePlayerNode seek failed: " << exc.what() );
+			mReadPos = mSourceFile->getReadPosition();
+			mIsEof = true;
+		}
+	}
 }
 
 void FilePlayerNode::stopImpl()
