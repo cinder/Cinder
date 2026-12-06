@@ -130,6 +130,8 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	void preProcess();
 	//! OutputNode implementations should call this after each rendering block.
 	void postProcess();
+	//! OutputNode implementations should call this if a rendering block is aborted after preProcess() (e.g. due to teardown) to retire already-fired scheduled events without running post-process work.
+	void abortProcess();
 	//! Returns the time in seconds spent during the last process loop.
 	double getTimeDuringLastProcessLoop() const	{ return mTimeDuringLastProcessLoop; }
 
@@ -141,6 +143,10 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 
   protected:
 	Context();
+	//! Non-blocking attempt to disable this Context if \a output is the currently enabled output. Returns false if an enable/disable transition is in progress.
+	bool tryDisableOutput( const OutputNode *output, bool *outDidDisable = nullptr );
+	//! Records the audio thread ID early (e.g. at render thread startup) if \a output is the context's output or no output is set yet.
+	void registerAudioThreadId( const OutputNode *output, std::thread::id id );
 
   private:
 	struct ScheduledEvent {
@@ -162,12 +168,17 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	void	preProcessScheduledEvents();
 	void	postProcessScheduledEvents();
 	void	incrementFrameCount();
+	void	drainPendingDisable();
 
 	static void registerClearStatics();
 
-	bool						mEnabled;
+	std::atomic<bool>			mEnabled;
+	std::atomic<uint64_t>		mPendingDisableEpoch{ 0 };
+	std::atomic<bool>			mEnabling{ false };
+	std::atomic<uint64_t>		mEnableEpoch{ 0 };
 	std::atomic<uint64_t>		mNumProcessedFrames;
 	OutputNodeRef				mOutput;
+	std::weak_ptr<OutputNode>	mEnabledOutput;
 	std::list<ScheduledEvent>	mScheduledEvents;
 	ci::Timer					mProcessTimer;
 	std::atomic<double>			mTimeDuringLastProcessLoop;
@@ -178,8 +189,9 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	bool					mAutoPullRequired, mAutoPullCacheDirty;
 	BufferDynamic			mAutoPullBuffer;
 
-	mutable std::mutex		mMutex;
-	std::thread::id			mAudioThreadId;
+	mutable std::mutex				mMutex;
+	mutable std::recursive_mutex	mEnableMutex;
+	std::atomic<std::thread::id>	mAudioThreadId;
 
 	// - Context is stored in Node classes as a weak_ptr, so it needs to (for now) be created as a shared_ptr
 	static std::shared_ptr<Context>			sMasterContext;

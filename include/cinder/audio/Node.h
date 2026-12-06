@@ -223,6 +223,8 @@ class CI_API Node : public std::enable_shared_from_this<Node>, private Noncopyab
 
 	void initializeImpl();
 	void uninitializeImpl();
+	//! Clears the enabled flag directly without invoking disableProcessing() or cancelScheduledEvents() (for rolling back a failed enableProcessing()).
+	void clearEnabledState()	{ mEnabled = false; }
 
 	BufferDynamic*			getSummingBuffer()			{ return &mSummingBuffer; }
 	const BufferDynamic*	getSummingBuffer() const	{ return &mSummingBuffer; }

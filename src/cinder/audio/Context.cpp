@@ -139,30 +139,169 @@ Context::~Context()
 	uninitializeAllNodes();
 }
 
+void Context::drainPendingDisable()
+{
+	while( true ) {
+		uint64_t pending = mPendingDisableEpoch.load();
+		if( pending == 0 || pending != mEnableEpoch.load() )
+			return;
+
+		{
+			lock_guard<recursive_mutex> lock( mEnableMutex );
+			uint64_t currentEpoch = mEnableEpoch.load();
+			uint64_t curPending = mPendingDisableEpoch.load();
+			if( curPending == currentEpoch ) {
+				if( mEnabled )
+					disable();
+				else
+					mPendingDisableEpoch.compare_exchange_strong( curPending, 0 );
+			}
+			else if( curPending != 0 ) {
+				// Stale pending epoch from an older run; clear it only if no newer epoch replaced it.
+				mPendingDisableEpoch.compare_exchange_strong( curPending, 0 );
+			}
+		}
+		// Re-check after unlocking mEnableMutex so any audio-thread disable published right before
+		// unlock is observed on the next iteration.
+	}
+}
+
 void Context::enable()
 {
-	if( mEnabled )
+	unique_lock<recursive_mutex> lock( mEnableMutex, std::defer_lock );
+	if( isAudioThread() ) {
+		if( mEnabled )
+			return;
+		if( ! lock.try_lock() )
+			return;
+	}
+	else {
+		lock.lock();
+	}
+
+	if( mEnabled ) {
+		lock.unlock();
+		if( ! isAudioThread() )
+			drainPendingDisable();
 		return;
+	}
 
-	const auto &output = getOutput();
+	const uint64_t myEpoch = mEnableEpoch.fetch_add( 1 ) + 1;
 
-	// output may not yet be initialized if no Node's are connected to it.
-	if( ! output->isInitialized() )
-		output->initializeImpl();
+	OutputNodeRef output;
+	{
+		mEnabling = true;
+		struct EnablingGuard {
+			std::atomic<bool> &enabling;
+			~EnablingGuard() { enabling = false; }
+		} enablingGuard{ mEnabling };
 
-	mEnabled = true;
-	getOutput()->enable();
+		output = getOutput();
+		if( ! output )
+			return;
+
+		// output may not yet be initialized if no Node's are connected to it.
+		if( ! output->isInitialized() )
+			output->initializeImpl();
+
+		output->enable();
+
+		uint64_t expected = myEpoch;
+		if( mPendingDisableEpoch.compare_exchange_strong( expected, 0 ) ) {
+			output->disable();
+			return;
+		}
+		if( output->isEnabled() ) {
+			mEnabledOutput = output;
+			mEnabled = true;
+		}
+	}
+
+	lock.unlock();
+
+	if( ! isAudioThread() )
+		drainPendingDisable();
 }
 
 void Context::disable()
 {
-	if( ! mEnabled )
+	unique_lock<recursive_mutex> lock( mEnableMutex, std::defer_lock );
+	if( isAudioThread() ) {
+		// If a control thread already holds mEnableMutex (e.g. inside disable() waiting on mMutex in cancelScheduledEvents(),
+		// or inside enable()), publish the active epoch to mPendingDisableEpoch (preserving any newer epoch) and re-try locking
+		// so we cannot lose the signal if the holder unlocked first. Read mEnabling before mEnabled to match the write order.
+		if( ! lock.try_lock() ) {
+			if( ! mEnabling && ! mEnabled )
+				return;
+			uint64_t reqEpoch = mEnableEpoch.load();
+			if( reqEpoch == 0 )
+				return;
+			uint64_t cur = mPendingDisableEpoch.load();
+			while( cur < reqEpoch && ! mPendingDisableEpoch.compare_exchange_weak( cur, reqEpoch ) ) {}
+			if( ! lock.try_lock() )
+				return;
+			// Only act on this retry if our epoch is still current and still pending (not already drained/restarted).
+			if( mEnableEpoch.load() != reqEpoch || mPendingDisableEpoch.load() != reqEpoch )
+				return;
+		}
+	}
+	else {
+		lock.lock();
+	}
+
+	if( mEnabling ) {
+		// Reentrant disable() invoked from inside OutputNode::enableProcessing() or initializeImpl(): signal outer enable() to roll back.
+		uint64_t reqEpoch = mEnableEpoch.load();
+		uint64_t cur = mPendingDisableEpoch.load();
+		while( cur < reqEpoch && ! mPendingDisableEpoch.compare_exchange_weak( cur, reqEpoch ) ) {}
 		return;
+	}
+
+	if( ! mEnabled ) {
+		// Safe to clear to 0 under mEnableMutex (mEnableEpoch cannot advance while held; stale epochs are harmless anyway).
+		mPendingDisableEpoch.store( 0 );
+		return;
+	}
 
 	mEnabled = false;
-	auto output = getOutput();
+	mPendingDisableEpoch.store( 0 );
+	OutputNodeRef output = mEnabledOutput.lock();
+	mEnabledOutput.reset();
 	if( output )
-		getOutput()->disable();
+		output->disable();
+	if( mOutput && mOutput != output )
+		mOutput->disable();
+}
+
+bool Context::tryDisableOutput( const OutputNode *output, bool *outDidDisable )
+{
+	if( outDidDisable )
+		*outDidDisable = false;
+
+	unique_lock<recursive_mutex> lock( mEnableMutex, std::try_to_lock );
+	if( ! lock.owns_lock() )
+		return false;
+
+	if( mEnabled ) {
+		OutputNodeRef enabledOut = mEnabledOutput.lock();
+		if( enabledOut.get() == output || mOutput.get() == output ) {
+			mEnabled = false;
+			mEnabledOutput.reset();
+			if( enabledOut )
+				enabledOut->disable();
+			if( mOutput && mOutput != enabledOut )
+				mOutput->disable();
+			if( outDidDisable )
+				*outDidDisable = true;
+		}
+	}
+	return true;
+}
+
+void Context::registerAudioThreadId( const OutputNode *output, std::thread::id id )
+{
+	if( ! mOutput || mOutput.get() == output )
+		mAudioThreadId.store( id );
 }
 
 void Context::setEnabled( bool b )
@@ -282,13 +421,13 @@ void Context::uninitRecursive( const NodeRef &node, set<NodeRef> &traversedNodes
 
 bool Context::isAudioThread() const
 {
-	return mAudioThreadId == std::this_thread::get_id();
+	return mAudioThreadId.load() == std::this_thread::get_id();
 }
 
 void Context::preProcess()
 {
 	mProcessTimer.start();
-	mAudioThreadId = std::this_thread::get_id();
+	mAudioThreadId.store( std::this_thread::get_id() );
 
 	preProcessScheduledEvents();
 }
@@ -301,6 +440,37 @@ void Context::postProcess()
 
 	mProcessTimer.stop();
 	mTimeDuringLastProcessLoop = mProcessTimer.getSeconds();
+}
+
+void Context::abortProcess()
+{
+	for( auto eventIt = mScheduledEvents.begin(); eventIt != mScheduledEvents.end(); /* */ ) {
+		if( eventIt->mProcessingEvent ) {
+			auto &range = eventIt->mNode->mProcessFramesRange;
+			range.first = 0;
+			if( mOutput )
+				range.second = mOutput->getOutputFramesPerBlock();
+
+			if( eventIt->mCallFuncBeforeProcess ) {
+				NodeRef eventNode = eventIt->mNode;
+				eventIt = mScheduledEvents.erase( eventIt );
+				bool hasMoreEvents = false;
+				for( const auto &other : mScheduledEvents ) {
+					if( other.mNode == eventNode ) {
+						hasMoreEvents = true;
+						break;
+					}
+				}
+				if( ! hasMoreEvents )
+					eventNode->mEventScheduled = false;
+				continue;
+			}
+			eventIt->mProcessingEvent = false;
+		}
+		++eventIt;
+	}
+
+	mProcessTimer.stop();
 }
 
 void Context::incrementFrameCount()
@@ -424,16 +594,28 @@ void Context::postProcessScheduledEvents()
 {
 	for( auto eventIt = mScheduledEvents.begin(); eventIt != mScheduledEvents.end(); /* */ ) {
 		if( eventIt->mProcessingEvent ) {
-			if( ! eventIt->mCallFuncBeforeProcess )
-				eventIt->mFunc();
-
 			// reset process frame range to an entire block
 			auto &range = eventIt->mNode->mProcessFramesRange;
 			range.first = 0;
 			range.second = getFramesPerBlock();
 
-			eventIt->mNode->mEventScheduled = false;
+			bool callAfter = ! eventIt->mCallFuncBeforeProcess;
+			auto fn = std::move( eventIt->mFunc );
+			NodeRef eventNode = eventIt->mNode;
 			eventIt = mScheduledEvents.erase( eventIt );
+
+			bool hasMoreEvents = false;
+			for( const auto &other : mScheduledEvents ) {
+				if( other.mNode == eventNode ) {
+					hasMoreEvents = true;
+					break;
+				}
+			}
+			if( ! hasMoreEvents )
+				eventNode->mEventScheduled = false;
+
+			if( callAfter )
+				fn();
 		}
 		else
 			++eventIt;
