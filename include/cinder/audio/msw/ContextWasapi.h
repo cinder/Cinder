@@ -45,10 +45,11 @@ protected:
 	bool supportsProcessInPlace() const	override	{ return false; }
 
   private:
-	void renderInputs();
+	bool renderInputs( uint64_t expectedGeneration );
 
-	std::unique_ptr<WasapiRenderClientImpl>		mRenderImpl;
 	std::vector<char>							mSampleBuffer;
+	std::unique_ptr<WasapiRenderClientImpl>		mRenderImpl;
+	bool										mNeedsReconfigureConnections = false;
 
 	friend WasapiRenderClientImpl;
 };
@@ -85,6 +86,8 @@ class ContextWasapi : public Context {
 
   private:
 	bool	mExclusiveMode = false;
+
+	friend struct WasapiRenderClientImpl;
 };
 
 class WasapiExc : public AudioExc {
