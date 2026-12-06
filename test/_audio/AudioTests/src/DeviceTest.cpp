@@ -17,6 +17,16 @@
 #include "cinder/audio/dsp/Dsp.h"
 #include "cinder/audio/Exception.h"
 
+#if defined( CINDER_MSW )
+	#include "cinder/audio/msw/ContextWasapi.h"
+	#include <Windows.h>
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+#include <stdexcept>
+
 #include "../../../../samples/_audio/common/AudioDrawUtils.h"
 
 const bool SET_FRAMES_PER_BLOCK = false;
@@ -26,6 +36,27 @@ const double RECORD_SECONDS = 4.0;
 using namespace ci;
 using namespace std;
 namespace im = ImGui;
+
+namespace {
+
+class OneShotThrowNode : public audio::Node {
+  public:
+	explicit OneShotThrowNode( const Format &format = Format() )
+		: Node( format )
+	{
+	}
+
+	std::atomic<bool> mThrown{ false };
+
+  protected:
+	void process( audio::Buffer * /*buffer*/ ) override
+	{
+		if( ! mThrown.exchange( true ) )
+			throw std::runtime_error( "DeviceTest injected render-thread exception" );
+	}
+};
+
+} // anonymous namespace
 
 
 DeviceTest::DeviceTest()
@@ -76,13 +107,15 @@ DeviceTest::DeviceTest()
 
 void DeviceTest::setOutputDevice( const audio::DeviceRef &device, size_t numChannels )
 {
-	if( ! device ) {
+	// Copy to a local shared_ptr in case the caller passed mOutputDeviceNode->getDevice() by const reference.
+	audio::DeviceRef dev = device;
+	if( ! dev ) {
 		CI_LOG_E( "Empty DeviceRef" );
 		return;
 	}
 
 	if( SET_FRAMES_PER_BLOCK ) {
-		device->updateFormat( audio::Device::Format().framesPerBlock( FRAMES_PER_BLOCK ) );
+		dev->updateFormat( audio::Device::Format().framesPerBlock( FRAMES_PER_BLOCK ) );
 	}
 
 	auto ctx = audio::master();
@@ -93,12 +126,13 @@ void DeviceTest::setOutputDevice( const audio::DeviceRef &device, size_t numChan
 	if( numChannels )
 		format.channels( numChannels );
 
-	mOutputDeviceNode = ctx->createOutputDeviceNode( device, format );
+	mOutputDeviceNode = ctx->createOutputDeviceNode( dev, format );
 
-	mOutputDeviceNode->getDevice()->getSignalParamsDidChange().connect( -1,
+	mParamsDidChangeConn = mOutputDeviceNode->getDevice()->getSignalParamsDidChange().connect( -1,
 							[this] {
 								CI_LOG_I( "OutputDeviceNode params changed:" );
-								printDeviceDetails( mOutputDeviceNode->getDevice() );
+								if( mOutputDeviceNode && mOutputDeviceNode->getDevice() )
+									printDeviceDetails( mOutputDeviceNode->getDevice() );
 								//updateUIParams();
 								//PRINT_GRAPH( audio::master() );
 							} );
@@ -114,12 +148,13 @@ void DeviceTest::setOutputDevice( const audio::DeviceRef &device, size_t numChan
 	ctx->initializeAllNodes();
 
 	CI_LOG_I( "OutputDeviceNode device properties: " );
-	printDeviceDetails( device );
+	printDeviceDetails( dev );
 }
 
 void DeviceTest::setInputDevice( const audio::DeviceRef &device, size_t numChannels  )
 {
-	if( ! device ) {
+	audio::DeviceRef dev = device;
+	if( ! dev ) {
 		CI_LOG_E( "Empty DeviceRef" );
 		return;
 	}
@@ -127,7 +162,7 @@ void DeviceTest::setInputDevice( const audio::DeviceRef &device, size_t numChann
 	audio::ScopedEnableNode enableNodeScope( mInputDeviceNode, false );
 
 	if( SET_FRAMES_PER_BLOCK ) {
-		device->updateFormat( audio::Device::Format().framesPerBlock( FRAMES_PER_BLOCK ) );
+		dev->updateFormat( audio::Device::Format().framesPerBlock( FRAMES_PER_BLOCK ) );
 	}
 
 	if( mInputDeviceNode )
@@ -137,10 +172,10 @@ void DeviceTest::setInputDevice( const audio::DeviceRef &device, size_t numChann
 	if( numChannels )
 		format.channels( numChannels );
 
-	mInputDeviceNode = audio::master()->createInputDeviceNode( device, format );
+	mInputDeviceNode = audio::master()->createInputDeviceNode( dev, format );
 
 	CI_LOG_I( "InputDeviceNode device properties: " );
-	printDeviceDetails( device );
+	printDeviceDetails( dev );
 }
 
 void DeviceTest::setupMultiChannelDevice( const string &deviceName )
@@ -616,15 +651,34 @@ void DeviceTest::update()
 	const float xrunFadeTime = 1.3f;
 
 	if( mInputDeviceNode ) {
-		if( mInputDeviceNode->getLastUnderrun() )
+		if( mInputDeviceNode->getLastUnderrun() ) {
+			mUnderrunCount++;
 			app::timeline().apply( &mInputDeviceNodeUnderrunFade, 1.0f, 0.0f, xrunFadeTime );
-		if( mInputDeviceNode->getLastOverrun() )
+		}
+		if( mInputDeviceNode->getLastOverrun() ) {
+			mOverrunCount++;
 			app::timeline().apply( &mInputDeviceNodeOverrunFade, 1.0f, 0.0f, xrunFadeTime );
+		}
 	}
 
 	if( mOutputDeviceNode ) {
 		if( mOutputDeviceNode->getLastClip() )
 			app::timeline().apply( &mOutputDeviceNodeClipFade, 1.0f, 0.0f, xrunFadeTime );
+	}
+
+	if( mThrowingNode ) {
+		auto throwNode = static_pointer_cast<OneShotThrowNode>( mThrowingNode );
+		if( throwNode->mThrown.load() ) {
+			mThrowingNode->disconnectAll();
+			mThrowingNode.reset();
+			auto ctx = audio::master();
+			mStatusMessage = string( "Injected exception caught; Context enabled = " ) + ( ctx->isEnabled() ? "true (UNEXPECTED)" : "false (OK - click enabled to recover)" );
+			CI_LOG_I( mStatusMessage );
+		}
+	}
+
+	if( mLoopbackCheckActive && app::getElapsedSeconds() >= mLoopbackCheckEndTime ) {
+		finishLoopbackCheck();
 	}
 }
 
@@ -667,54 +721,368 @@ void DeviceTest::draw()
 
 
 // -----------------------------------------------------------------------
+// Diagnostics
+// -----------------------------------------------------------------------
+
+void DeviceTest::runRapidToggleStress()
+{
+	auto ctx = audio::master();
+	const bool wasEnabled = ctx->isEnabled();
+	const bool inputWasEnabled = ( mInputDeviceNode && mInputDeviceNode->isEnabled() );
+
+	Timer timer( true );
+	const int iterations = 50;
+	for( int i = 0; i < iterations; i++ ) {
+		ctx->disable();
+		if( mInputDeviceNode )
+			mInputDeviceNode->disable();
+		ctx->enable();
+		if( mInputDeviceNode && inputWasEnabled )
+			mInputDeviceNode->enable();
+	}
+
+	ctx->setEnabled( wasEnabled );
+	if( mInputDeviceNode )
+		mInputDeviceNode->setEnabled( inputWasEnabled );
+	timer.stop();
+
+	stringstream ss;
+	ss << "Rapid toggle (" << iterations << "x) done in " << int( timer.getSeconds() * 1000.0 )
+	   << " ms. ctx enabled=" << boolalpha << ctx->isEnabled();
+	mStatusMessage = ss.str();
+	CI_LOG_I( mStatusMessage );
+}
+
+void DeviceTest::runInitDestroySoak()
+{
+	if( ! mOutputDeviceNode || ! mOutputDeviceNode->getDevice() ) {
+		mStatusMessage = "Soak skipped: no active output device.";
+		return;
+	}
+
+	auto ctx = audio::master();
+	const bool wasEnabled = ctx->isEnabled();
+	ctx->disable();
+	auto dev = mOutputDeviceNode->getDevice();
+
+	// Release our own active output client first so exclusive-mode soak doesn't collide with itself.
+	const bool wasInitialized = mOutputDeviceNode->isInitialized();
+	if( wasInitialized )
+		ctx->uninitializeNode( mOutputDeviceNode );
+
+#if defined( CINDER_MSW )
+	DWORD handlesBefore = 0;
+	::GetProcessHandleCount( ::GetCurrentProcess(), &handlesBefore );
+#endif
+
+	Timer timer( true );
+	const int iterations = 100;
+	int failures = 0;
+	for( int i = 0; i < iterations; i++ ) {
+		try {
+			auto node = ctx->createOutputDeviceNode( dev );
+			ctx->initializeNode( node );
+			ctx->uninitializeNode( node );
+		}
+		catch( const std::exception &exc ) {
+			failures++;
+			CI_LOG_E( "Soak iter " << i << " failed: " << exc.what() );
+			break;
+		}
+	}
+	timer.stop();
+
+#if defined( CINDER_MSW )
+	// Sample handles immediately after the soak loop, before restoring the active output client.
+	DWORD handlesAfter = 0;
+	::GetProcessHandleCount( ::GetCurrentProcess(), &handlesAfter );
+#endif
+
+	string restoreErr;
+	try {
+		if( wasInitialized )
+			ctx->initializeNode( mOutputDeviceNode );
+		if( wasEnabled ) {
+			ctx->setEnabled( true );
+			if( ! ctx->isEnabled() )
+				restoreErr = "Context failed to restart";
+		}
+	}
+	catch( const std::exception &exc ) {
+		restoreErr = exc.what();
+		CI_LOG_E( "Failed to restore active output after soak: " << restoreErr );
+	}
+
+	stringstream ss;
+	ss << "Init/destroy soak (" << iterations << "x) in " << int( timer.getSeconds() * 1000.0 )
+	   << " ms, failures=" << failures;
+#if defined( CINDER_MSW )
+	ss << ", handles " << handlesBefore << " -> " << handlesAfter
+	   << " (delta " << ( (int64_t)handlesAfter - (int64_t)handlesBefore ) << ")";
+#endif
+	if( ! restoreErr.empty() )
+		ss << " [restore failed: " << restoreErr << "]";
+	mStatusMessage = ss.str();
+	CI_LOG_I( mStatusMessage );
+}
+
+void DeviceTest::triggerRenderException()
+{
+	auto ctx = audio::master();
+	if( ! ctx->isEnabled() )
+		ctx->enable();
+
+	mThrowingNode = ctx->makeNode( new OneShotThrowNode( audio::Node::Format().autoEnable( true ) ) );
+	mThrowingNode >> mGain;
+	mStatusMessage = "Injected one-shot throwing node into graph...";
+	CI_LOG_I( mStatusMessage );
+}
+
+void DeviceTest::startLoopbackCheck()
+{
+	if( mLoopbackCheckActive )
+		return;
+
+	if( ! mOutputDeviceNode || ! mInputDeviceNode ) {
+		mStatusMessage = "Loopback check requires both an output and a loopback input (e.g. What U Hear).";
+		return;
+	}
+
+	auto ctx = audio::master();
+	ctx->disable();
+	setupSubTest( "sinewave" );
+	mGain->setValue( 0.4f );
+	if( ! mMonitor->isConnectedToOutput( mOutputDeviceNode ) )
+		mMonitor->connect( mOutputDeviceNode );
+
+	mLoopbackSpectral = ctx->makeNode( new audio::MonitorSpectralNode( audio::MonitorSpectralNode::Format().fftSize( 4096 ).windowSize( 2048 ) ) );
+	mLoopbackSpectral->setSmoothingFactor( 0.0f );
+	mInputDeviceNode >> mLoopbackSpectral;
+	mInputDeviceNode->enable();
+	ctx->enable();
+
+	mLoopbackCheckActive = true;
+	mLoopbackCheckEndTime = app::getElapsedSeconds() + 0.5;
+	mStatusMessage = "Running 440 Hz loopback check on '" + mInputDeviceNode->getDevice()->getName() + "'...";
+	CI_LOG_I( mStatusMessage );
+}
+
+void DeviceTest::finishLoopbackCheck()
+{
+	mLoopbackCheckActive = false;
+	if( ! mLoopbackSpectral )
+		return;
+
+	auto ctx = audio::master();
+	// Copy spectrum by value BEFORE disconnecting and releasing mLoopbackSpectral.
+	const vector<float> mag = mLoopbackSpectral->getMagSpectrum();
+	const double sampleRate = (double)ctx->getSampleRate();
+	const size_t fftSize = mLoopbackSpectral->getFftSize();
+
+	{
+		audio::ScopedEnableContext scopedDisable( ctx, false );
+		mLoopbackSpectral->disconnectAll();
+		mLoopbackSpectral.reset();
+	}
+
+	if( mag.empty() || fftSize == 0 || sampleRate <= 0.0 ) {
+		mStatusMessage = "Loopback check FAIL: empty spectrum.";
+		CI_LOG_W( mStatusMessage );
+		return;
+	}
+
+	size_t peakBin = 0;
+	float peakMag = 0.0f;
+	for( size_t i = 1; i < mag.size(); i++ ) {
+		if( mag[i] > peakMag ) {
+			peakMag = mag[i];
+			peakBin = i;
+		}
+	}
+
+	vector<float> sortedMag( mag.begin() + 1, mag.end() );
+	std::nth_element( sortedMag.begin(), sortedMag.begin() + sortedMag.size() / 2, sortedMag.end() );
+	float medianMag = std::max( sortedMag[sortedMag.size() / 2], 1e-9f );
+
+	double peakFreq = (double)peakBin * sampleRate / (double)fftSize;
+	double snrDb = 20.0 * std::log10( std::max( peakMag, 1e-9f ) / medianMag );
+	bool freqOk = std::abs( peakFreq - 440.0 ) <= ( sampleRate / (double)fftSize ) * 2.0;
+	bool snrOk = ( peakMag > 1e-4f ) && ( snrDb >= 25.0 );
+
+	stringstream ss;
+	ss << "Loopback 440Hz " << ( ( freqOk && snrOk ) ? "PASS" : "FAIL" )
+	   << ": peak=" << int( peakFreq + 0.5 ) << " Hz, SNR=" << int( snrDb + 0.5 ) << " dB";
+	mStatusMessage = ss.str();
+	CI_LOG_I( mStatusMessage );
+}
+
+// -----------------------------------------------------------------------
 // UI
 // -----------------------------------------------------------------------
 
 void DeviceTest::updateUI()
 {
+	auto ctx = audio::master();
+
+	if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
+		auto dev = mOutputDeviceNode->getDevice();
+		im::Text( "Output: %s (%zuch, %zu Hz, %zu fpb, %s)",
+			dev->getName().c_str(), mOutputDeviceNode->getNumChannels(),
+			dev->getSampleRate(), dev->getFramesPerBlock(),
+			mOutputDeviceNode->isEnabled() ? "enabled" : "disabled" );
+	}
+	else {
+		im::Text( "Output: (none)" );
+	}
+
+	if( mInputDeviceNode && mInputDeviceNode->getDevice() ) {
+		auto dev = mInputDeviceNode->getDevice();
+		im::Text( "Input:  %s (%zuch, %zu Hz, %s, xruns: %llu/%llu)",
+			dev->getName().c_str(), mInputDeviceNode->getNumChannels(),
+			dev->getSampleRate(),
+			mInputDeviceNode->isEnabled() ? "enabled" : "disabled",
+			(unsigned long long)mUnderrunCount, (unsigned long long)mOverrunCount );
+	}
+	else {
+		im::Text( "Input:  (none)" );
+	}
+
+	if( ! mStatusMessage.empty() ) {
+		im::TextWrapped( "Status: %s", mStatusMessage.c_str() );
+	}
+
+	im::Separator();
+
 	float gain = mGain->getValue();
 	if( im::SliderFloat( "gain", &gain, 0, 1 ) ) {
 		mGain->setValue( gain );
 	}
 
+#if defined( CINDER_MSW )
+	if( auto *ctxWasapi = dynamic_cast<audio::msw::ContextWasapi *>( ctx ) ) {
+		bool exclusive = ctxWasapi->isExclusiveModeEnabled();
+		if( im::Checkbox( "WASAPI exclusive mode", &exclusive ) ) {
+			const bool wasEnabled = ctx->isEnabled();
+			auto outDev = mOutputDeviceNode ? mOutputDeviceNode->getDevice() : audio::Device::getDefaultOutput();
+			auto inDev = mInputDeviceNode ? mInputDeviceNode->getDevice() : audio::Device::getDefaultInput();
+			ctx->disable();
+			ctxWasapi->setExclusiveModeEnabled( exclusive );
+			try {
+				if( outDev )
+					setOutputDevice( outDev );
+				if( inDev )
+					setInputDevice( inDev );
+				setupSubTest( mSubTests[mCurrentSubTest] );
+				ctx->setEnabled( wasEnabled );
+				if( wasEnabled && ! ctx->isEnabled() )
+					throw std::runtime_error( "Context failed to start after switching mode" );
+				mStatusMessage = string( "WASAPI exclusive mode: " ) + ( exclusive ? "ON" : "OFF" );
+			}
+			catch( const std::exception &exc ) {
+				const string toggleErr = exc.what();
+				CI_LOG_E( "Exclusive mode toggle failed: " << toggleErr );
+				ctxWasapi->setExclusiveModeEnabled( ! exclusive );
+				try {
+					if( outDev )
+						setOutputDevice( outDev );
+					if( inDev )
+						setInputDevice( inDev );
+					setupSubTest( mSubTests[mCurrentSubTest] );
+					ctx->setEnabled( wasEnabled );
+					if( wasEnabled && ! ctx->isEnabled() )
+						throw std::runtime_error( "Context failed to restart" );
+					mStatusMessage = string( "Exclusive mode toggle failed (reverted): " ) + toggleErr;
+				}
+				catch( const std::exception &revertExc ) {
+					CI_LOG_E( "Failed to restore previous mode: " << revertExc.what() );
+					mStatusMessage = string( "Exclusive mode toggle failed (revert failed: " ) + revertExc.what() + "): " + toggleErr;
+				}
+			}
+		}
+	}
+#endif
+
 	if( im::Button( "record" ) ) {
 		startRecording();
 	}
-
+	im::SameLine();
 	if( im::Button( "print devices" ) ) {
 		app::console() << audio::Device::printDevicesToString() << endl;
 	}
 
-	const int maxVisibleDevices = 8;
-
-	const auto &inputDevices = audio::Device::getInputDevices();
-	int currentInputIndex = 0;
-	vector<string> inputNames;
-	for( int i = 0; i < inputDevices.size(); i++ ) {
-		inputNames.push_back( inputDevices[i]->getName() );
-		if( mOutputDeviceNode->getDevice()->getName() == inputNames.back() ) {
-			currentInputIndex = i;
-		}
+	im::Separator();
+	im::Text( "Diagnostics:" );
+	if( im::Button( "Rapid Toggle (50x)" ) ) {
+		runRapidToggleStress();
 	}
-	if( im::ListBox( "input devices", &currentInputIndex, inputNames, std::min<int>( maxVisibleDevices, inputNames.size() ) ) ) {
-		// TODO: handle change
+	im::SameLine();
+	if( im::Button( "Init/Destroy Soak (100x)" ) ) {
+		runInitDestroySoak();
 	}
-
-	const auto &outputDevices = audio::Device::getOutputDevices();
-	int currentOutputIndex = 0;
-	vector<string> outputNames;
-	for( int i = 0; i < outputDevices.size(); i++ ) {
-		outputNames.push_back( outputDevices[i]->getName() );
-		if( mOutputDeviceNode->getDevice()->getName() == outputNames.back() ) {
-			currentOutputIndex = i;
-		}
+#if defined( CINDER_MSW )
+	if( im::Button( "Trigger Render Exception" ) ) {
+		triggerRenderException();
 	}
-	if( im::ListBox( "output devices", &currentOutputIndex, outputNames, std::min<int>( maxVisibleDevices, outputNames.size() ) ) ) {
-		// TODO: handle change
+	im::SameLine();
+#endif
+	if( im::Button( "Loopback 440Hz Check" ) ) {
+		startLoopbackCheck();
 	}
 
 	im::Separator();
-	if( im::ListBox( "sub-tests", &mCurrentSubTest, mSubTests, mSubTests.size() ) ) {
+	const int maxVisibleDevices = 8;
+
+	const auto &inputDevices = audio::Device::getInputDevices();
+	int currentInputIndex = -1;
+	vector<string> inputNames;
+	for( int i = 0; i < (int)inputDevices.size(); i++ ) {
+		inputNames.push_back( inputDevices[i]->getName() );
+		if( mInputDeviceNode && mInputDeviceNode->getDevice() && mInputDeviceNode->getDevice()->getKey() == inputDevices[i]->getKey() ) {
+			currentInputIndex = i;
+		}
+	}
+	if( ! inputNames.empty() && im::ListBox( "input devices", &currentInputIndex, inputNames, std::min<int>( maxVisibleDevices, (int)inputNames.size() ) ) ) {
+		if( currentInputIndex >= 0 && currentInputIndex < (int)inputDevices.size() ) {
+			try {
+				setInputDevice( inputDevices[currentInputIndex] );
+				setupSubTest( mSubTests[mCurrentSubTest] );
+				mStatusMessage = "Switched input to: " + inputDevices[currentInputIndex]->getName();
+			}
+			catch( const std::exception &exc ) {
+				mStatusMessage = string( "Input switch failed: " ) + exc.what();
+				CI_LOG_E( mStatusMessage );
+			}
+		}
+	}
+
+	const auto &outputDevices = audio::Device::getOutputDevices();
+	int currentOutputIndex = -1;
+	vector<string> outputNames;
+	for( int i = 0; i < (int)outputDevices.size(); i++ ) {
+		outputNames.push_back( outputDevices[i]->getName() );
+		if( mOutputDeviceNode && mOutputDeviceNode->getDevice() && mOutputDeviceNode->getDevice()->getKey() == outputDevices[i]->getKey() ) {
+			currentOutputIndex = i;
+		}
+	}
+	if( ! outputNames.empty() && im::ListBox( "output devices", &currentOutputIndex, outputNames, std::min<int>( maxVisibleDevices, (int)outputNames.size() ) ) ) {
+		if( currentOutputIndex >= 0 && currentOutputIndex < (int)outputDevices.size() ) {
+			const bool wasEnabled = ctx->isEnabled();
+			ctx->disable();
+			try {
+				setOutputDevice( outputDevices[currentOutputIndex] );
+				setupSubTest( mSubTests[mCurrentSubTest] );
+				ctx->setEnabled( wasEnabled );
+				mStatusMessage = "Switched output to: " + outputDevices[currentOutputIndex]->getName();
+			}
+			catch( const std::exception &exc ) {
+				mStatusMessage = string( "Output switch failed: " ) + exc.what();
+				CI_LOG_E( mStatusMessage );
+			}
+		}
+	}
+
+	im::Separator();
+	if( im::ListBox( "sub-tests", &mCurrentSubTest, mSubTests, (int)mSubTests.size() ) ) {
 		setupSubTest( mSubTests[mCurrentSubTest] );
 	}
 }
