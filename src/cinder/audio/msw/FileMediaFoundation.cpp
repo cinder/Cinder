@@ -34,6 +34,10 @@
 #include <mfreadwrite.h>
 #include <propvarutil.h>
 
+#include <cmath>
+#include <limits>
+#include <mutex>
+
 #pragma comment(lib, "mf.lib")
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -53,8 +57,74 @@ bool MediaFoundationInitializer::sIsMfInitialized = false;
 
 namespace {
 
-inline double	nanoSecondsToSeconds( LONGLONG ns )		{ return (double)ns / 10000000.0; } 
-inline LONGLONG secondsToNanoSeconds( double seconds )	{ return (LONGLONG)seconds * 10000000; }
+std::mutex& getMfInitMutex()
+{
+	static std::mutex sMutex;
+	return sMutex;
+}
+
+struct ScopedPropVariant {
+	::PROPVARIANT value;
+
+	ScopedPropVariant()
+	{
+		::PropVariantInit( &value );
+	}
+	~ScopedPropVariant()
+	{
+		::PropVariantClear( &value );
+	}
+
+	ScopedPropVariant( const ScopedPropVariant & ) = delete;
+	ScopedPropVariant& operator=( const ScopedPropVariant & ) = delete;
+};
+
+struct ScopedMediaBufferLock {
+	::IMFMediaBuffer*	mBuffer = nullptr;
+	BYTE*				mData = nullptr;
+	DWORD				mCurrentLength = 0;
+
+	ScopedMediaBufferLock( ::IMFMediaBuffer *buffer, bool queryLength )
+	{
+		HRESULT hr = buffer->Lock( &mData, NULL, queryLength ? &mCurrentLength : NULL );
+		if( FAILED( hr ) )
+			throw AudioFileExc( "Failed to lock IMFMediaBuffer.", hr );
+		mBuffer = buffer;
+	}
+
+	~ScopedMediaBufferLock()
+	{
+		if( mBuffer ) {
+			HRESULT hr = mBuffer->Unlock();
+			CI_ASSERT( SUCCEEDED( hr ) );
+		}
+	}
+
+	ScopedMediaBufferLock( const ScopedMediaBufferLock & ) = delete;
+	ScopedMediaBufferLock& operator=( const ScopedMediaBufferLock & ) = delete;
+};
+
+bool isFloatWaveFormat( const ::WAVEFORMATEX &wfx )
+{
+	if( wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT )
+		return true;
+	if( wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX ) ) {
+		const auto &ext = reinterpret_cast<const ::WAVEFORMATEXTENSIBLE &>( wfx );
+		return ext.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+	}
+	return false;
+}
+
+bool isPcmWaveFormat( const ::WAVEFORMATEX &wfx )
+{
+	if( wfx.wFormatTag == WAVE_FORMAT_PCM )
+		return true;
+	if( wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX ) ) {
+		const auto &ext = reinterpret_cast<const ::WAVEFORMATEXTENSIBLE &>( wfx );
+		return ext.SubFormat == KSDATAFORMAT_SUBTYPE_PCM;
+	}
+	return false;
+}
 
 ::GUID getMfAudioFormat( SampleType sampleType )
 {
@@ -103,7 +173,6 @@ SourceFileMediaFoundation::SourceFileMediaFoundation( const DataSourceRef &dataS
 SourceFileRef SourceFileMediaFoundation::cloneWithSampleRate( size_t sampleRate ) const
 {
 	auto result = make_shared<SourceFileMediaFoundation>( mDataSource, sampleRate );
-	result->initReader();
 	result->setupSampleRateConversion();
 
 	return result;
@@ -139,9 +208,14 @@ size_t SourceFileMediaFoundation::performRead( Buffer *buffer, size_t bufferFram
 		if( ! outNumFrames ) {
 			if( endOfFile ) {
 				// Whoops, IMFSourceReader::ReadSample() must of reported EOF before we reached the expected number of frames. I've seen this happen with mp3s.
-				// - so we'll just zero out the remaining frames, so the SourceFile receives the expected number of frames as reported when parsing the header.
-				mReadBuffer.zero();
-				outNumFrames = numFramesNeeded - readCount;
+				// - so we'll just zero out the remaining frames directly in the destination buffer.
+				size_t remaining = numFramesNeeded - readCount;
+				size_t writeOffset = bufferFrameOffset + readCount;
+				for( size_t ch = 0; ch < buffer->getNumChannels(); ch++ )
+					memset( buffer->getChannel( ch ) + writeOffset, 0, remaining * sizeof( float ) );
+
+				readCount += remaining;
+				break;
 			}
 			else {
 				CI_LOG_W( "Could not read the expected number of samples: " << numFramesNeeded << ", readCount: " << readCount );
@@ -167,25 +241,29 @@ size_t SourceFileMediaFoundation::performRead( Buffer *buffer, size_t bufferFram
 
 void SourceFileMediaFoundation::performSeek( size_t readPositionFrames )
 {
-	if( ! mCanSeek )
-		return;
-
-	mReadBufferPos = mFramesRemainingInReadBuffer = 0;
-
-	double positionSeconds = (double)readPositionFrames / (double)mSampleRate;
-	if( positionSeconds > mSeconds ) {
-		// don't attempt seek beyond bounds
-		return;
+	if( ! mCanSeek ) {
+		if( readPositionFrames == 0 && mReadPos == 0 )
+			return;
+		throw AudioFileExc( "SourceFileMediaFoundation: Source is not seekable." );
 	}
 
-	LONGLONG position = secondsToNanoSeconds( positionSeconds );
-	PROPVARIANT seekVar;
-	HRESULT hr = ::InitPropVariantFromInt64( position, &seekVar );
-	CI_ASSERT( hr == S_OK );
-	hr = mSourceReader->SetCurrentPosition( GUID_NULL, seekVar );
-	CI_ASSERT( hr == S_OK );
-	hr = PropVariantClear( &seekVar );
-	CI_ASSERT( hr == S_OK );
+	double positionSeconds = (double)readPositionFrames / (double)mSampleRate;
+	if( readPositionFrames >= mFileNumFrames || positionSeconds > mSeconds )
+		throw AudioFileExc( "SourceFileMediaFoundation: Seek position out of bounds." );
+
+	LONGLONG position = secondsToHundredNanoSeconds( positionSeconds );
+	ScopedPropVariant seekVar;
+	HRESULT hr = ::InitPropVariantFromInt64( position, &seekVar.value );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to initialize seek PROPVARIANT.", hr );
+
+	hr = mSourceReader->SetCurrentPosition( GUID_NULL, seekVar.value );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: IMFSourceReader::SetCurrentPosition() failed.", hr );
+
+	mReadBufferPos = mFramesRemainingInReadBuffer = 0;
+	mSeekTargetFrame = readPositionFrames;
+	mPendingSeekTrim = true;
 }
 
 // TODO: test setting MF_LOW_LATENCY attribute
@@ -194,181 +272,228 @@ void SourceFileMediaFoundation::initReader()
 	CI_ASSERT( mDataSource );
 	mFramesRemainingInReadBuffer = 0;
 
-	::IMFAttributes *attributes;
+	::IMFAttributes *attributes = nullptr;
 	HRESULT hr = ::MFCreateAttributes( &attributes, 1 );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to create MF attributes.", hr );
 	auto attributesPtr = ci::msw::makeComUnique( attributes );
 
-	::IMFSourceReader *sourceReader;
+	::IMFSourceReader *sourceReader = nullptr;
 
 	if( mDataSource->isFilePath() ) {
 		hr = ::MFCreateSourceReaderFromURL( mDataSource->getFilePath().wstring().c_str(), attributesPtr.get(), &sourceReader );
-		if( hr != S_OK ) {
+		if( FAILED( hr ) ) {
 			string errorString = string( "SourceFileMediaFoundation: Failed to create SourceReader from URL: " ) +  mDataSource->getFilePath().string(); 
 			if( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) )
 				errorString += ", file not found.";
-			throw AudioFileExc( errorString );
+			throw AudioFileExc( errorString, hr );
 		}
 	}
 	else {
 		mComIStream = ci::msw::makeComUnique( new ci::msw::ComIStream( mDataSource->createStream() ) );
-		::IMFByteStream *byteStream;
+		::IMFByteStream *byteStream = nullptr;
 		hr = ::MFCreateMFByteStreamOnStream( mComIStream.get(), &byteStream );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) )
+			throw AudioFileExc( "SourceFileMediaFoundation: Failed to create MFByteStream.", hr );
 		mByteStream = ci::msw::makeComUnique( byteStream );
 
 		hr = ::MFCreateSourceReaderFromByteStream( byteStream, attributesPtr.get(), &sourceReader );
-		if( hr != S_OK )
-			throw AudioFileExc( "SourceFileMediaFoundation: Failed to create SourceReader from resource." );
+		if( FAILED( hr ) )
+			throw AudioFileExc( "SourceFileMediaFoundation: Failed to create SourceReader from resource.", hr );
 	}
 
 	mSourceReader = ci::msw::makeComUnique( sourceReader );
 
-	// get files native format
-	::IMFMediaType *nativeType;
-	::WAVEFORMATEX *nativeFormat;
-	UINT32 formatSize;
+	// get file's native format to pick preferred output subtype
+	::IMFMediaType *nativeType = nullptr;
+	::WAVEFORMATEX *nativeFormatRaw = nullptr;
+	UINT32 formatSize = 0;
 	hr = mSourceReader->GetNativeMediaType( MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &nativeType );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to get native media type.", hr );
 	auto nativeTypeUnique = ci::msw::makeComUnique( nativeType );
 
-	hr = ::MFCreateWaveFormatExFromMFMediaType( nativeType, &nativeFormat, &formatSize );
-	CI_ASSERT( hr == S_OK );
+	hr = ::MFCreateWaveFormatExFromMFMediaType( nativeType, &nativeFormatRaw, &formatSize );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to create WAVEFORMATEX from native media type.", hr );
+	unique_ptr<::WAVEFORMATEX, decltype( &::CoTaskMemFree )> nativeFormat( nativeFormatRaw, &::CoTaskMemFree );
 
-	mNumChannels = nativeFormat->nChannels;
-	mSampleRate = nativeFormat->nSamplesPerSec;
-
-	GUID outputSubType = MFAudioFormat_PCM; // default to PCM 16-bit int, upgrade if we can.
-	mSampleType = SampleType::INT_16;
-
-	if( nativeFormat->wBitsPerSample == 32 ) {
-		mSampleType = SampleType::FLOAT_32;
+	GUID outputSubType = MFAudioFormat_PCM; // default to PCM int, upgrade to float for 32-bit sources (float or int32)
+	if( nativeFormat->wBitsPerSample == 32 )
 		outputSubType = MFAudioFormat_Float;
-	}
-	else if( nativeFormat->wBitsPerSample == 24 ) {
-		mSampleType = SampleType::INT_24;
-		if( mNumChannels > 1 )
-			mBitConverterBuffer.setSize( getMaxFramesPerRead(), mNumChannels );
-	}
 
-	::CoTaskMemFree( nativeFormat );
+	// set output type, which loads the proper decoder:
+	::IMFMediaType *outputType = nullptr;
+	hr = ::MFCreateMediaType( &outputType );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to create output media type.", hr );
+	auto outputTypeRef = ci::msw::makeComUnique( outputType );
+	hr = outputTypeRef->SetGUID( MF_MT_MAJOR_TYPE, MFMediaType_Audio );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to set major media type.", hr );
+	hr = outputTypeRef->SetGUID( MF_MT_SUBTYPE, outputSubType );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to set output media subtype.", hr );
+
+	hr = mSourceReader->SetCurrentMediaType( MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, outputTypeRef.get() );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to set current media type.", hr );
+
+	// after the decoder is loaded, query the complete negotiated output type
+	::IMFMediaType *completeOutputType = nullptr;
+	hr = mSourceReader->GetCurrentMediaType( MF_SOURCE_READER_FIRST_AUDIO_STREAM, &completeOutputType );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to get complete output media type.", hr );
+	auto completeOutputTypeUnique = ci::msw::makeComUnique( completeOutputType );
+
+	::WAVEFORMATEX *formatRaw = nullptr;
+	hr = ::MFCreateWaveFormatExFromMFMediaType( completeOutputType, &formatRaw, &formatSize );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to create WAVEFORMATEX from output media type.", hr );
+	unique_ptr<::WAVEFORMATEX, decltype( &::CoTaskMemFree )> format( formatRaw, &::CoTaskMemFree );
+
+	mNumChannels = format->nChannels;
+	mSampleRate = format->nSamplesPerSec;
+	if( mNumChannels == 0 || mSampleRate == 0 )
+		throw AudioFormatExc( "SourceFileMediaFoundation: Negotiated output format has 0 channels or 0 sample rate." );
+
+	if( isFloatWaveFormat( *format ) && format->wBitsPerSample == 32 ) {
+		mSampleType = SampleType::FLOAT_32;
+	}
+	else if( isPcmWaveFormat( *format ) && format->wBitsPerSample == 24 ) {
+		mSampleType = SampleType::INT_24;
+	}
+	else if( isPcmWaveFormat( *format ) && format->wBitsPerSample == 16 ) {
+		mSampleType = SampleType::INT_16;
+	}
+	else {
+		throw AudioFormatExc( "SourceFileMediaFoundation: Unsupported negotiated PCM format: " + waveFormatToString( *format ) );
+	}
 
 	mBytesPerSample = getBytesPerSample( mSampleType );
 	mReadBuffer.setSize( getMaxFramesPerRead(), mNumChannels );
 
-	// set output type, which loads the proper decoder:
-	::IMFMediaType *outputType;
-	hr = ::MFCreateMediaType( &outputType );
-	auto outputTypeRef = ci::msw::makeComUnique( outputType );
-	hr = outputTypeRef->SetGUID( MF_MT_MAJOR_TYPE, MFMediaType_Audio );
-	CI_ASSERT( hr == S_OK );
-	hr = outputTypeRef->SetGUID( MF_MT_SUBTYPE, outputSubType );
-	CI_ASSERT( hr == S_OK );
-
-	hr = mSourceReader->SetCurrentMediaType( MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, outputTypeRef.get() );
-	CI_ASSERT( hr == S_OK );
-
-	// after the decoder is loaded, we have to now get the 'complete' output type before retrieving its format
-	::IMFMediaType *completeOutputType;
-	hr = mSourceReader->GetCurrentMediaType( MF_SOURCE_READER_FIRST_AUDIO_STREAM, &completeOutputType );
-	CI_ASSERT( hr == S_OK );
-
-	::WAVEFORMATEX *format;
-	hr = ::MFCreateWaveFormatExFromMFMediaType( completeOutputType, &format, &formatSize );
-	CI_ASSERT( hr == S_OK );
-	::CoTaskMemFree( format );
-
 	// get seconds:
-	::PROPVARIANT durationProp;
-	hr = mSourceReader->GetPresentationAttribute( MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &durationProp );
-	CI_ASSERT( hr == S_OK );
-	LONGLONG duration = durationProp.uhVal.QuadPart;
+	ScopedPropVariant durationProp;
+	hr = mSourceReader->GetPresentationAttribute( MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &durationProp.value );
+	if( FAILED( hr ) || ( durationProp.value.vt != VT_UI8 && durationProp.value.vt != VT_I8 ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Failed to get presentation duration.", hr );
+	LONGLONG duration = ( durationProp.value.vt == VT_UI8 ) ? static_cast<LONGLONG>( durationProp.value.uhVal.QuadPart ) : durationProp.value.hVal.QuadPart;
 	
-	mSeconds = nanoSecondsToSeconds( duration );
-	mNumFrames = mFileNumFrames = size_t( mSeconds * (double)mSampleRate );
+	mSeconds = hundredNanoSecondsToSeconds( duration );
+	double totalFrames = std::round( mSeconds * (double)mSampleRate );
+	if( totalFrames < 0.0 || totalFrames >= static_cast<double>( numeric_limits<size_t>::max() ) )
+		throw AudioFileExc( "SourceFileMediaFoundation: Audio duration exceeds representable frame count." );
+	mNumFrames = mFileNumFrames = static_cast<size_t>( totalFrames );
 
-	::PROPVARIANT seekProp;
-	hr = mSourceReader->GetPresentationAttribute( MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS, &seekProp );
-	CI_ASSERT( hr == S_OK );
-	ULONG flags = seekProp.ulVal;
-	mCanSeek = ( ( flags & MFMEDIASOURCE_CAN_SEEK ) == MFMEDIASOURCE_CAN_SEEK );
+	ScopedPropVariant seekProp;
+	hr = mSourceReader->GetPresentationAttribute( MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS, &seekProp.value );
+	if( SUCCEEDED( hr ) && seekProp.value.vt == VT_UI4 ) {
+		ULONG flags = seekProp.value.ulVal;
+		mCanSeek = ( ( flags & MFMEDIASOURCE_CAN_SEEK ) == MFMEDIASOURCE_CAN_SEEK );
+	}
+	else {
+		mCanSeek = false;
+	}
 }
 
 size_t SourceFileMediaFoundation::processNextReadSample( bool *endOfFile )
 {
-	::IMFSample *mediaSample;
-	DWORD streamFlags = 0;
-	LONGLONG timeStamp;
 	*endOfFile = false;
-	HRESULT hr = mSourceReader->ReadSample( MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, &streamFlags, &timeStamp, &mediaSample );
-	CI_ASSERT( hr == S_OK );
 
-	if( streamFlags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED ) {
-		CI_LOG_W( "type change unhandled" );
-		return 0;
-	}
-	if( streamFlags & MF_SOURCE_READERF_ENDOFSTREAM ) {
-		*endOfFile = true;
-		return 0;
-	}
-	if( ! mediaSample ) {
-		// out of samples
-		mediaSample->Release();
-		return 0;
-	}
+	while( true ) {
+		::IMFSample *mediaSample = nullptr;
+		DWORD streamFlags = 0;
+		LONGLONG timeStamp = 0;
+		HRESULT hr = mSourceReader->ReadSample( MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, &streamFlags, &timeStamp, &mediaSample );
+		if( FAILED( hr ) )
+			throw AudioFileExc( "SourceFileMediaFoundation: IMFSourceReader::ReadSample() failed.", hr );
 
-	auto samplePtr = ci::msw::makeComUnique( mediaSample );
+		auto samplePtr = ci::msw::makeComUnique( mediaSample );
 
-	DWORD bufferCount;
-	hr = samplePtr->GetBufferCount( &bufferCount );
-	CI_ASSERT( hr == S_OK );
-
-	CI_ASSERT( bufferCount == 1 ); // just looking out for a file type with more than one buffer.. haven't seen one yet.
-
-	// get the buffer
-	::IMFMediaBuffer *mediaBuffer;
-	BYTE *audioData = NULL;
-	DWORD audioDataLength;
-
-	hr = samplePtr->ConvertToContiguousBuffer( &mediaBuffer );
-	hr = mediaBuffer->Lock( &audioData, NULL, &audioDataLength );
-
-	size_t numChannels = mNumChannels;
-	size_t numFramesRead = audioDataLength / ( mBytesPerSample * numChannels );
-
-	mReadBuffer.setNumFrames( numFramesRead );
-
-	if( mSampleType == SampleType::FLOAT_32 ) {
-		float *sourceFloatSamples = (float *)audioData;
-		if( numChannels == 1 )
-			memcpy( mReadBuffer.getData(), sourceFloatSamples, numFramesRead * sizeof( float ) );
-		else
-			dsp::deinterleave( sourceFloatSamples, mReadBuffer.getData(), mReadBuffer.getNumFrames(), numChannels, numFramesRead );
-	}
-	else if( mSampleType == SampleType::INT_16 ) {
-		int16_t *sourceInt16Samples = (int16_t *)audioData;
-		dsp::deinterleave( sourceInt16Samples, mReadBuffer.getData(), mReadBuffer.getNumFrames(), numChannels, numFramesRead );
-	}
-	else if( mSampleType == SampleType::INT_24 ) {
-		const char *sourceInt24Samples = (const char *)audioData;
-		if( numChannels == 1 )
-			dsp::convertInt24ToFloat( sourceInt24Samples, mReadBuffer.getData(), numFramesRead );
-		else {
-			if( mBitConverterBuffer.getNumFrames() != numFramesRead )
-				mBitConverterBuffer.setNumFrames( numFramesRead );
-
-			dsp::convertInt24ToFloat( sourceInt24Samples, mBitConverterBuffer.getData(), numFramesRead * numChannels );
-			dsp::deinterleave( mBitConverterBuffer.getData(), mReadBuffer.getData(), mReadBuffer.getNumFrames(), numChannels, numFramesRead );
+		if( streamFlags & MF_SOURCE_READERF_ERROR )
+			throw AudioFileExc( "SourceFileMediaFoundation: IMFSourceReader reported stream error." );
+		if( streamFlags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED ) {
+			CI_LOG_W( "type change unhandled" );
+			return 0;
 		}
+		if( streamFlags & MF_SOURCE_READERF_ENDOFSTREAM ) {
+			mPendingSeekTrim = false;
+			*endOfFile = true;
+			return 0;
+		}
+		if( ! samplePtr ) {
+			if( streamFlags & MF_SOURCE_READERF_STREAMTICK )
+				continue;
+			// out of samples
+			return 0;
+		}
+
+		DWORD bufferCount = 0;
+		hr = samplePtr->GetBufferCount( &bufferCount );
+		if( FAILED( hr ) )
+			throw AudioFileExc( "SourceFileMediaFoundation: IMFSample::GetBufferCount() failed.", hr );
+		if( bufferCount == 0 )
+			return 0;
+
+		CI_ASSERT( bufferCount == 1 ); // just looking out for a file type with more than one buffer.. haven't seen one yet.
+
+		// get the buffer
+		::IMFMediaBuffer *mediaBuffer = nullptr;
+		hr = samplePtr->ConvertToContiguousBuffer( &mediaBuffer );
+		if( FAILED( hr ) || ! mediaBuffer )
+			throw AudioFileExc( "SourceFileMediaFoundation: IMFSample::ConvertToContiguousBuffer() failed.", hr );
+		auto mediaBufferPtr = ci::msw::makeComUnique( mediaBuffer );
+
+		ScopedMediaBufferLock bufferLock( mediaBufferPtr.get(), true );
+		BYTE *audioData = bufferLock.mData;
+		DWORD audioDataLength = bufferLock.mCurrentLength;
+
+		size_t numChannels = mNumChannels;
+		size_t numFramesRead = audioDataLength / ( mBytesPerSample * numChannels );
+
+		// After a seek, compressed codecs (e.g. MP3/AAC) may return frames starting before the requested timestamp.
+		// Discard frames preceding mSeekTargetFrame so reads begin accurately at the seek target.
+		size_t trimFrames = 0;
+		if( mPendingSeekTrim ) {
+			if( timeStamp >= 0 ) {
+				size_t sampleStartFrame = hundredNanoSecondsToFrames( timeStamp, mSampleRate );
+				if( sampleStartFrame + numFramesRead <= mSeekTargetFrame )
+					continue;
+				if( sampleStartFrame < mSeekTargetFrame )
+					trimFrames = mSeekTargetFrame - sampleStartFrame;
+			}
+			mPendingSeekTrim = false;
+		}
+
+		size_t keptFrames = numFramesRead - trimFrames;
+		const BYTE *trimmedAudioData = audioData + trimFrames * mBytesPerSample * numChannels;
+
+		mReadBuffer.setNumFrames( keptFrames );
+
+		if( mSampleType == SampleType::FLOAT_32 ) {
+			const float *sourceFloatSamples = (const float *)trimmedAudioData;
+			if( numChannels == 1 )
+				memcpy( mReadBuffer.getData(), sourceFloatSamples, keptFrames * sizeof( float ) );
+			else
+				dsp::deinterleave( sourceFloatSamples, mReadBuffer.getData(), mReadBuffer.getNumFrames(), numChannels, keptFrames );
+		}
+		else if( mSampleType == SampleType::INT_16 ) {
+			const int16_t *sourceInt16Samples = (const int16_t *)trimmedAudioData;
+			dsp::deinterleave( sourceInt16Samples, mReadBuffer.getData(), mReadBuffer.getNumFrames(), numChannels, keptFrames );
+		}
+		else if( mSampleType == SampleType::INT_24 ) {
+			const char *sourceInt24Samples = (const char *)trimmedAudioData;
+			if( numChannels == 1 )
+				dsp::convertInt24ToFloat( sourceInt24Samples, mReadBuffer.getData(), keptFrames );
+			else
+				dsp::deinterleaveInt24ToFloat( sourceInt24Samples, mReadBuffer.getData(), mReadBuffer.getNumFrames(), numChannels, keptFrames );
+		}
+		else
+			CI_ASSERT_NOT_REACHABLE();
+
+		return keptFrames;
 	}
-	else
-		CI_ASSERT_NOT_REACHABLE();
-
-	hr = mediaBuffer->Unlock();
-	CI_ASSERT( hr == S_OK );
-
-	mediaBuffer->Release();
-	return numFramesRead;
 }
 
 // From what I can tell, there is no straightforward way to ask Media Foundation for a list of extensions that relate to the decoders it supports
@@ -411,13 +536,13 @@ TargetFileMediaFoundation::TargetFileMediaFoundation( const DataTargetRef &dataT
 {
 	MediaFoundationInitializer::initMediaFoundation();
 
-	::IMFSinkWriter *sinkWriter;
+	::IMFSinkWriter *sinkWriter = nullptr;
 	HRESULT hr = ::MFCreateSinkWriterFromURL( dataTarget->getFilePath().wstring().c_str(), NULL, NULL, &sinkWriter );
-	if( hr != S_OK ) {
+	if( FAILED( hr ) ) {
 		string errorString = string( "TargetFileMediaFoundation: Failed to create SinkWriter from URL: " ) +  dataTarget->getFilePath().string(); 
 		if( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) )
 			errorString += ", file not found.";
-		throw AudioFileExc( errorString );
+		throw AudioFileExc( errorString, hr );
 	}
 
 	mSinkWriter = ci::msw::makeComUnique( sinkWriter );
@@ -429,50 +554,39 @@ TargetFileMediaFoundation::TargetFileMediaFoundation( const DataTargetRef &dataT
 
 	// Set the output media type.
 
-	IMFMediaType *mediaType;
+	IMFMediaType *mediaType = nullptr;
 	hr = ::MFCreateMediaType( &mediaType );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to create media type.", hr );
 	auto mediaTypeManaged = ci::msw::makeComUnique( mediaType );
 
-	hr = mediaType->SetGUID( MF_MT_MAJOR_TYPE, MFMediaType_Audio );
-	CI_ASSERT( hr == S_OK );
-
 	const ::GUID audioFormat = getMfAudioFormat( mSampleType );
-	hr = mediaType->SetGUID( MF_MT_SUBTYPE, audioFormat );
-	CI_ASSERT( hr == S_OK );
-
-	hr = mediaType->SetUINT32( MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>( mSampleRate ) );
-	CI_ASSERT( hr == S_OK );
-
-	hr = mediaType->SetUINT32( MF_MT_AUDIO_BITS_PER_SAMPLE, static_cast<UINT32>( bitsPerSample ) );
-	CI_ASSERT( hr == S_OK );
-
-	hr = mediaType->SetUINT32( MF_MT_AUDIO_BLOCK_ALIGNMENT, static_cast<UINT32>( blockAlignment ) );
-	CI_ASSERT( hr == S_OK );
-
-	hr = mediaType->SetUINT32( MF_MT_AUDIO_AVG_BYTES_PER_SECOND, static_cast<UINT32>( averageBytesPerSecond ) );
-	CI_ASSERT( hr == S_OK );
-
-	hr = mediaType->SetUINT32( MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>( mNumChannels ) );
-	CI_ASSERT( hr == S_OK );
-
-	hr = mediaType->SetUINT32( MF_MT_ALL_SAMPLES_INDEPENDENT, 1 );
-	CI_ASSERT( hr == S_OK );
-
-	hr = mediaType->SetUINT32( MF_MT_FIXED_SIZE_SAMPLES, 1 );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr = mediaType->SetGUID( MF_MT_MAJOR_TYPE, MFMediaType_Audio ) )
+		|| FAILED( hr = mediaType->SetGUID( MF_MT_SUBTYPE, audioFormat ) )
+		|| FAILED( hr = mediaType->SetUINT32( MF_MT_AUDIO_SAMPLES_PER_SECOND, static_cast<UINT32>( mSampleRate ) ) )
+		|| FAILED( hr = mediaType->SetUINT32( MF_MT_AUDIO_BITS_PER_SAMPLE, static_cast<UINT32>( bitsPerSample ) ) )
+		|| FAILED( hr = mediaType->SetUINT32( MF_MT_AUDIO_BLOCK_ALIGNMENT, static_cast<UINT32>( blockAlignment ) ) )
+		|| FAILED( hr = mediaType->SetUINT32( MF_MT_AUDIO_AVG_BYTES_PER_SECOND, static_cast<UINT32>( averageBytesPerSecond ) ) )
+		|| FAILED( hr = mediaType->SetUINT32( MF_MT_AUDIO_NUM_CHANNELS, static_cast<UINT32>( mNumChannels ) ) )
+		|| FAILED( hr = mediaType->SetUINT32( MF_MT_ALL_SAMPLES_INDEPENDENT, 1 ) )
+		|| FAILED( hr = mediaType->SetUINT32( MF_MT_FIXED_SIZE_SAMPLES, 1 ) ) )
+	{
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to configure output media type.", hr );
+	}
 
 	hr = mSinkWriter->AddStream( mediaType, &mStreamIndex );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to add stream to SinkWriter.", hr );
 
 	// Tell the sink writer to start accepting data.
 	hr = mSinkWriter->BeginWriting();
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to begin writing.", hr );
 }
 
 TargetFileMediaFoundation::~TargetFileMediaFoundation()
 {
-	if( mSinkWriter && mSamplesWritten ) {
+	if( mSinkWriter && mNumFramesWritten > 0 ) {
 		HRESULT hr = mSinkWriter->Finalize();
 		CI_VERIFY( hr == S_OK );
 	}
@@ -480,74 +594,80 @@ TargetFileMediaFoundation::~TargetFileMediaFoundation()
 
 void TargetFileMediaFoundation::performWrite( const Buffer *buffer, size_t numFrames, size_t frameOffset )
 {
+	if( ! buffer )
+		throw AudioFileExc( "TargetFileMediaFoundation: Null buffer." );
+	if( buffer->getNumChannels() != mNumChannels )
+		throw AudioFormatExc( "TargetFileMediaFoundation: Buffer channel count (" + to_string( buffer->getNumChannels() ) + ") does not match target channel count (" + to_string( mNumChannels ) + ")." );
+	if( frameOffset > buffer->getNumFrames() || numFrames > buffer->getNumFrames() - frameOffset )
+		throw AudioFileExc( "TargetFileMediaFoundation: Write frame range out of bounds." );
+
+	const uint64_t bytesPerFrame = static_cast<uint64_t>( mNumChannels ) * static_cast<uint64_t>( mSampleSize );
+	if( bytesPerFrame > 0 && static_cast<uint64_t>( numFrames ) > static_cast<uint64_t>( numeric_limits<DWORD>::max() ) / bytesPerFrame )
+		throw AudioFileExc( "TargetFileMediaFoundation: Write byte size exceeds DWORD limit." );
+	const DWORD bufferSizeBytes = static_cast<DWORD>( static_cast<uint64_t>( numFrames ) * bytesPerFrame );
+
 	// create media sample
-	::IMFSample *mediaSample;
+	::IMFSample *mediaSample = nullptr;
 	HRESULT hr = ::MFCreateSample( &mediaSample );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to create media sample.", hr );
 
 	auto samplePtr = ci::msw::makeComUnique( mediaSample );
 
-	double lengthSeconds = (double)numFrames / (double)mSampleRate;
-	const LONGLONG sampleDuration = secondsToNanoSeconds( lengthSeconds );
-	hr = mediaSample->SetSampleDuration( sampleDuration );
-	CI_ASSERT( hr == S_OK );
-
-	double currentTimeSeconds = (double)frameOffset / (double)mSampleRate;
-	const LONGLONG sampleTime = secondsToNanoSeconds( currentTimeSeconds );
-	hr = mediaSample->SetSampleTime( sampleTime );
-	CI_ASSERT( hr == S_OK );
+	const LONGLONG sampleTime = secondsToHundredNanoSeconds( (double)mNumFramesWritten / (double)mSampleRate );
+	const LONGLONG endTime = secondsToHundredNanoSeconds( (double)( mNumFramesWritten + numFrames ) / (double)mSampleRate );
+	const LONGLONG sampleDuration = endTime - sampleTime;
+	if( FAILED( hr = mediaSample->SetSampleDuration( sampleDuration ) )
+		|| FAILED( hr = mediaSample->SetSampleTime( sampleTime ) ) )
+	{
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to set sample timing.", hr );
+	}
 
 	// create media buffer and fill with audio samples.
-
-	const DWORD bufferSizeBytes = static_cast<DWORD>( numFrames * buffer->getNumChannels() * mSampleSize );
-	::IMFMediaBuffer *mediaBuffer;
+	::IMFMediaBuffer *mediaBuffer = nullptr;
 	hr = ::MFCreateMemoryBuffer( bufferSizeBytes, &mediaBuffer );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to create memory buffer.", hr );
+	auto mediaBufferPtr = ci::msw::makeComUnique( mediaBuffer );
 
-	hr = mediaBuffer->SetCurrentLength( bufferSizeBytes );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr = mediaBuffer->SetCurrentLength( bufferSizeBytes ) ) )
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to set memory buffer length.", hr );
 
-	hr = mediaSample->AddBuffer( mediaBuffer );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr = mediaSample->AddBuffer( mediaBuffer ) ) )
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to add buffer to media sample.", hr );
 
-	BYTE *audioData;
-	hr = mediaBuffer->Lock( &audioData, NULL, NULL );
-	CI_ASSERT( hr == S_OK );
+	{
+		ScopedMediaBufferLock bufferLock( mediaBuffer, false );
+		BYTE *audioData = bufferLock.mData;
 
-	if( mSampleType == SampleType::FLOAT_32 ) {
-		float *destFloatSamples = (float *)audioData;
-		if( mNumChannels == 1 )
-			memcpy( destFloatSamples, buffer->getData(), numFrames * mSampleSize );
-		else
-			dsp::interleave( buffer->getData(), destFloatSamples, buffer->getNumFrames(), mNumChannels, numFrames );
-	}
-	else if( mSampleType == SampleType::INT_16 ) {
-		int16_t *destInt16Samples = (int16_t *)audioData;
-		dsp::interleave( buffer->getData(), destInt16Samples, buffer->getNumFrames(), mNumChannels, numFrames );
-	}
-	else if( mSampleType == SampleType::INT_24 ) {
-		char *destInt24Samples = (char *)audioData;
-		if( mNumChannels == 1 )
-			dsp::convertFloatToInt24( buffer->getData(), destInt24Samples, numFrames );
-		else {
-			if( mBitConverterBuffer.getNumFrames() != numFrames || mBitConverterBuffer.getNumChannels() != mNumChannels  )
-				mBitConverterBuffer.setSize( numFrames, mNumChannels );
-
-			dsp::interleaveBuffer( buffer, &mBitConverterBuffer );
-			dsp::convertFloatToInt24( mBitConverterBuffer.getData(), destInt24Samples, numFrames * mNumChannels );
+		const float *sourceData = buffer->getData() + frameOffset;
+		if( mSampleType == SampleType::FLOAT_32 ) {
+			float *destFloatSamples = (float *)audioData;
+			if( mNumChannels == 1 )
+				memcpy( destFloatSamples, sourceData, numFrames * mSampleSize );
+			else
+				dsp::interleave( sourceData, destFloatSamples, buffer->getNumFrames(), mNumChannels, numFrames );
 		}
+		else if( mSampleType == SampleType::INT_16 ) {
+			int16_t *destInt16Samples = (int16_t *)audioData;
+			dsp::interleave( sourceData, destInt16Samples, buffer->getNumFrames(), mNumChannels, numFrames );
+		}
+		else if( mSampleType == SampleType::INT_24 ) {
+			char *destInt24Samples = (char *)audioData;
+			if( mNumChannels == 1 )
+				dsp::convertFloatToInt24( sourceData, destInt24Samples, numFrames );
+			else
+				dsp::interleaveFloatToInt24( sourceData, destInt24Samples, buffer->getNumFrames(), mNumChannels, numFrames );
+		}
+		else
+			CI_ASSERT_NOT_REACHABLE();
 	}
-
-	else
-		CI_ASSERT_NOT_REACHABLE();
-
-	hr = mediaBuffer->Unlock();
-	CI_ASSERT( hr == S_OK );
 
 	hr = mSinkWriter->WriteSample( mStreamIndex, mediaSample );
-	CI_ASSERT( hr == S_OK );
+	if( FAILED( hr ) )
+		throw AudioFileExc( "TargetFileMediaFoundation: Failed to write sample.", hr );
 
-	mSamplesWritten = true;
+	mNumFramesWritten += numFrames;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -557,21 +677,32 @@ void TargetFileMediaFoundation::performWrite( const Buffer *buffer, size_t numFr
 // static
 void MediaFoundationInitializer::initMediaFoundation()
 {
-	if( ! sIsMfInitialized ) {
-		sIsMfInitialized = true;
+	// COM initialization is per-thread. If the caller already initialized COM on this thread
+	// (e.g. via a scoped CoInitializeEx/CoUninitialize), leave their apartment untouched;
+	// otherwise initialize COM via Cinder's helper so bare worker threads work out of the box.
+	::APTTYPE aptType = APTTYPE_CURRENT;
+	::APTTYPEQUALIFIER aptQualifier = APTTYPEQUALIFIER_NONE;
+	HRESULT aptHr = ::CoGetApartmentType( &aptType, &aptQualifier );
+	if( aptHr == CO_E_NOTINITIALIZED || ( SUCCEEDED( aptHr ) && aptQualifier == APTTYPEQUALIFIER_IMPLICIT_MTA ) )
 		ci::msw::initializeCom();
+
+	std::lock_guard<std::mutex> lock( getMfInitMutex() );
+	if( ! sIsMfInitialized ) {
 		HRESULT hr = ::MFStartup( MF_VERSION );
-		CI_ASSERT( hr == S_OK );
+		if( FAILED( hr ) )
+			throw AudioFileExc( "Failed to initialize Media Foundation.", hr );
+		sIsMfInitialized = true;
 	}
 }
 
 // static
 void MediaFoundationInitializer::shutdownMediaFoundation()
 {
+	std::lock_guard<std::mutex> lock( getMfInitMutex() );
 	if( sIsMfInitialized ) {
-		sIsMfInitialized = false;
 		HRESULT hr = ::MFShutdown();
-		CI_ASSERT( hr == S_OK );
+		CI_ASSERT( SUCCEEDED( hr ) );
+		sIsMfInitialized = false;
 	}
 }
 
