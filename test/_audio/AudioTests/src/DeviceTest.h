@@ -11,6 +11,9 @@
 #include "cinder/audio/MonitorNode.h"
 #include "cinder/audio/SampleRecorderNode.h"
 
+#include <atomic>
+#include <string>
+
 class DeviceTest : public AudioTest {
   public:
 	DeviceTest();
@@ -38,16 +41,28 @@ class DeviceTest : public AudioTest {
 	void setupSendStereo();
 
 	void setupSubTest( const std::string &testName );
+	void runRapidToggleStress();
+	void runInitDestroySoak();
+	void triggerRenderException();
+	void startLoopbackCheck();
+	void finishLoopbackCheck();
 
 	ci::audio::InputDeviceNodeRef		mInputDeviceNode;
 	ci::audio::OutputDeviceNodeRef		mOutputDeviceNode;
 	ci::audio::MonitorNodeRef			mMonitor;
+	ci::audio::MonitorSpectralNodeRef	mLoopbackSpectral;
 	ci::audio::BufferRecorderNodeRef	mRecorder;
 	ci::audio::GainNodeRef				mGain;
 	ci::audio::GenNodeRef				mGen;
-
+	ci::audio::NodeRef					mThrowingNode;
+	ci::signals::ScopedConnection		mParamsDidChangeConn;
 
 	int mSendChannel = 2;
+	uint64_t mUnderrunCount = 0;
+	uint64_t mOverrunCount = 0;
+	bool mLoopbackCheckActive = false;
+	double mLoopbackCheckEndTime = 0.0;
+	std::string mStatusMessage;
 
 	ci::Anim<float> mInputDeviceNodeUnderrunFade, mInputDeviceNodeOverrunFade, mOutputDeviceNodeClipFade;
 	ci::Anim<float> mViewYOffset; // for iOS keyboard

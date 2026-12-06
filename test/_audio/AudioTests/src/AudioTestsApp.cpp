@@ -168,8 +168,12 @@ void AudioTestsApp::keyDown( app::KeyEvent event )
 		}
 	}
 	else if( event.getCode() == app::KeyEvent::KEY_SLASH ) {
-		audio::master()->setEnabled( ! audio::master()->isEnabled() );
-		CI_LOG_I( "ImGui enabled: " << mImGuiEnabled );
+		try {
+			audio::master()->setEnabled( ! audio::master()->isEnabled() );
+		}
+		catch( const std::exception &exc ) {
+			CI_LOG_E( "Context::setEnabled() failed: " << exc.what() );
+		}
 	}
 
 	//if( ! handled ) {
@@ -249,7 +253,7 @@ void showNodeFn( audio::Node *node, bool expand, audio::Node **hovered, set<audi
 	im::PushStyleColor( ImGuiCol_Text, node->isEnabled() ? ImVec4( 1, 1, 1, 1 ) : im::GetStyleColorVec4( ImGuiCol_TextDisabled ) );
 	if( node->getNumConnectedInputs() > 0 ) {
 		if( expand )
-			im::SetNextTreeNodeOpen( true );
+			im::SetNextItemOpen( true );
 
 		if( im::TreeNodeEx( label.c_str(), treeNodeFlags ) ) {
 
@@ -298,7 +302,8 @@ void showContextGraph( ci::audio::Context *ctx )
 
 	im::BeginChild( "Context Graph", vec2( 0, im::GetWindowHeight() - 100 ) );
 	audio::Node *hovered = nullptr;
-	showNodeFn( ctx->getOutput().get(), expand, &hovered, traversedNodes );
+	if( auto output = ctx->getOutput() )
+		showNodeFn( output.get(), expand, &hovered, traversedNodes );
 
 	const auto autoPulledNodes = ctx->getAutoPulledNodes();
 	if( autoPulledNodes.size() > 0 ) {
@@ -375,7 +380,12 @@ void AudioTestsApp::updateImGui()
 
 		bool audioEnabled = audio::master()->isEnabled();
 		if( im::Checkbox( "enabled ('/')", &audioEnabled ) ) {
-			audio::master()->setEnabled( audioEnabled );
+			try {
+				audio::master()->setEnabled( audioEnabled );
+			}
+			catch( const std::exception &exc ) {
+				CI_LOG_E( "Context::setEnabled() failed: " << exc.what() );
+			}
 		}
 
 		if( im::Button( "print audio graph" ) ) {
@@ -423,6 +433,7 @@ void AudioTestsApp::updateContextUI()
 	auto ctx = audio::master();
 
 	im::Text( "dsp %s, samplerate: %d, frames per block: %d", ( ctx->isEnabled() ? "enabled" : "disabled" ), (int)ctx->getSampleRate(), (int)ctx->getFramesPerBlock() );
+	im::Text( "processed frames: %llu (%.2fs)", (unsigned long long)ctx->getNumProcessedFrames(), ctx->getNumProcessedSeconds() );
 	im::Separator();
 	showContextGraph( ctx );
 
