@@ -34,6 +34,7 @@ if( MSVC OR WIN32 )
 	list( APPEND SOURCES
 		${UNIT_DIR}/src/ComPtrTest.cpp
 		${UNIT_DIR}/src/audio/MswUtilUnit.cpp
+		${UNIT_DIR}/src/audio/SourceFileMswSeekUnit.cpp
 	)
 endif()
 
