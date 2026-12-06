@@ -44,7 +44,15 @@
 #include <avrt.h>
 #pragma comment(lib, "avrt.lib")
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <thread>
 
 #if( _WIN32_WINNT >= 0x0A00 ) // Windows 10
 	#define HAVE_AUDIO_CLIENT_3
@@ -64,24 +72,210 @@ namespace {
 
 const size_t RINGBUFFER_PADDING_FACTOR = 2;
 
-// According to the docs, the only guarunteed way to find an acceptable format is to try IAudioClient::IsFormatSupported() repeatedly until you find one.
-// - PKEY_AudioEngine_DeviceFormat docs state that it should not be used for the format in exclusive mode as it still might not be acceptable.
-// - Documentation on 'Device Formats' recommends that we try all possible formats as both WAVEFORMATEXTENSIBLE and WAVEFORMATEX
-// - TODO: try more formats, like INT_32 and INT_24 / INT_20 in both 24-bit and 32-bit container
-//		- both will need consideration when converting
-struct PossibleFormat {
-	SampleType	mSampleType;
-	size_t		mBitsPerSample;
-	bool		mUseExtensible;
+enum class WasapiSampleFormat {
+	FLOAT_32,
+	INT_32,
+	INT_24_IN_32,
+	INT_24,
+	INT_16
 };
 
-const array<PossibleFormat, 5> possibleFormats = { {
-	{ SampleType::FLOAT_32, 32, true },
-	{ SampleType::INT_24, 24, true },
-	{ SampleType::INT_24, 24, false },
-	{ SampleType::INT_16, 16, true },
-	{ SampleType::INT_16, 16, false }
+// According to the docs, the only guaranteed way to find an acceptable format is to try IAudioClient::IsFormatSupported() repeatedly until you find one.
+// - PKEY_AudioEngine_DeviceFormat docs state that it should not be used for the format in exclusive mode as it still might not be acceptable.
+// - Documentation on 'Device Formats' recommends that we try all possible formats as both WAVEFORMATEXTENSIBLE and WAVEFORMATEX.
+struct PossibleFormat {
+	WasapiSampleFormat	mSampleFormat;
+	size_t				mBitsPerSample;
+	size_t				mValidBitsPerSample;
+	bool				mUseExtensible;
+};
+
+const array<PossibleFormat, 8> possibleFormats = { {
+	{ WasapiSampleFormat::FLOAT_32,		32, 32, true },
+	{ WasapiSampleFormat::INT_32,		32, 32, true },
+	{ WasapiSampleFormat::INT_32,		32, 32, false },
+	{ WasapiSampleFormat::INT_24_IN_32,	32, 24, true },
+	{ WasapiSampleFormat::INT_24,		24, 24, true },
+	{ WasapiSampleFormat::INT_24,		24, 24, false },
+	{ WasapiSampleFormat::INT_16,		16, 16, true },
+	{ WasapiSampleFormat::INT_16,		16, 16, false }
 } };
+
+size_t bytesPerSampleFor( WasapiSampleFormat fmt )
+{
+	switch( fmt ) {
+		case WasapiSampleFormat::FLOAT_32:
+		case WasapiSampleFormat::INT_32:
+		case WasapiSampleFormat::INT_24_IN_32:	return 4;
+		case WasapiSampleFormat::INT_24:		return 3;
+		case WasapiSampleFormat::INT_16:		return 2;
+		default:								CI_ASSERT_NOT_REACHABLE(); return 4;
+	}
+}
+
+::WAVEFORMATEXTENSIBLE makePossibleWaveFormat( const PossibleFormat &possibleFormat, size_t sampleRate, size_t numChannels, DWORD channelMask )
+{
+	if( possibleFormat.mSampleFormat == WasapiSampleFormat::INT_32 ) {
+		::WAVEFORMATEXTENSIBLE wfx = {};
+		wfx.Format.wFormatTag		= possibleFormat.mUseExtensible ? WAVE_FORMAT_EXTENSIBLE : WAVE_FORMAT_PCM;
+		wfx.Format.nChannels		= static_cast<WORD>( numChannels );
+		wfx.Format.nSamplesPerSec	= static_cast<DWORD>( sampleRate );
+		wfx.Format.wBitsPerSample	= 32;
+		wfx.Format.nBlockAlign		= static_cast<WORD>( numChannels * 4 );
+		wfx.Format.nAvgBytesPerSec	= wfx.Format.nSamplesPerSec * wfx.Format.nBlockAlign;
+		wfx.Format.cbSize			= possibleFormat.mUseExtensible ? static_cast<WORD>( sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX ) ) : 0;
+		wfx.Samples.wValidBitsPerSample = 32;
+		wfx.dwChannelMask			= channelMask;
+		wfx.SubFormat				= KSDATAFORMAT_SUBTYPE_PCM;
+		return wfx;
+	}
+
+	SampleType sampleType = SampleType::FLOAT_32;
+	if( possibleFormat.mSampleFormat == WasapiSampleFormat::INT_24_IN_32 || possibleFormat.mSampleFormat == WasapiSampleFormat::INT_24 )
+		sampleType = SampleType::INT_24;
+	else if( possibleFormat.mSampleFormat == WasapiSampleFormat::INT_16 )
+		sampleType = SampleType::INT_16;
+
+	auto wfx = makeWaveFormat( sampleType, sampleRate, numChannels, possibleFormat.mBitsPerSample, possibleFormat.mUseExtensible );
+	if( possibleFormat.mUseExtensible )
+		wfx.dwChannelMask = channelMask;
+	return wfx;
+}
+
+inline int32_t floatToInt32Sample( float s, uint32_t mask )
+{
+	if( ! std::isfinite( s ) )
+		return 0;
+	if( s >= 1.0f )
+		return static_cast<int32_t>( 0x7FFFFFFFu & mask );
+	if( s <= -1.0f )
+		return INT32_MIN; // low bits are already zero
+	const int64_t scaled = std::llround( static_cast<double>( s ) * 2147483648.0 );
+	const uint32_t clamped = ( scaled >= INT32_MAX ) ? 0x7FFFFFFFu
+		: ( scaled <= INT32_MIN ) ? 0x80000000u
+		: static_cast<uint32_t>( static_cast<int32_t>( scaled ) );
+	return static_cast<int32_t>( clamped & mask );
+}
+
+void interleaveFloatToInt32( const float *src, int32_t *dst, size_t numFrames, size_t numChannels, uint32_t mask )
+{
+	for( size_t ch = 0; ch < numChannels; ch++ ) {
+		const float *chSrc = src + ch * numFrames;
+		for( size_t i = 0; i < numFrames; i++ )
+			dst[i * numChannels + ch] = floatToInt32Sample( chSrc[i], mask );
+	}
+}
+
+void deinterleaveInt32ToFloat( const int32_t *src, float *dst, size_t numFrames, size_t numChannels, uint32_t mask )
+{
+	const double scale = 1.0 / 2147483648.0;
+	for( size_t ch = 0; ch < numChannels; ch++ ) {
+		float *chDst = dst + ch * numFrames;
+		for( size_t i = 0; i < numFrames; i++ ) {
+			const int32_t sample = static_cast<int32_t>( static_cast<uint32_t>( src[i * numChannels + ch] ) & mask );
+			chDst[i] = static_cast<float>( static_cast<double>( sample ) * scale );
+		}
+	}
+}
+
+struct ScopedPropVariant {
+	::PROPVARIANT value;
+
+	ScopedPropVariant()
+	{
+		::PropVariantInit( &value );
+	}
+	~ScopedPropVariant()
+	{
+		::PropVariantClear( &value );
+	}
+
+	ScopedPropVariant( const ScopedPropVariant & ) = delete;
+	ScopedPropVariant& operator=( const ScopedPropVariant & ) = delete;
+};
+
+struct ScopedComThread {
+	bool initialized = false;
+
+	ScopedComThread()
+	{
+		HRESULT hr = ::CoInitializeEx( nullptr, COINIT_MULTITHREADED );
+		if( SUCCEEDED( hr ) )
+			initialized = true;
+		else if( hr != RPC_E_CHANGED_MODE )
+			CI_LOG_W( "CoInitializeEx failed on WASAPI render thread: " << hresultToString( hr ) );
+	}
+	~ScopedComThread()
+	{
+		if( initialized )
+			::CoUninitialize();
+	}
+
+	ScopedComThread( const ScopedComThread & ) = delete;
+	ScopedComThread& operator=( const ScopedComThread & ) = delete;
+};
+
+struct ScopedMmcss {
+	::HANDLE handle = nullptr;
+
+	explicit ScopedMmcss( ::HANDLE avrtHandle )
+		: handle( avrtHandle )
+	{
+	}
+	~ScopedMmcss()
+	{
+		if( handle )
+			::AvRevertMmThreadCharacteristics( handle );
+	}
+
+	ScopedMmcss( const ScopedMmcss & ) = delete;
+	ScopedMmcss& operator=( const ScopedMmcss & ) = delete;
+};
+
+bool isDeviceLostHr( HRESULT hr )
+{
+	return hr == AUDCLNT_E_DEVICE_INVALIDATED
+		|| hr == AUDCLNT_E_SERVICE_NOT_RUNNING
+		|| hr == AUDCLNT_E_RESOURCES_INVALIDATED;
+}
+
+bool resolveSampleFormat( const ::WAVEFORMATEX &wfx, WasapiSampleFormat *outFormat )
+{
+	bool isFloat = ( wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT );
+	bool isPcm = ( wfx.wFormatTag == WAVE_FORMAT_PCM );
+	WORD validBits = wfx.wBitsPerSample;
+
+	if( wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX ) ) {
+		const auto &ext = reinterpret_cast<const ::WAVEFORMATEXTENSIBLE &>( wfx );
+		isFloat = ( ext.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT );
+		isPcm = ( ext.SubFormat == KSDATAFORMAT_SUBTYPE_PCM );
+		if( ext.Samples.wValidBitsPerSample != 0 )
+			validBits = ext.Samples.wValidBitsPerSample;
+	}
+
+	if( isFloat && wfx.wBitsPerSample == 32 ) {
+		*outFormat = WasapiSampleFormat::FLOAT_32;
+		return true;
+	}
+	if( isPcm && wfx.wBitsPerSample == 32 && validBits == 32 ) {
+		*outFormat = WasapiSampleFormat::INT_32;
+		return true;
+	}
+	if( isPcm && wfx.wBitsPerSample == 32 && validBits == 24 ) {
+		*outFormat = WasapiSampleFormat::INT_24_IN_32;
+		return true;
+	}
+	if( isPcm && wfx.wBitsPerSample == 24 && validBits == 24 ) {
+		*outFormat = WasapiSampleFormat::INT_24;
+		return true;
+	}
+	if( isPcm && wfx.wBitsPerSample == 16 && validBits == 16 ) {
+		*outFormat = WasapiSampleFormat::INT_16;
+		return true;
+	}
+
+	return false;
+}
 
 } // anonymous namespace
 
@@ -94,20 +288,21 @@ struct WasapiAudioClientImpl {
 	unique_ptr<::IAudioClient, ci::msw::ComDeleter>		mAudioClient;
 #endif
 
-	size_t		mNumFramesBuffered, mAudioClientNumFrames, mNumChannels;
-	SampleType	mSampleType;
-	size_t		mBytesPerSample;
-	bool		mExclusiveMode;
+	size_t				mNumFramesBuffered, mAudioClientNumFrames, mNumChannels;
+	WasapiSampleFormat	mSampleFormat;
+	size_t				mBytesPerSample;
+	bool				mExclusiveMode;
 
-	bool	mAudioClientInvalidated = false;
+	std::atomic<bool>		mAudioClientInvalidated{ false };
+	std::atomic<uint64_t>	mStreamGeneration{ 0 };
 
   protected:
 	void initAudioClient( const DeviceRef &device, size_t numChannels, HANDLE eventHandle );
 
   private:
 	  void createAudioClient( ::IMMDevice *immDevice );
-	  bool tryFormat( const PossibleFormat &possibleFormat, size_t sampleRate, size_t numChannels, ::WAVEFORMATEXTENSIBLE *result, bool *isClosestMatch ) const;
-	  bool tryInit( ::REFERENCE_TIME requestedDuration, const ::WAVEFORMATEX &format, ::IMMDevice *immDevice, bool eventDriven );
+	  bool tryFormat( const PossibleFormat &possibleFormat, size_t sampleRate, size_t numChannels, DWORD channelMask, ::WAVEFORMATEXTENSIBLE *result, WasapiSampleFormat *resolvedFormat, bool *isClosestMatch ) const;
+	  bool tryInit( ::REFERENCE_TIME requestedDuration, const ::WAVEFORMATEX &format, ::IMMDevice *immDevice, bool eventDriven, HRESULT *lastHr );
 
 #if defined( HAVE_AUDIO_CLIENT_3 )
 	  bool testWin10SharedModeLowLatency( const ::WAVEFORMATEX &format );
@@ -121,27 +316,39 @@ struct WasapiRenderClientImpl : public WasapiAudioClientImpl {
 	void init();
 	void uninit();
 
-	unique_ptr<::IAudioRenderClient, ci::msw::ComDeleter>	mRenderClient;
-
-	::HANDLE	mRenderSamplesReadyEvent, mRenderShouldQuitEvent;
-	::HANDLE    mRenderThread;
+	::HANDLE	mRenderSamplesReadyEvent = nullptr;
+	::HANDLE	mRenderShouldQuitEvent = nullptr;
+	::HANDLE	mRenderThread = nullptr;
+	DWORD		mRenderThreadId = 0;
 
 	std::unique_ptr<dsp::RingBufferT<char>>	mRingBuffer; // storage for raw samples attained from mRenderClient::GetBuffer()
+	std::mutex								mLifecycleMutex;
+	std::mutex								mStartStopMutex;
 
 private:
+	struct RenderThreadInitContext {
+		WasapiRenderClientImpl*	renderer = nullptr;
+		::HANDLE				readyEvent = nullptr;
+		HRESULT					hr = S_OK;
+	};
+
 	void initRenderClient();
-	void runRenderThread();
-	void renderAudio();
-	void increaseThreadPriority();
-	size_t getWriteFramesAvailable() const;
+	void runRenderThread( RenderThreadInitContext *initCtx );
+	bool renderAudio( uint64_t expectedGeneration, ::IAudioRenderClient *renderClient );
+	::HANDLE increaseThreadPriority();
+	bool getWriteFramesAvailable( size_t *outFrames );
 
 	static DWORD __stdcall renderThreadEntryPoint( LPVOID Context );
 
 	OutputDeviceNodeWasapi*	mOutputDeviceNode; // weak pointer to parent
+	bool*					mSelfDestructFlag = nullptr; // points to a local on the render thread; written only on self-thread uninit()
+	std::condition_variable	mLifecycleCv;
+	bool					mJoining = false;
 };
 
 struct WasapiCaptureClientImpl : public WasapiAudioClientImpl {
 	WasapiCaptureClientImpl( InputDeviceNodeWasapi *inputDeviceNode, bool exclusiveMode );
+	~WasapiCaptureClientImpl();
 
 	void init();
 	void uninit();
@@ -150,9 +357,12 @@ struct WasapiCaptureClientImpl : public WasapiAudioClientImpl {
 	unique_ptr<::IAudioCaptureClient, ci::msw::ComDeleter>	mCaptureClient;
 
 	vector<dsp::RingBufferT<float>>				mRingBuffers; // storage for converted samples attained from mCaptureClient::GetBuffer()
+	std::mutex									mCaptureMutex; // serializes uninit() against in-flight process() / captureAudio() without touching Context::mMutex
+	std::mutex									mStartStopMutex; // serializes Start()/Stop() and failed-start rollback without locking across uninit() or ctx->getMutex()
 
   private:
 	void initCapture();
+	void uninitLocked();
 
 	std::unique_ptr<dsp::Converter>		mConverter;
 	BufferDynamic						mReadBuffer, mConvertedReadBuffer;
@@ -166,50 +376,59 @@ struct WasapiCaptureClientImpl : public WasapiAudioClientImpl {
 // ----------------------------------------------------------------------------------------------------
 
 WasapiAudioClientImpl::WasapiAudioClientImpl( bool exclusiveMode )
-	: mExclusiveMode( exclusiveMode ), mAudioClientNumFrames( 0 ), mNumFramesBuffered( 0 ), mNumChannels( 0 )
+	: mExclusiveMode( exclusiveMode ), mAudioClientNumFrames( 0 ), mNumFramesBuffered( 0 ), mNumChannels( 0 ), mSampleFormat( WasapiSampleFormat::FLOAT_32 ), mBytesPerSample( 0 )
 {
 }
 
 void WasapiAudioClientImpl::createAudioClient( ::IMMDevice *immDevice )
 {
 	mAudioClient = nullptr;
+	if( ! immDevice )
+		throw WasapiExc( "Cannot create IAudioClient from null IMMDevice." );
 
 #if defined( HAVE_AUDIO_CLIENT_3 )
-	auto iid = __uuidof(::IAudioClient3 );
-	::IAudioClient3 *audioClient;
+	auto iid = __uuidof( ::IAudioClient3 );
+	::IAudioClient3 *audioClient = nullptr;
 #else
 	auto iid = __uuidof( ::IAudioClient );
-	::IAudioClient *audioClient;
+	::IAudioClient *audioClient = nullptr;
 #endif
 
 	HRESULT hr = immDevice->Activate( iid, CLSCTX_ALL, NULL, (void**)&audioClient );
-	ASSERT_HR_OK( hr );
+	if( FAILED( hr ) || ! audioClient )
+		throw WasapiExc( "Failed to activate IAudioClient", hr );
+
 	mAudioClient = ci::msw::makeComUnique( audioClient );
 }
 
 // FIXME: if the user asks for a mono input in exclusive mode, IsFormatSupported() might fail as it wants to return a stereo format
-bool WasapiAudioClientImpl::tryFormat( const PossibleFormat &possibleFormat, size_t sampleRate, size_t numChannels, ::WAVEFORMATEXTENSIBLE *result, bool *isClosestMatch ) const
+bool WasapiAudioClientImpl::tryFormat( const PossibleFormat &possibleFormat, size_t sampleRate, size_t numChannels, DWORD channelMask, ::WAVEFORMATEXTENSIBLE *result, WasapiSampleFormat *resolvedFormat, bool *isClosestMatch ) const
 {
-	auto wfx = makeWaveFormat( possibleFormat.mSampleType, sampleRate, numChannels, possibleFormat.mBitsPerSample, possibleFormat.mUseExtensible );
+	auto wfx = makePossibleWaveFormat( possibleFormat, sampleRate, numChannels, channelMask );
 	::AUDCLNT_SHAREMODE shareMode = mExclusiveMode ? ::AUDCLNT_SHAREMODE_EXCLUSIVE : ::AUDCLNT_SHAREMODE_SHARED;
 
-	::WAVEFORMATEX *closestMatch = nullptr;
-	HRESULT hr = mAudioClient->IsFormatSupported( shareMode, &wfx.Format, mExclusiveMode ? nullptr : &closestMatch );
+	::WAVEFORMATEX *closestMatchRaw = nullptr;
+	HRESULT hr = mAudioClient->IsFormatSupported( shareMode, &wfx.Format, mExclusiveMode ? nullptr : &closestMatchRaw );
+	unique_ptr<::WAVEFORMATEX, decltype( &::CoTaskMemFree )> closestMatch( closestMatchRaw, &::CoTaskMemFree );
 
 	if( hr == S_OK ) {
 		copyWaveFormat( wfx.Format, &result->Format );
+		*resolvedFormat = possibleFormat.mSampleFormat;
 		*isClosestMatch = false;
 		return true;
 	}
 	else if( hr == S_FALSE ) {
-		CI_ASSERT_MSG( closestMatch, "expected closestMatch" );
+		if( ! closestMatch )
+			return false;
 		//LOG_AUDIOCLIENT( "closestMatch WAVEFORMATEX: " << waveFormatToString( *closestMatch ) );
 
 		if( closestMatch->nSamplesPerSec == wfx.Format.nSamplesPerSec ) {
-			// indicates that a closest match was provided.
-			auto scopedClosestMatch = shared_ptr<::WAVEFORMATEX>( closestMatch, ::CoTaskMemFree );
+			WasapiSampleFormat matchFormat;
+			if( ! resolveSampleFormat( *closestMatch, &matchFormat ) )
+				return false;
 
 			copyWaveFormat( *closestMatch, &result->Format );
+			*resolvedFormat = matchFormat;
 			*isClosestMatch = true;
 			return true;
 		}
@@ -226,7 +445,7 @@ bool WasapiAudioClientImpl::tryFormat( const PossibleFormat &possibleFormat, siz
 	}
 }
 
-bool WasapiAudioClientImpl::tryInit( ::REFERENCE_TIME requestedDuration, const ::WAVEFORMATEX &format, ::IMMDevice *immDevice, bool eventDriven )
+bool WasapiAudioClientImpl::tryInit( ::REFERENCE_TIME requestedDuration, const ::WAVEFORMATEX &format, ::IMMDevice *immDevice, bool eventDriven, HRESULT *lastHr )
 {
 #if defined( HAVE_AUDIO_CLIENT_3 )
 	//return testWin10SharedModeLowLatency( format );
@@ -237,14 +456,16 @@ bool WasapiAudioClientImpl::tryInit( ::REFERENCE_TIME requestedDuration, const :
 	::AUDCLNT_SHAREMODE shareMode = mExclusiveMode ? ::AUDCLNT_SHAREMODE_EXCLUSIVE : ::AUDCLNT_SHAREMODE_SHARED;
 
 	HRESULT hr = mAudioClient->Initialize( shareMode, streamFlags, requestedDuration, periodicity, &format, NULL );
+	*lastHr = hr;
 	if( hr == S_OK ) {
 		return true;
 	}
 	else if( hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED ) {
 		// need to query GetBufferSize() again to see what the aligned size should be
-		UINT32 alignedBufferSize;
+		UINT32 alignedBufferSize = 0;
 		hr = mAudioClient->GetBufferSize( &alignedBufferSize );
-		ASSERT_HR_OK( hr );
+		if( FAILED( hr ) || alignedBufferSize == 0 )
+			throw WasapiExc( "Failed to query aligned buffer size", hr );
 
 		CI_LOG_W( "Initialize attempt failed with AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED. alignedBufferSize: " << alignedBufferSize );
 
@@ -254,8 +475,12 @@ bool WasapiAudioClientImpl::tryInit( ::REFERENCE_TIME requestedDuration, const :
 		requestedDuration = framesToHundredNanoSeconds( alignedBufferSize, format.nSamplesPerSec );
 		periodicity = mExclusiveMode ? requestedDuration : 0;
 		hr = mAudioClient->Initialize( shareMode, streamFlags, requestedDuration, periodicity, &format, NULL );
+		*lastHr = hr;
 		if( hr == S_OK ) {
 			return true;
+		}
+		else if( isDeviceLostHr( hr ) ) {
+			throw WasapiExc( "IAudioClient::Initialize() failed because the device was invalidated", hr );
 		}
 	}
 	else if( hr == E_INVALIDARG ) {
@@ -268,8 +493,12 @@ bool WasapiAudioClientImpl::tryInit( ::REFERENCE_TIME requestedDuration, const :
 		createAudioClient( immDevice ); // throw away the current IAudioClient and create a new one
 		return false;
 	}
+	else if( isDeviceLostHr( hr ) ) {
+		throw WasapiExc( "IAudioClient::Initialize() failed because the device was invalidated", hr );
+	}
 
-	ASSERT_HR_OK( hr );
+	CI_LOG_W( "IAudioClient::Initialize() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+	createAudioClient( immDevice );
 	return false;
 }
 
@@ -345,44 +574,92 @@ void WasapiAudioClientImpl::initAudioClient( const DeviceRef &device, size_t num
 	CI_ASSERT( manager );
 
 	shared_ptr<::IMMDevice> immDevice = manager->getIMMDevice( device );
+	if( ! immDevice )
+		throw WasapiExc( "Failed to acquire IMMDevice for '" + device->getName() + "'." );
+
 	createAudioClient( immDevice.get() );
 
 	HRESULT hr = S_OK;
 	size_t sampleRate = device->getSampleRate();
+	if( sampleRate == 0 )
+		throw WasapiExc( "Cannot initialize IAudioClient for device '" + device->getName() + "' with 0 sample rate." );
+
+	// In exclusive mode on multi-channel endpoints (e.g. 5.1/7.1 DACs), some drivers require the endpoint's
+	// native speaker channel mask from PKEY_AudioEngine_DeviceFormat rather than 0.
+	DWORD preferredChannelMask = 0;
+	if( mExclusiveMode ) {
+		::IPropertyStore *properties = nullptr;
+		if( SUCCEEDED( immDevice->OpenPropertyStore( STGM_READ, &properties ) ) && properties ) {
+			auto propertiesPtr = ci::msw::makeComUnique( properties );
+			ScopedPropVariant formatVar;
+			if( SUCCEEDED( properties->GetValue( PKEY_AudioEngine_DeviceFormat, &formatVar.value ) )
+				&& formatVar.value.vt == VT_BLOB && formatVar.value.blob.pBlobData
+				&& formatVar.value.blob.cbSize >= sizeof( ::WAVEFORMATEXTENSIBLE ) ) {
+				const auto *rawFormat = reinterpret_cast<const ::WAVEFORMATEX *>( formatVar.value.blob.pBlobData );
+				if( rawFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE
+					&& rawFormat->cbSize >= sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX )
+					&& rawFormat->nChannels == numChannels ) {
+					preferredChannelMask = reinterpret_cast<const ::WAVEFORMATEXTENSIBLE *>( rawFormat )->dwChannelMask;
+				}
+			}
+		}
+	}
 
 	// Try all possible WAVEFORMATEX formats until we find those that are supported
 	// - even though IsFormatSupported() might indicate that this one will work, Initialize() may still fail.
 	// - so build a list of 'supported formats' and keep trying to Initialize() until one succeeds.
-	vector<pair<PossibleFormat, ::WAVEFORMATEXTENSIBLE>>	supportedFormats;
+	vector<pair<WasapiSampleFormat, ::WAVEFORMATEXTENSIBLE>> supportedFormats;
 	for( const auto &possibleFormat : possibleFormats ) {
 		::WAVEFORMATEXTENSIBLE wfx;
+		WasapiSampleFormat resolvedFormat = possibleFormat.mSampleFormat;
 		bool isClosestMatch = false;
-		bool supported = tryFormat( possibleFormat, sampleRate, numChannels, &wfx, &isClosestMatch );
-		if( supported ) {
-			supportedFormats.push_back( { possibleFormat, wfx } );
+		if( tryFormat( possibleFormat, sampleRate, numChannels, preferredChannelMask, &wfx, &resolvedFormat, &isClosestMatch ) ) {
+			supportedFormats.push_back( { resolvedFormat, wfx } );
 			//LOG_AUDIOCLIENT( "supported WAVEFORMATEX: " << waveFormatToString( wfx ) );
+		}
+		// Keep a zero-mask fallback candidate when probing with a non-zero preferred channel mask,
+		// since IsFormatSupported() can accept the preferred mask while Initialize() rejects it.
+		if( preferredChannelMask != 0 && possibleFormat.mUseExtensible ) {
+			::WAVEFORMATEXTENSIBLE zeroMaskWfx;
+			WasapiSampleFormat zeroMaskResolved = possibleFormat.mSampleFormat;
+			bool zeroMaskClosest = false;
+			if( tryFormat( possibleFormat, sampleRate, numChannels, 0, &zeroMaskWfx, &zeroMaskResolved, &zeroMaskClosest ) ) {
+				supportedFormats.push_back( { zeroMaskResolved, zeroMaskWfx } );
+			}
 		}
 	}
 
 	if( supportedFormats.empty() ) {
 		// We failed to find a supported format. For debugging purposes, print the format indicated by PKEY_AudioEngine_DeviceFormat
 		// TODO: move this to DeviceManagerWasapi so it can be printed by user too
-		::IPropertyStore *properties;
+		string audioEngineFormatStr = "(unavailable)";
+		::IPropertyStore *properties = nullptr;
 		hr = immDevice->OpenPropertyStore( STGM_READ, &properties );
-		ASSERT_HR_OK( hr );
-		auto propertiesPtr = ci::msw::makeComUnique( properties );
-
-		::PROPVARIANT formatVar;
-		hr = properties->GetValue( PKEY_AudioEngine_DeviceFormat, &formatVar );
-		ASSERT_HR_OK( hr );
-		::WAVEFORMATEX *audioEngineFormat = (::WAVEFORMATEX *)formatVar.blob.pBlobData;
-
-		string audioEngineFormatStr = waveFormatToString( *audioEngineFormat );
-		//LOG_AUDIOCLIENT( "audioEngineFormatStr WAVEFORMATEX: " << audioEngineFormatStr );
+		if( SUCCEEDED( hr ) && properties ) {
+			auto propertiesPtr = ci::msw::makeComUnique( properties );
+			ScopedPropVariant formatVar;
+			hr = properties->GetValue( PKEY_AudioEngine_DeviceFormat, &formatVar.value );
+			if( SUCCEEDED( hr ) && formatVar.value.vt == VT_BLOB && formatVar.value.blob.pBlobData && formatVar.value.blob.cbSize >= sizeof( ::WAVEFORMATEX ) ) {
+				::WAVEFORMATEX *rawFormat = (::WAVEFORMATEX *)formatVar.value.blob.pBlobData;
+				const size_t availableExtra = formatVar.value.blob.cbSize - sizeof( ::WAVEFORMATEX );
+				::WAVEFORMATEXTENSIBLE safeFormat = {};
+				::WAVEFORMATEX headerCopy = *rawFormat;
+				headerCopy.cbSize = static_cast<WORD>( std::min<size_t>( rawFormat->cbSize, availableExtra ) );
+				if( headerCopy.wFormatTag == WAVE_FORMAT_EXTENSIBLE && headerCopy.cbSize >= sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX ) ) {
+					copyWaveFormat( *rawFormat, &safeFormat.Format );
+					audioEngineFormatStr = waveFormatToString( safeFormat );
+				}
+				else {
+					audioEngineFormatStr = waveFormatToString( headerCopy );
+				}
+			}
+		}
 		throw WasapiExc( "Failed to find a supported format. The PKEY_AudioEngine_DeviceFormat suggests that the format should be: " + audioEngineFormatStr );
 	}
 
 	mAudioClientNumFrames = device->getFramesPerBlock();
+	if( mAudioClientNumFrames == 0 )
+		throw WasapiExc( "Cannot initialize IAudioClient for device '" + device->getName() + "' with 0 frames per block." );
 
 	// Check minimum device period
 	::REFERENCE_TIME defaultDevicePeriod = 0; // engine time, this is for shared mode
@@ -393,8 +670,8 @@ void WasapiAudioClientImpl::initAudioClient( const DeviceRef &device, size_t num
 		CI_LOG_W( "IAudioClient::GetDevicePeriod() failed with return code AUDCLNT_E_UNSUPPORTED_FORMAT for Device named: '"
 			<< device->getName() << "', input channels: " << device->getNumInputChannels() << ", output channels: " << device->getNumOutputChannels() );
 	}
-	else {
-		ASSERT_HR_OK( hr );
+	else if( FAILED( hr ) ) {
+		throw WasapiExc( "IAudioClient::GetDevicePeriod() failed", hr );
 	}
 
 	LOG_AUDIOCLIENT( "device: " << device->getName() << ", default device period: " << defaultDevicePeriod / 10000.0 << "ms, min device period: " << minDevicePeriod / 10000.0 << "ms" );
@@ -409,39 +686,43 @@ void WasapiAudioClientImpl::initAudioClient( const DeviceRef &device, size_t num
 	// - the IAudioClient instance must be recreated after a failed Initialize() attempt
 	bool initializeSucceeded = false;
 	bool eventDriven = eventHandle != nullptr;
+	HRESULT lastInitHr = S_OK;
 	for( const auto &supportedFormat : supportedFormats ) {
 		auto &wfx = supportedFormat.second;
 
-		initializeSucceeded = tryInit( requestedDuration, wfx.Format, immDevice.get(), eventDriven );
+		initializeSucceeded = tryInit( requestedDuration, wfx.Format, immDevice.get(), eventDriven, &lastInitHr );
 		if( initializeSucceeded ) {
 			LOG_AUDIOCLIENT( "Initialize() succeeded with requested duration: " << requestedDuration / 10000.0 << "ms, WAVEFORMATEX: " << waveFormatToString( wfx ) );
 
 			mNumChannels = wfx.Format.nChannels;
-			mSampleType = supportedFormat.first.mSampleType;
-			mBytesPerSample = sampleSize( mSampleType );
+			mSampleFormat = supportedFormat.first;
+			mBytesPerSample = bytesPerSampleFor( mSampleFormat );
 			break;
 		}
 	}
 
 	if( ! initializeSucceeded ) {
-		throw WasapiExc( "Failed to initialize IAudioClient. Tried " + to_string( supportedFormats.size() ) + " supported formats." );
+		throw WasapiExc( "Failed to initialize IAudioClient. Tried " + to_string( supportedFormats.size() ) + " supported formats.", lastInitHr );
 	}
 
 	if( eventHandle ) {
 		// enable event driven rendering.
 		hr = mAudioClient->SetEventHandle( eventHandle );
-		if( hr != S_OK ) {
+		if( FAILED( hr ) ) {
 			throw WasapiExc( "Failed to SetEventHandle()", hr );
 		}
 	}
 
 	// get the true number of audio frames. Note that GetBufferSize() can only be called after IAudioClient::Initialize(),
 	// which is why it isn't done by DeviceManagerWasapi when it is parsing all Devices.
-	UINT32 actualNumFrames;
+	UINT32 actualNumFrames = 0;
 	hr = mAudioClient->GetBufferSize( &actualNumFrames );
-	ASSERT_HR_OK( hr );
+	if( FAILED( hr ) || actualNumFrames == 0 ) {
+		throw WasapiExc( "Failed to query IAudioClient::GetBufferSize()", hr );
+	}
 
 	mAudioClientNumFrames = actualNumFrames; // update with the actual size
+	mNumFramesBuffered = 0;
 	mAudioClientInvalidated = false;
 
 	LOG_AUDIOCLIENT( "init complete. mAudioClientNumFrames: " << mAudioClientNumFrames << ", Device frames: " << device->getFramesPerBlock() );
@@ -456,27 +737,39 @@ WasapiRenderClientImpl::WasapiRenderClientImpl( OutputDeviceNodeWasapi *outputDe
 {
 	// create render events
 	mRenderSamplesReadyEvent = ::CreateEvent( NULL, FALSE, FALSE, NULL );
-	CI_ASSERT( mRenderSamplesReadyEvent );
+	if( ! mRenderSamplesReadyEvent )
+		throw WasapiExc( "Failed to create render samples-ready event." );
 
-	mRenderShouldQuitEvent = ::CreateEvent( NULL, FALSE, FALSE, NULL );
-	CI_ASSERT( mRenderShouldQuitEvent );
+	// Manual-reset quit event so both WaitForMultipleObjects and renderInputs() observe it reliably until reset in init().
+	mRenderShouldQuitEvent = ::CreateEvent( NULL, TRUE, FALSE, NULL );
+	if( ! mRenderShouldQuitEvent ) {
+		::CloseHandle( mRenderSamplesReadyEvent );
+		mRenderSamplesReadyEvent = nullptr;
+		throw WasapiExc( "Failed to create render quit event." );
+	}
 }
 
 WasapiRenderClientImpl::~WasapiRenderClientImpl()
 {
+	uninit();
+
 	if( mRenderSamplesReadyEvent ) {
 		BOOL success = ::CloseHandle( mRenderSamplesReadyEvent );
 		CI_ASSERT( success );
+		mRenderSamplesReadyEvent = nullptr;
 	}
 	if( mRenderShouldQuitEvent ) {
 		BOOL success = ::CloseHandle( mRenderShouldQuitEvent );
 		CI_ASSERT( success );
+		mRenderShouldQuitEvent = nullptr;
 	}
 }
 
 void WasapiRenderClientImpl::init()
 {
-	// reset events in case there are in a signaled state from a previous use.
+	uninit();
+
+	// reset events in case they are in a signaled state from a previous use.
 	BOOL success = ::ResetEvent( mRenderShouldQuitEvent );
 	CI_ASSERT( success );
 	success = ::ResetEvent( mRenderSamplesReadyEvent );
@@ -492,23 +785,76 @@ void WasapiRenderClientImpl::init()
 		}
 	}
 
-	initAudioClient( device, numChannels, mRenderSamplesReadyEvent );
-	initRenderClient();
+	try {
+		initAudioClient( device, numChannels, mRenderSamplesReadyEvent );
+		initRenderClient();
+	}
+	catch( ... ) {
+		uninit();
+		throw;
+	}
 }
 
 void WasapiRenderClientImpl::uninit()
 {
-	// signal quit event and join the render thread once it completes.
-	BOOL success = ::SetEvent( mRenderShouldQuitEvent );
-	CI_ASSERT( success );
+	mStreamGeneration.fetch_add( 1 );
 
-	::WaitForSingleObject( mRenderThread, INFINITE );
-	CloseHandle( mRenderThread );
-	mRenderThread = NULL;
+	unique_lock<mutex> lock( mLifecycleMutex );
+	// Wait if another control thread is already joining the render thread (never wait if we are that render thread).
+	mLifecycleCv.wait( lock, [&]() { return ! mJoining || mRenderThreadId == ::GetCurrentThreadId(); } );
 
-	// Release() IAudioRenderClient IAudioClient
-	mRenderClient.reset();
+	if( mRenderThreadId != 0 && mRenderThreadId == ::GetCurrentThreadId() ) {
+		if( mSelfDestructFlag ) {
+			*mSelfDestructFlag = true;
+			mSelfDestructFlag = nullptr;
+		}
+		if( mJoining )
+			return; // A control thread already claimed the handle and will release resources after we exit.
+
+		if( mRenderShouldQuitEvent ) {
+			BOOL success = ::SetEvent( mRenderShouldQuitEvent );
+			CI_ASSERT( success );
+		}
+		if( mRenderThread ) {
+			::CloseHandle( mRenderThread );
+			mRenderThread = nullptr;
+		}
+		mRenderThreadId = 0;
+		mAudioClient.reset();
+		mRingBuffer.reset();
+		mNumFramesBuffered = 0;
+		mAudioClientInvalidated = false;
+		return;
+	}
+
+	::HANDLE threadToJoin = nullptr;
+	if( mRenderThread ) {
+		if( mRenderShouldQuitEvent ) {
+			BOOL success = ::SetEvent( mRenderShouldQuitEvent );
+			CI_ASSERT( success );
+		}
+		// Claim sole ownership of mRenderThread so no concurrent uninit() can close it while we join.
+		threadToJoin = mRenderThread;
+		mRenderThread = nullptr;
+		mJoining = true;
+	}
+	lock.unlock();
+
+	if( threadToJoin ) {
+		::WaitForSingleObject( threadToJoin, INFINITE );
+		::CloseHandle( threadToJoin );
+	}
+
+	lock.lock();
+	mRenderThreadId = 0;
+	mSelfDestructFlag = nullptr;
 	mAudioClient.reset();
+	mRingBuffer.reset();
+	mNumFramesBuffered = 0;
+	mAudioClientInvalidated = false;
+	mJoining = false;
+	lock.unlock();
+	mLifecycleCv.notify_all();
 }
 
 void WasapiRenderClientImpl::initRenderClient()
@@ -516,87 +862,262 @@ void WasapiRenderClientImpl::initRenderClient()
 	CI_ASSERT( mAudioClient );
 	CI_ASSERT( mAudioClientNumFrames != 0 );
 
-	::IAudioRenderClient *renderClient;
-	HRESULT hr = mAudioClient->GetService( __uuidof(::IAudioRenderClient), (void**)&renderClient );
-	ASSERT_HR_OK( hr );
-	mRenderClient = ci::msw::makeComUnique( renderClient );
-
-	// set the ring buffer size to accommodate the IAudioClient's buffer size (in samples), multiplied by a padding factor to account for uneven sizes.
-	size_t ringBufferSize = mAudioClientNumFrames * mNumChannels * mBytesPerSample * RINGBUFFER_PADDING_FACTOR;
+	// Size the ring buffer to accommodate both IAudioClient's buffer and at least one full graph block
+	// so the fill loop (up to numWriteFramesAvailable - 1 + framesPerBlock) cannot overflow when framesPerBlock > mAudioClientNumFrames.
+	size_t ringBufferFrames = std::max( mAudioClientNumFrames * RINGBUFFER_PADDING_FACTOR, mAudioClientNumFrames + mOutputDeviceNode->getFramesPerBlock() );
+	size_t ringBufferSize = ringBufferFrames * mNumChannels * mBytesPerSample;
 	mRingBuffer.reset( new dsp::RingBufferT<char>( ringBufferSize ) );
 
-	mRenderThread = ::CreateThread( NULL, 0, renderThreadEntryPoint, this, 0, NULL );
-	CI_ASSERT( mRenderThread );
+	::HANDLE readyEvent = ::CreateEvent( NULL, TRUE, FALSE, NULL );
+	if( ! readyEvent )
+		throw WasapiExc( "Failed to create render thread startup event." );
+
+	RenderThreadInitContext initCtx;
+	initCtx.renderer = this;
+	initCtx.readyEvent = readyEvent;
+
+	{
+		lock_guard<mutex> lock( mLifecycleMutex );
+		mRenderThread = ::CreateThread( NULL, 0, renderThreadEntryPoint, &initCtx, 0, &mRenderThreadId );
+		if( ! mRenderThread ) {
+			mRenderThreadId = 0;
+			::CloseHandle( readyEvent );
+			throw WasapiExc( "Failed to create WASAPI render thread." );
+		}
+	}
+
+	::WaitForSingleObject( readyEvent, INFINITE );
+	::CloseHandle( readyEvent );
+
+	if( FAILED( initCtx.hr ) )
+		throw WasapiExc( "Failed to acquire IAudioRenderClient service", initCtx.hr );
 }
 
 // static
 DWORD WasapiRenderClientImpl::renderThreadEntryPoint( ::LPVOID lpParameter )
 {
-	WasapiRenderClientImpl *renderer = static_cast<WasapiRenderClientImpl *>( lpParameter );
-	renderer->runRenderThread();
+	RenderThreadInitContext *initCtx = static_cast<RenderThreadInitContext *>( lpParameter );
+	initCtx->renderer->runRenderThread( initCtx );
 
 	return 0;
 }
 
-void WasapiRenderClientImpl::runRenderThread()
+void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 {
 	setThreadName( "cinder::audio::msw::ContextWasapi" );
-	increaseThreadPriority();
+	ScopedComThread comThread;
+
+	// Acquire IAudioRenderClient on the render thread so GetService() and Release() always occur on the same thread.
+	::IAudioRenderClient *rawRenderClient = nullptr;
+	HRESULT serviceHr = mAudioClient->GetService( __uuidof( ::IAudioRenderClient ), (void **)&rawRenderClient );
+	unique_ptr<::IAudioRenderClient, ci::msw::ComDeleter> renderClient;
+	if( SUCCEEDED( serviceHr ) && rawRenderClient )
+		renderClient = ci::msw::makeComUnique( rawRenderClient );
+	else if( SUCCEEDED( serviceHr ) )
+		serviceHr = E_POINTER;
+
+	const uint64_t myGeneration = mStreamGeneration.load();
+	bool destroyedOnThisThread = false;
+	if( SUCCEEDED( serviceHr ) ) {
+		mSelfDestructFlag = &destroyedOnThisThread;
+		if( auto ctx = mOutputDeviceNode->getContext() ) {
+			if( auto ctxWasapi = dynamic_cast<ContextWasapi *>( ctx.get() ) )
+				ctxWasapi->registerAudioThreadId( mOutputDeviceNode, std::this_thread::get_id() );
+		}
+	}
+
+	initCtx->hr = serviceHr;
+	::SetEvent( initCtx->readyEvent );
+	initCtx = nullptr; // initRenderClient() may return and destroy initCtx immediately after SetEvent()
+
+	if( FAILED( serviceHr ) )
+		return;
+
+	ScopedMmcss mmcss( increaseThreadPriority() );
 
 	HANDLE waitEvents[2] = { mRenderShouldQuitEvent, mRenderSamplesReadyEvent };
+	const DWORD RENDER_WAIT_TIMEOUT_MS = 2000;
 	bool running = true;
 
+	auto disableOnFailure = [&]() {
+		if( destroyedOnThisThread )
+			return;
+		if( mAudioClient )
+			mAudioClient->Stop();
+		bool didDisable = false;
+		if( auto ctx = mOutputDeviceNode->getContext() ) {
+			if( auto ctxWasapi = dynamic_cast<ContextWasapi *>( ctx.get() ) ) {
+				while( ! destroyedOnThisThread && mStreamGeneration.load() == myGeneration && ! ctxWasapi->tryDisableOutput( mOutputDeviceNode, &didDisable ) )
+					std::this_thread::yield();
+			}
+			else if( ctx->isEnabled() && ctx->getOutput().get() == mOutputDeviceNode ) {
+				ctx->disable();
+				didDisable = true;
+			}
+		}
+		if( ! didDisable && ! destroyedOnThisThread && mStreamGeneration.load() == myGeneration )
+			mOutputDeviceNode->disable();
+	};
+
 	while( running ) {
-		DWORD waitResult = ::WaitForMultipleObjects( 2, waitEvents, FALSE, INFINITE );
+		DWORD waitResult = ::WaitForMultipleObjects( 2, waitEvents, FALSE, RENDER_WAIT_TIMEOUT_MS );
 		switch( waitResult ) {
-			case WAIT_OBJECT_0 + 0:     // mRenderShouldQuitEvent
+			case WAIT_OBJECT_0 + 0:		// mRenderShouldQuitEvent
 				running = false;
 				break;
 			case WAIT_OBJECT_0 + 1:		// mRenderSamplesReadyEvent
-				renderAudio();
+			{
+				{
+					// Hold a strong reference to the owning node across both renderAudio() and the catch
+					// handlers so that if unwinding drops the last ContextRef on this thread, this impl
+					// remains alive until our final member access completes.
+					NodeRef keepAlive = mOutputDeviceNode->weak_from_this().lock();
+					if( ! keepAlive ) {
+						running = false;
+						break;
+					}
+					try {
+						if( ! renderAudio( myGeneration, renderClient.get() ) ) {
+							if( ! destroyedOnThisThread && mAudioClientInvalidated && mStreamGeneration.load() == myGeneration )
+								disableOnFailure();
+							running = false;
+						}
+					}
+					catch( const std::exception &exc ) {
+						CI_LOG_E( "Unhandled exception on WASAPI render thread: " << exc.what() );
+						if( ! destroyedOnThisThread )
+							mAudioClientInvalidated = true;
+						disableOnFailure();
+						running = false;
+					}
+					catch( ... ) {
+						CI_LOG_E( "Unknown exception on WASAPI render thread." );
+						if( ! destroyedOnThisThread )
+							mAudioClientInvalidated = true;
+						disableOnFailure();
+						running = false;
+					}
+				}
+				// If dropping keepAlive (or a callback inside renderAudio) triggered uninit/destruction on this
+				// thread, 'this' and waitEvents may already be destroyed — exit immediately without touching members.
+				if( destroyedOnThisThread )
+					return;
 				break;
+			}
+			case WAIT_TIMEOUT:
+			{
+				if( mStreamGeneration.load() != myGeneration ) {
+					running = false;
+					break;
+				}
+				{
+					NodeRef keepAlive = mOutputDeviceNode->weak_from_this().lock();
+					if( ! keepAlive ) {
+						running = false;
+						break;
+					}
+					if( mAudioClient ) {
+						UINT32 padding = 0;
+						HRESULT hr = mAudioClient->GetCurrentPadding( &padding );
+						if( isDeviceLostHr( hr ) ) {
+							CI_LOG_W( "IAudioClient::GetCurrentPadding() detected device/service loss during idle wait: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+							mAudioClientInvalidated = true;
+							disableOnFailure();
+							running = false;
+						}
+					}
+				}
+				if( destroyedOnThisThread )
+					return;
+				break;
+			}
 			default:
-				CI_ASSERT_NOT_REACHABLE();
+			{
+				CI_LOG_E( "WaitForMultipleObjects failed on WASAPI render thread: " << ::GetLastError() );
+				{
+					NodeRef keepAlive = mOutputDeviceNode->weak_from_this().lock();
+					if( keepAlive ) {
+						mAudioClientInvalidated = true;
+						disableOnFailure();
+					}
+				}
+				if( destroyedOnThisThread )
+					return;
+				running = false;
+				break;
+			}
 		}
 	}
+
+	mSelfDestructFlag = nullptr;
 }
 
 // the current padding represents the number of frames queued on the audio endpoint, waiting to be sent to hardware.
 // - in exclusive mode with AUDCLNT_STREAMFLAGS_EVENTCALLBACK enabled, each render loop there should be mAudioClientNumFrames
 //   available, which was retrieved from mAudioClient->GetBufferSize()
-size_t WasapiRenderClientImpl::getWriteFramesAvailable() const
+bool WasapiRenderClientImpl::getWriteFramesAvailable( size_t *outFrames )
 {
 	if( mExclusiveMode ) {
-		return mAudioClientNumFrames;
+		*outFrames = mAudioClientNumFrames;
+		return true;
 	}
 	else {
-		UINT32 numFramesPadding;
+		UINT32 numFramesPadding = 0;
 		HRESULT hr = mAudioClient->GetCurrentPadding( &numFramesPadding );
-		ASSERT_HR_OK( hr );
+		if( isDeviceLostHr( hr ) ) {
+			CI_LOG_W( "IAudioClient::GetCurrentPadding() device invalidated: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			mAudioClientInvalidated = true;
+			*outFrames = 0;
+			return false;
+		}
+		else if( FAILED( hr ) ) {
+			CI_LOG_W( "IAudioClient::GetCurrentPadding() failed transiently: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			*outFrames = 0;
+			return true;
+		}
 
-		return mAudioClientNumFrames - numFramesPadding;
+		*outFrames = ( numFramesPadding <= mAudioClientNumFrames ) ? ( mAudioClientNumFrames - numFramesPadding ) : 0;
+		return true;
 	}
 }
 
-void WasapiRenderClientImpl::renderAudio()
+bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioRenderClient *renderClient )
 {
-	if( mAudioClientInvalidated )
-		return;
+	if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mAudioClient || ! renderClient || ! mRingBuffer )
+		return false;
 
-	size_t numWriteFramesAvailable = getWriteFramesAvailable();
+	size_t numWriteFramesAvailable = 0;
+	if( ! getWriteFramesAvailable( &numWriteFramesAvailable ) )
+		return false;
+
+	if( numWriteFramesAvailable == 0 )
+		return true;
 
 	while( mNumFramesBuffered < numWriteFramesAvailable ) {
-		mOutputDeviceNode->renderInputs();
+		size_t prevBuffered = mNumFramesBuffered;
+		if( ! mOutputDeviceNode->renderInputs( expectedGeneration ) )
+			return false; // context is gone or stream was torn down; exit render thread cleanly
+		if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mRingBuffer )
+			return false; // torn down or replaced during renderInputs
+		if( mNumFramesBuffered == prevBuffered )
+			break; // ring buffer write failed; avoid spinning forever in Release
 	}
 
-	float *renderBuffer;
-	HRESULT hr = mRenderClient->GetBuffer( static_cast<UINT32>(numWriteFramesAvailable), (BYTE **)&renderBuffer );
-	if( hr == AUDCLNT_E_DEVICE_INVALIDATED ) {
+	BYTE *renderBuffer = nullptr;
+	HRESULT hr = renderClient->GetBuffer( static_cast<UINT32>( numWriteFramesAvailable ), &renderBuffer );
+	if( isDeviceLostHr( hr ) ) {
+		CI_LOG_W( "IAudioRenderClient::GetBuffer() device invalidated: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
 		mAudioClientInvalidated = true;
-		return;
+		return false;
 	}
-	else {
-		CI_ASSERT( hr == S_OK );
+	else if( hr == AUDCLNT_E_BUFFER_ERROR ) {
+		// Documented transient error on exclusive streams; preserve buffered samples and retry on next pass.
+		CI_LOG_W( "IAudioRenderClient::GetBuffer() returned AUDCLNT_E_BUFFER_ERROR, retrying on next pass." );
+		return true;
+	}
+	else if( FAILED( hr ) || ! renderBuffer ) {
+		CI_LOG_W( "IAudioRenderClient::GetBuffer() failed transiently: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+		return true;
 	}
 
 	size_t numReadSamples = numWriteFramesAvailable * mNumChannels;
@@ -604,21 +1125,37 @@ void WasapiRenderClientImpl::renderAudio()
 	bool readSuccess = mRingBuffer->read( (char *)renderBuffer, numReadSamples * mBytesPerSample );
 	CI_ASSERT( readSuccess ); // since this is sync read / write, the read should always succeed.
 
-	mNumFramesBuffered -= numWriteFramesAvailable;
+	if( readSuccess && mNumFramesBuffered >= numWriteFramesAvailable ) {
+		mNumFramesBuffered -= numWriteFramesAvailable;
+	}
+	else {
+		mRingBuffer->clear();
+		mNumFramesBuffered = 0;
+	}
 
-	DWORD bufferFlags = 0;
-	hr = mRenderClient->ReleaseBuffer( (UINT32)numWriteFramesAvailable, bufferFlags );
-	ASSERT_HR_OK( hr );
+	DWORD bufferFlags = readSuccess ? 0 : AUDCLNT_BUFFERFLAGS_SILENT;
+	hr = renderClient->ReleaseBuffer( (UINT32)numWriteFramesAvailable, bufferFlags );
+	if( isDeviceLostHr( hr ) ) {
+		CI_LOG_W( "IAudioRenderClient::ReleaseBuffer() device invalidated: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+		mAudioClientInvalidated = true;
+		return false;
+	}
+	else if( FAILED( hr ) ) {
+		CI_LOG_W( "IAudioRenderClient::ReleaseBuffer() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+	}
+
+	return true;
 }
 
 // This uses the "Multimedia Class Scheduler Service" (MMCSS) to increase the priority of the current thread.
 // The priority increase can be seen in the threads debugger, it should have Priority = "Time Critical"
-void WasapiRenderClientImpl::increaseThreadPriority()
+::HANDLE WasapiRenderClientImpl::increaseThreadPriority()
 {
 	DWORD taskIndex = 0;
 	::HANDLE avrtHandle = ::AvSetMmThreadCharacteristics( L"Pro Audio", &taskIndex );
 	if( ! avrtHandle )
 		CI_LOG_W( "Unable to enable MMCSS for 'Pro Audio', error: " << GetLastError() );
+	return avrtHandle;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -630,8 +1167,16 @@ WasapiCaptureClientImpl::WasapiCaptureClientImpl( InputDeviceNodeWasapi *inputDe
 {
 }
 
+WasapiCaptureClientImpl::~WasapiCaptureClientImpl()
+{
+	uninit();
+}
+
 void WasapiCaptureClientImpl::init()
 {
+	lock_guard<mutex> lock( mCaptureMutex );
+	uninitLocked();
+
 	auto device = mInputDeviceNode->getDevice();
 	size_t numChannels = mInputDeviceNode->getNumChannels();
 	if( mExclusiveMode ) {
@@ -642,120 +1187,214 @@ void WasapiCaptureClientImpl::init()
 		}
 	}
 
-	initAudioClient( device, numChannels, nullptr );
-	initCapture();
+	try {
+		initAudioClient( device, numChannels, nullptr );
+		initCapture();
 
-	mMaxReadFrames = size_t( mAudioClientNumFrames * mInputDeviceNode->getRingBufferPaddingFactor() );
+		const size_t baseFrames = std::max( mAudioClientNumFrames, mInputDeviceNode->getFramesPerBlock() );
+		mMaxReadFrames = size_t( baseFrames * mInputDeviceNode->getRingBufferPaddingFactor() );
 
-	for( size_t ch = 0; ch < mNumChannels; ch++ )
-		mRingBuffers.emplace_back( mMaxReadFrames * mNumChannels * RINGBUFFER_PADDING_FACTOR );
+		mReadBuffer.setSize( mMaxReadFrames, mNumChannels );
 
-	mReadBuffer.setSize( mMaxReadFrames, mNumChannels );
+		if( device->getSampleRate() != mInputDeviceNode->getSampleRate() ) {
+			mConverter = audio::dsp::Converter::create( device->getSampleRate(), mInputDeviceNode->getSampleRate(), mNumChannels, mNumChannels, mMaxReadFrames );
+			mConvertedReadBuffer.setSize( mConverter->getDestMaxFramesPerBlock(), mNumChannels );
+		}
+		else {
+			mConverter.reset();
+		}
 
-	if( device->getSampleRate() != mInputDeviceNode->getSampleRate() ) {
-		mConverter = audio::dsp::Converter::create( device->getSampleRate(), mInputDeviceNode->getSampleRate(), mNumChannels, mNumChannels, mMaxReadFrames );
-		mConvertedReadBuffer.setSize( mConverter->getDestMaxFramesPerBlock(), mNumChannels );
+		const size_t destCapacityFrames = std::max( mMaxReadFrames, mConverter ? mConverter->getDestMaxFramesPerBlock() : mMaxReadFrames ) * RINGBUFFER_PADDING_FACTOR;
+		mRingBuffers.clear();
+		for( size_t ch = 0; ch < mNumChannels; ch++ )
+			mRingBuffers.emplace_back( destCapacityFrames );
+	}
+	catch( ... ) {
+		uninitLocked();
+		throw;
 	}
 }
 
 void WasapiCaptureClientImpl::uninit()
 {
+	// Serialize against any in-flight process() / captureAudio() on the audio thread
+	// without acquiring Context::mMutex (which may already be held by Context::~Context() or Node::connectInput()).
+	lock_guard<mutex> lock( mCaptureMutex );
+	uninitLocked();
+}
+
+void WasapiCaptureClientImpl::uninitLocked()
+{
 	// Release() the maintained IAudioCaptureClient and IAudioClient
 	mCaptureClient.reset();
 	mAudioClient.reset();
+	mRingBuffers.clear();
+	mConverter.reset();
+	mNumFramesBuffered = 0;
+	mAudioClientInvalidated = false;
 }
 
 void WasapiCaptureClientImpl::initCapture()
 {
 	CI_ASSERT( mAudioClient );
 
-	::IAudioCaptureClient *captureClient;
-	HRESULT hr = mAudioClient->GetService( __uuidof(::IAudioCaptureClient), (void**)&captureClient );
-	ASSERT_HR_OK( hr );
+	::IAudioCaptureClient *captureClient = nullptr;
+	HRESULT hr = mAudioClient->GetService( __uuidof( ::IAudioCaptureClient ), (void**)&captureClient );
+	if( FAILED( hr ) || ! captureClient )
+		throw WasapiExc( "Failed to acquire IAudioCaptureClient service", hr );
 
 	mCaptureClient = ci::msw::makeComUnique( captureClient );
 }
 
 void WasapiCaptureClientImpl::captureAudio()
 {
-	UINT32 numPacketFrames;
-	HRESULT hr = mCaptureClient->GetNextPacketSize( &numPacketFrames );
-	if( hr == AUDCLNT_E_DEVICE_INVALIDATED ) {
-		// TODO: need to handle reconnecting
-		CI_LOG_W( "mCaptureClient->GetNextPacketSize() returned AUDCLNT_E_DEVICE_INVALIDATED, returning" );
-		mAudioClientInvalidated = true;
+	if( mAudioClientInvalidated || ! mAudioClient || ! mCaptureClient || mRingBuffers.empty() )
 		return;
-	}
-	else {
-		//ASSERT_HR_OK( hr );
-		CI_ASSERT( hr == S_OK );
-	}
 
-	while( numPacketFrames ) {
-		if( numPacketFrames > ( mMaxReadFrames - mNumFramesBuffered ) ) {
-			LOG_XRUN( "[" << mInputDeviceNode->getContext()->getNumProcessedFrames() << "] buffer overrun. mNumFramesBuffered: " << mNumFramesBuffered << ", numPacketFrames: " << numPacketFrames << ", mMaxReadFrames: " << mMaxReadFrames );
-			mInputDeviceNode->markOverrun();
+	// Per Microsoft WASAPI docs, GetNextPacketSize() is only supported in shared mode.
+	// In exclusive mode, call GetBuffer() directly until AUDCLNT_S_BUFFER_EMPTY.
+	UINT32 numPacketFrames = 0;
+	if( ! mExclusiveMode ) {
+		HRESULT hr = mCaptureClient->GetNextPacketSize( &numPacketFrames );
+		if( isDeviceLostHr( hr ) ) {
+			CI_LOG_W( "mCaptureClient->GetNextPacketSize() device invalidated: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			mAudioClientInvalidated = true;
 			return;
 		}
-	
-		BYTE *audioBuffer;
-		UINT32 numFramesAvailable;
-		DWORD flags;
+		else if( FAILED( hr ) ) {
+			CI_LOG_W( "mCaptureClient->GetNextPacketSize() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			return;
+		}
+	}
+
+	while( mExclusiveMode || numPacketFrames > 0 ) {
+		if( ! mExclusiveMode ) {
+			size_t minAvailDestFrames = mRingBuffers[0].getAvailableWrite();
+			for( size_t ch = 1; ch < mRingBuffers.size(); ch++ )
+				minAvailDestFrames = std::min( minAvailDestFrames, mRingBuffers[ch].getAvailableWrite() );
+
+			size_t estimatedDestFrames = mConverter
+				? static_cast<size_t>( std::ceil( (double)numPacketFrames * (double)mConverter->getDestSampleRate() / (double)mConverter->getSourceSampleRate() ) )
+				: static_cast<size_t>( numPacketFrames );
+			if( numPacketFrames > mMaxReadFrames || estimatedDestFrames > minAvailDestFrames ) {
+				LOG_XRUN( "[" << mInputDeviceNode->getContext()->getNumProcessedFrames() << "] buffer overrun. mNumFramesBuffered: " << mNumFramesBuffered << ", numPacketFrames: " << numPacketFrames << ", minAvailDestFrames: " << minAvailDestFrames );
+				mInputDeviceNode->markOverrun();
+				return;
+			}
+		}
+
+		BYTE *audioBuffer = nullptr;
+		UINT32 numFramesAvailable = 0;
+		DWORD flags = 0;
 		HRESULT hr = mCaptureClient->GetBuffer( &audioBuffer, &numFramesAvailable, &flags, NULL, NULL );
 		if( hr == AUDCLNT_S_BUFFER_EMPTY )
 			return;
-		else {
-			ASSERT_HR_OK( hr );
+		if( isDeviceLostHr( hr ) ) {
+			CI_LOG_W( "mCaptureClient->GetBuffer() device invalidated: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			mAudioClientInvalidated = true;
+			return;
+		}
+		else if( hr == AUDCLNT_E_BUFFER_ERROR ) {
+			CI_LOG_W( "mCaptureClient->GetBuffer() returned AUDCLNT_E_BUFFER_ERROR, retrying on next pass." );
+			return;
+		}
+		else if( FAILED( hr ) ) {
+			CI_LOG_W( "mCaptureClient->GetBuffer() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			return;
 		}
 
-		// We do the de-interleave and conversion here so that we know the correct number of samples that are available
-		// the next time InputDeviceNodeWasapi::process() is called.
-		const size_t numSamples = numFramesAvailable * mNumChannels;
-		mReadBuffer.setNumFrames( numFramesAvailable );
+		if( numFramesAvailable > 0 ) {
+			mReadBuffer.setNumFrames( numFramesAvailable );
 
-		if( mNumChannels == 1 ) {
-			if( mSampleType == SampleType::INT_16 )
-				dsp::convert( (int16_t *)audioBuffer, mReadBuffer.getData(), numSamples );
-			else if( mSampleType == SampleType::INT_24 )
-				dsp::convertInt24ToFloat( (char *)audioBuffer, mReadBuffer.getData(), numSamples );
-			else if( mSampleType == SampleType::FLOAT_32 )
-				memcpy( mReadBuffer.getData(), audioBuffer, numSamples * mBytesPerSample );
-		}
-		else {
-			if( mSampleType == SampleType::INT_16 )
-				dsp::deinterleave( (int16_t *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, mNumChannels, numFramesAvailable );
-			else if( mSampleType == SampleType::INT_24 ) {
-				dsp::deinterleaveInt24ToFloat( (char *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, mNumChannels, numFramesAvailable );
+			const size_t numSamples = numFramesAvailable * mNumChannels;
+			if( ( flags & AUDCLNT_BUFFERFLAGS_SILENT ) || ! audioBuffer ) {
+				mReadBuffer.zero();
 			}
-			else if( mSampleType == SampleType::FLOAT_32 )
-				dsp::deinterleave( (float *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, mNumChannels, numFramesAvailable );
-		}
+			else if( mNumChannels == 1 ) {
+				if( mSampleFormat == WasapiSampleFormat::INT_16 )
+					dsp::convert( (int16_t *)audioBuffer, mReadBuffer.getData(), numSamples );
+				else if( mSampleFormat == WasapiSampleFormat::INT_24 )
+					dsp::convertInt24ToFloat( (char *)audioBuffer, mReadBuffer.getData(), numSamples );
+				else if( mSampleFormat == WasapiSampleFormat::INT_32 )
+					deinterleaveInt32ToFloat( (const int32_t *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, 1, 0xFFFFFFFFu );
+				else if( mSampleFormat == WasapiSampleFormat::INT_24_IN_32 )
+					deinterleaveInt32ToFloat( (const int32_t *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, 1, 0xFFFFFF00u );
+				else if( mSampleFormat == WasapiSampleFormat::FLOAT_32 )
+					memcpy( mReadBuffer.getData(), audioBuffer, numSamples * mBytesPerSample );
+			}
+			else {
+				if( mSampleFormat == WasapiSampleFormat::INT_16 )
+					dsp::deinterleave( (int16_t *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, mNumChannels, numFramesAvailable );
+				else if( mSampleFormat == WasapiSampleFormat::INT_24 )
+					dsp::deinterleaveInt24ToFloat( (char *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, mNumChannels, numFramesAvailable );
+				else if( mSampleFormat == WasapiSampleFormat::INT_32 )
+					deinterleaveInt32ToFloat( (const int32_t *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, mNumChannels, 0xFFFFFFFFu );
+				else if( mSampleFormat == WasapiSampleFormat::INT_24_IN_32 )
+					deinterleaveInt32ToFloat( (const int32_t *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, mNumChannels, 0xFFFFFF00u );
+				else if( mSampleFormat == WasapiSampleFormat::FLOAT_32 )
+					dsp::deinterleave( (float *)audioBuffer, mReadBuffer.getData(), numFramesAvailable, mNumChannels, numFramesAvailable );
+			}
 
-		if( mConverter ) {
-			pair<size_t, size_t> count = mConverter->convert( &mReadBuffer, &mConvertedReadBuffer );
-			for( size_t ch = 0; ch < mNumChannels; ch++ ) {
-				if( ! mRingBuffers[ch].write( mConvertedReadBuffer.getChannel( ch ), count.second ) ) {
-					LOG_XRUN( "[" << mInputDeviceNode->getContext()->getNumProcessedFrames() << "] buffer overrun (with converter). failed to read from ringbuffer,  num samples to write: " << count.second << ", channel: " << ch );
-					mInputDeviceNode->markOverrun();
+			const Buffer *writeSrc = &mReadBuffer;
+			size_t framesToWrite = numFramesAvailable;
+			if( mConverter ) {
+				if( numFramesAvailable > mConverter->getSourceMaxFramesPerBlock() ) {
+					mConverter = audio::dsp::Converter::create( mConverter->getSourceSampleRate(), mConverter->getDestSampleRate(), mNumChannels, mNumChannels, numFramesAvailable );
+					mConvertedReadBuffer.setSize( mConverter->getDestMaxFramesPerBlock(), mNumChannels );
 				}
+				pair<size_t, size_t> count = mConverter->convert( &mReadBuffer, &mConvertedReadBuffer );
+				writeSrc = &mConvertedReadBuffer;
+				framesToWrite = count.second;
 			}
-			mNumFramesBuffered += count.second;
-		}
-		else {
-			for( size_t ch = 0; ch < mNumChannels; ch++ ) {
-				if( ! mRingBuffers[ch].write( mReadBuffer.getChannel( ch ), numFramesAvailable ) ) {
-					LOG_XRUN( "[" << mInputDeviceNode->getContext()->getNumProcessedFrames() << "] buffer overrun. failed to read from ringbuffer, num samples to write: " << numFramesAvailable << ", channel: " << ch );
-					mInputDeviceNode->markOverrun();
+
+			size_t minAvailWrite = mRingBuffers[0].getAvailableWrite();
+			for( size_t ch = 1; ch < mRingBuffers.size(); ch++ )
+				minAvailWrite = std::min( minAvailWrite, mRingBuffers[ch].getAvailableWrite() );
+
+			if( framesToWrite > minAvailWrite ) {
+				LOG_XRUN( "[" << mInputDeviceNode->getContext()->getNumProcessedFrames() << "] buffer overrun. framesToWrite: " << framesToWrite << ", minAvailWrite: " << minAvailWrite );
+				mInputDeviceNode->markOverrun();
+			}
+			else if( framesToWrite > 0 ) {
+				bool allWritten = true;
+				for( size_t ch = 0; ch < mNumChannels; ch++ ) {
+					if( ! mRingBuffers[ch].write( writeSrc->getChannel( ch ), framesToWrite ) )
+						allWritten = false;
 				}
+				if( allWritten )
+					mNumFramesBuffered += framesToWrite;
+				else
+					mInputDeviceNode->markOverrun();
 			}
-			mNumFramesBuffered += numFramesAvailable;
 		}
 
 		hr = mCaptureClient->ReleaseBuffer( numFramesAvailable );
-		ASSERT_HR_OK( hr );
+		if( isDeviceLostHr( hr ) ) {
+			CI_LOG_W( "mCaptureClient->ReleaseBuffer() device invalidated: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			mAudioClientInvalidated = true;
+			return;
+		}
+		else if( FAILED( hr ) ) {
+			CI_LOG_W( "mCaptureClient->ReleaseBuffer() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			return;
+		}
 
-		hr = mCaptureClient->GetNextPacketSize( &numPacketFrames );
-		ASSERT_HR_OK( hr );
+		if( mExclusiveMode ) {
+			if( numFramesAvailable == 0 )
+				break;
+		}
+		else {
+			hr = mCaptureClient->GetNextPacketSize( &numPacketFrames );
+			if( isDeviceLostHr( hr ) ) {
+				CI_LOG_W( "mCaptureClient->GetNextPacketSize() device invalidated: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+				mAudioClientInvalidated = true;
+				return;
+			}
+			else if( FAILED( hr ) ) {
+				CI_LOG_W( "mCaptureClient->GetNextPacketSize() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+				return;
+			}
+		}
 	}
 }
 
@@ -770,36 +1409,43 @@ OutputDeviceNodeWasapi::OutputDeviceNodeWasapi( const DeviceRef &device, bool ex
 
 OutputDeviceNodeWasapi::~OutputDeviceNodeWasapi()
 {
+	if( mRenderImpl )
+		mRenderImpl->uninit();
 }
 
 void OutputDeviceNodeWasapi::initialize()
 {
-	if( mRenderImpl->mAudioClient && mRenderImpl->mRenderClient ) {
+	if( mRenderImpl->mAudioClient && mRenderImpl->mRenderThread && ! mRenderImpl->mAudioClientInvalidated ) {
 		// Avoid extra hardware initialization, this can happen when we re-initializes the entire
 		// graph because the frames per block had to be changed
 		LOG_AUDIOCLIENT( "already initialized, returning." );
 		return;
 	}
 
-	// store initial frames per block, before the Device can possibly be reconfigured based on IAudioClient::GetBufferSize()
-	size_t deviceFramesPerBlockBefore = mDevice->getFramesPerBlock();
 	bool reconfigureSummingBuffers = false;
 
-	mRenderImpl->init();
+	try {
+		mRenderImpl->init();
 
-	if( getNumChannels() != mRenderImpl->mNumChannels ) {
-		// specified channel count was unsuitable for IAudioClient.
-		// kludge: Update OutputDeviceNode's channels to match the number requested from IAudioClient.
-		// - this will call Node::uninitializeImpl(), but that won't do anything because we haven't completed our initialization yet.
-		setNumChannels( mRenderImpl->mNumChannels );
-		reconfigureSummingBuffers = true;
+		if( getNumChannels() != mRenderImpl->mNumChannels ) {
+			// specified channel count was unsuitable for IAudioClient.
+			// kludge: Update OutputDeviceNode's channels to match the number requested from IAudioClient.
+			// - this will call Node::uninitializeImpl(), but that won't do anything because we haven't completed our initialization yet.
+			setNumChannels( mRenderImpl->mNumChannels );
+			reconfigureSummingBuffers = true;
+			mNeedsReconfigureConnections = true;
+		}
+
+		if( reconfigureSummingBuffers )
+			setupProcessWithSumming();
+
+		// this buffer is used to convert samples pulled from inputs into whatever format the IRenderClient needs, then pushed into a ring buffer
+		mSampleBuffer.resize( getFramesPerBlock() * getNumChannels() * mRenderImpl->mBytesPerSample );
 	}
-
-	if( reconfigureSummingBuffers )
-		setupProcessWithSumming();
-
-	// this buffer is used to convert samples pulled from inputs into whatever format the IRenderClient needs, then pushed into a ring buffer
-	mSampleBuffer.resize( getFramesPerBlock() * getNumChannels() * mRenderImpl->mBytesPerSample );
+	catch( ... ) {
+		mRenderImpl->uninit();
+		throw;
+	}
 }
 
 void OutputDeviceNodeWasapi::uninitialize()
@@ -809,66 +1455,230 @@ void OutputDeviceNodeWasapi::uninitialize()
 
 void OutputDeviceNodeWasapi::enableProcessing()
 {
-	HRESULT hr = mRenderImpl->mAudioClient->Start();
-	ASSERT_HR_OK( hr );
+	bool needsReinit = false;
+	{
+		lock_guard<mutex> lock( mRenderImpl->mLifecycleMutex );
+		needsReinit = ( ! mRenderImpl->mRenderThread || ! mRenderImpl->mAudioClient || mRenderImpl->mAudioClientInvalidated );
+	}
+
+	if( needsReinit ) {
+		if( auto ctx = getContext() ) {
+			if( ctx->isAudioThread() ) {
+				CI_LOG_W( "Cannot reinitialize invalidated WASAPI output on the audio thread." );
+				disable();
+				return;
+			}
+		}
+
+		bool reinitOk = true;
+		bool wasAutoEnabled = isAutoEnabled();
+		if( wasAutoEnabled )
+			setAutoEnabled( false );
+		try {
+			// Join any exiting render thread before reconfiguring buffers or connections.
+			if( isInitialized() )
+				uninitializeImpl();
+			initializeImpl();
+		}
+		catch( const std::exception &exc ) {
+			CI_LOG_E( "Output reinitialize failed in enableProcessing(): " << exc.what() );
+			reinitOk = false;
+		}
+		catch( ... ) {
+			CI_LOG_E( "Output reinitialize failed in enableProcessing() with unknown exception." );
+			reinitOk = false;
+		}
+		if( wasAutoEnabled )
+			setAutoEnabled( true );
+
+		if( ! reinitOk ) {
+			disable();
+			return;
+		}
+	}
+
+	if( mNeedsReconfigureConnections ) {
+		bool reconfigOk = true;
+		try {
+			configureConnections();
+			mNeedsReconfigureConnections = false;
+		}
+		catch( const std::exception &exc ) {
+			CI_LOG_E( "Output configureConnections() failed in enableProcessing(): " << exc.what() );
+			reconfigOk = false;
+		}
+		catch( ... ) {
+			CI_LOG_E( "Output configureConnections() failed in enableProcessing() with unknown exception." );
+			reconfigOk = false;
+		}
+		if( ! reconfigOk ) {
+			disable();
+			return;
+		}
+	}
+
+	lock_guard<mutex> startStopLock( mRenderImpl->mStartStopMutex );
+	if( ! isEnabled() )
+		return;
+
+	unique_ptr<::IAudioClient, ci::msw::ComDeleter> audioClient;
+	{
+		lock_guard<mutex> lock( mRenderImpl->mLifecycleMutex );
+		if( mRenderImpl->mRenderThread && mRenderImpl->mAudioClient && ! mRenderImpl->mAudioClientInvalidated ) {
+			::IAudioClient *raw = mRenderImpl->mAudioClient.get();
+			raw->AddRef();
+			audioClient = ci::msw::makeComUnique( raw );
+		}
+	}
+
+	bool startFailed = false;
+	if( ! audioClient ) {
+		startFailed = true;
+	}
+	else {
+		HRESULT hr = audioClient->Start();
+		if( hr == AUDCLNT_E_NOT_STOPPED ) {
+			CI_LOG_W( "Output IAudioClient::Start() returned AUDCLNT_E_NOT_STOPPED (already running)." );
+		}
+		else if( isDeviceLostHr( hr ) ) {
+			CI_LOG_W( "Output IAudioClient::Start() failed with device invalidated: " << hresultToString( hr ) );
+			mRenderImpl->mAudioClientInvalidated = true;
+			startFailed = true;
+		}
+		else if( FAILED( hr ) ) {
+			CI_LOG_E( "Output IAudioClient::Start() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+			startFailed = true;
+		}
+	}
+
+	if( startFailed )
+		clearEnabledState();
 }
 
 void OutputDeviceNodeWasapi::disableProcessing()
 {
-	if( mRenderImpl->mAudioClientInvalidated )
+	lock_guard<mutex> startStopLock( mRenderImpl->mStartStopMutex );
+	if( isEnabled() )
 		return;
 
-	HRESULT hr = mRenderImpl->mAudioClient->Stop();
+	unique_ptr<::IAudioClient, ci::msw::ComDeleter> audioClient;
+	{
+		lock_guard<mutex> lock( mRenderImpl->mLifecycleMutex );
+		// Check mRenderThread first so we never read mAudioClient while initAudioClient() is creating/retrying it.
+		if( ! mRenderImpl->mRenderThread || ! mRenderImpl->mAudioClient || mRenderImpl->mAudioClientInvalidated )
+			return;
+		::IAudioClient *raw = mRenderImpl->mAudioClient.get();
+		raw->AddRef();
+		audioClient = ci::msw::makeComUnique( raw );
+	}
 
-	// TODO: not sure why, but sometimes this isn't returning S_OK or any other expected hresult (it returns 0x10000000)
-	//ASSERT_HR_OK( hr );
+	HRESULT hr = audioClient->Stop();
+
+	// Note: some drivers return undocumented non-S_OK codes (e.g. 0x10000000) or AUDCLNT_E_DEVICE_INVALIDATED on Stop()
 	if( hr != S_OK ) {
+		if( isDeviceLostHr( hr ) )
+			mRenderImpl->mAudioClientInvalidated = true;
 		string hrStr = hresultToString( hr );
-		CI_LOG_W( "Stop() returned non-OK hresult: " << hex << hr << dec << ", as string " << hrStr );
+		CI_LOG_W( "Output IAudioClient::Stop() returned non-OK hresult: 0x" << hex << hr << dec << ", as string: " << hrStr );
 	}
 }
 
-void OutputDeviceNodeWasapi::renderInputs()
+bool OutputDeviceNodeWasapi::renderInputs( uint64_t expectedGeneration )
 {
 	auto ctx = getContext();
 	if( ! ctx )
-		return;
+		return false;
 
-	lock_guard<mutex> lock( ctx->getMutex() );
+	// Avoid deadlocking if a control thread holds ctx->getMutex() while calling uninit() (which joins this thread).
+	unique_lock<mutex> lock( ctx->getMutex(), std::try_to_lock );
+	int spinCount = 0;
+	while( ! lock.owns_lock() ) {
+		if( mRenderImpl->mStreamGeneration.load() != expectedGeneration )
+			return false;
+		DWORD waitMs = ( spinCount++ < 4 ) ? 0 : 1;
+		if( ::WaitForSingleObject( mRenderImpl->mRenderShouldQuitEvent, waitMs ) == WAIT_OBJECT_0 )
+			return false;
+		if( waitMs == 0 )
+			std::this_thread::yield();
+		if( lock.try_lock() )
+			break;
+	}
 
 	// verify context still exists, since its destructor may have been holding the lock
 	ctx = getContext();
 	if( ! ctx )
-		return;
+		return false;
+
+	auto isStreamActive = [&]() {
+		return mRenderImpl->mStreamGeneration.load() == expectedGeneration
+			&& ! mRenderImpl->mAudioClientInvalidated
+			&& mRenderImpl->mRingBuffer != nullptr;
+	};
+
+	if( ! isStreamActive() )
+		return false;
+
+	bool completedBlock = false;
+	struct AbortGuard {
+		Context*	ctx;
+		bool&		completed;
+		~AbortGuard()
+		{
+			if( ! completed )
+				ctx->abortProcess();
+		}
+	} abortGuard{ ctx.get(), completedBlock };
 
 	ctx->preProcess();
+
+	// A scheduled callback in preProcess() may have uninitialized or reinitialized this output.
+	if( ! isStreamActive() )
+		return false;
 
 	auto internalBuffer = getInternalBuffer();
 	internalBuffer->zero();
 	pullInputs( internalBuffer );
 
+	// A process callback may have uninitialized or reinitialized this output on the render thread.
+	if( ! isStreamActive() )
+		return false;
+
 	if( checkNotClipping() )
 		internalBuffer->zero();
 
-	const auto &sampleType = mRenderImpl->mSampleType;
+	const auto &sampleFormat = mRenderImpl->mSampleFormat;
 	const size_t numFrames = internalBuffer->getNumFrames();
 	const size_t numChannels = internalBuffer->getNumChannels();
-	if( sampleType == SampleType::FLOAT_32 ) {
+	if( sampleFormat == WasapiSampleFormat::FLOAT_32 ) {
 		dsp::interleave( internalBuffer->getData(), (float *)mSampleBuffer.data(), numFrames, numChannels, numFrames );
 	}
-	else if( sampleType == SampleType::INT_16 ) {
+	else if( sampleFormat == WasapiSampleFormat::INT_32 ) {
+		interleaveFloatToInt32( internalBuffer->getData(), (int32_t *)mSampleBuffer.data(), numFrames, numChannels, 0xFFFFFFFFu );
+	}
+	else if( sampleFormat == WasapiSampleFormat::INT_24_IN_32 ) {
+		interleaveFloatToInt32( internalBuffer->getData(), (int32_t *)mSampleBuffer.data(), numFrames, numChannels, 0xFFFFFF00u );
+	}
+	else if( sampleFormat == WasapiSampleFormat::INT_16 ) {
 		dsp::interleave( internalBuffer->getData(), (int16_t *)mSampleBuffer.data(), numFrames, numChannels, numFrames );
 	}
+	else if( sampleFormat == WasapiSampleFormat::INT_24 ) {
+		if( numChannels == 1 )
+			dsp::convertFloatToInt24( internalBuffer->getData(), mSampleBuffer.data(), numFrames );
+		else
+			dsp::interleaveFloatToInt24( internalBuffer->getData(), mSampleBuffer.data(), numFrames, numChannels, numFrames );
+	}
 	else {
-		// TODO: support INT_24
 		CI_ASSERT_NOT_REACHABLE();
 	}
 
 	bool writeSuccess = mRenderImpl->mRingBuffer->write( mSampleBuffer.data(), mSampleBuffer.size() );
 	CI_ASSERT( writeSuccess ); // Since this is sync read / write, the write should always succeed.
+	if( writeSuccess )
+		mRenderImpl->mNumFramesBuffered += numFrames;
 
-	mRenderImpl->mNumFramesBuffered += numFrames;
 	ctx->postProcess();
+	completedBlock = true;
+	return true;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -882,11 +1692,27 @@ InputDeviceNodeWasapi::InputDeviceNodeWasapi( const DeviceRef &device, bool excl
 
 InputDeviceNodeWasapi::~InputDeviceNodeWasapi()
 {
+	if( mCaptureImpl )
+		mCaptureImpl->uninit();
 }
 
 void InputDeviceNodeWasapi::initialize()
 {
-	mCaptureImpl->init();
+	try {
+		mCaptureImpl->init();
+
+		if( getNumChannels() != mCaptureImpl->mNumChannels ) {
+			// Specified channel count was unsuitable for IAudioClient (e.g. stereo requested on mono mic,
+			// or exclusive mode negotiated stereo when mono was requested).
+			// Update channel count and use summing buffer so downstream mixing handles any mismatch.
+			setNumChannels( mCaptureImpl->mNumChannels );
+			setupProcessWithSumming();
+		}
+	}
+	catch( ... ) {
+		mCaptureImpl->uninit();
+		throw;
+	}
 }
 
 void InputDeviceNodeWasapi::uninitialize()
@@ -896,31 +1722,128 @@ void InputDeviceNodeWasapi::uninitialize()
 
 void InputDeviceNodeWasapi::enableProcessing()
 {
-	HRESULT hr = mCaptureImpl->mAudioClient->Start();
-	ASSERT_HR_OK( hr );	
+	bool needsReinit = false;
+	{
+		lock_guard<mutex> lock( mCaptureImpl->mCaptureMutex );
+		needsReinit = ( ! mCaptureImpl->mAudioClient || mCaptureImpl->mAudioClientInvalidated );
+	}
+
+	if( needsReinit ) {
+		if( auto ctx = getContext() ) {
+			if( ctx->isAudioThread() ) {
+				CI_LOG_W( "Cannot reinitialize invalidated WASAPI input on the audio thread." );
+				disable();
+				return;
+			}
+		}
+
+		try {
+			// Reinitialize only the WASAPI capture client under mCaptureMutex; process() handles
+			// any negotiated channel count mismatch safely without mutating graph buffers under ctx->getMutex().
+			mCaptureImpl->init();
+		}
+		catch( const std::exception &exc ) {
+			CI_LOG_E( "Input reinitialize failed in enableProcessing(): " << exc.what() );
+			disable();
+			return;
+		}
+		catch( ... ) {
+			CI_LOG_E( "Input reinitialize failed in enableProcessing() with unknown exception." );
+			disable();
+			return;
+		}
+	}
+
+	lock_guard<mutex> startStopLock( mCaptureImpl->mStartStopMutex );
+	bool failed = false;
+	{
+		lock_guard<mutex> lock( mCaptureImpl->mCaptureMutex );
+		if( ! isEnabled() )
+			return;
+		if( ! mCaptureImpl->mAudioClient || mCaptureImpl->mAudioClientInvalidated ) {
+			failed = true;
+		}
+		else {
+			HRESULT hr = mCaptureImpl->mAudioClient->Start();
+			if( hr == AUDCLNT_E_NOT_STOPPED ) {
+				CI_LOG_W( "Input IAudioClient::Start() returned AUDCLNT_E_NOT_STOPPED (already running)." );
+			}
+			else if( isDeviceLostHr( hr ) ) {
+				CI_LOG_W( "Input IAudioClient::Start() failed with device invalidated: " << hresultToString( hr ) );
+				mCaptureImpl->mAudioClientInvalidated = true;
+				failed = true;
+			}
+			else if( FAILED( hr ) ) {
+				CI_LOG_E( "Input IAudioClient::Start() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+				failed = true;
+			}
+		}
+	}
+
+	if( failed )
+		clearEnabledState();
 }
 
 void InputDeviceNodeWasapi::disableProcessing()
 {
+	lock_guard<mutex> startStopLock( mCaptureImpl->mStartStopMutex );
+	lock_guard<mutex> lock( mCaptureImpl->mCaptureMutex );
+	if( isEnabled() )
+		return;
+	if( ! mCaptureImpl->mAudioClient || mCaptureImpl->mAudioClientInvalidated )
+		return;
+
 	HRESULT hr = mCaptureImpl->mAudioClient->Stop();
-	ASSERT_HR_OK( hr );
+	if( hr != S_OK ) {
+		if( isDeviceLostHr( hr ) )
+			mCaptureImpl->mAudioClientInvalidated = true;
+		string hrStr = hresultToString( hr );
+		CI_LOG_W( "Input IAudioClient::Stop() returned non-OK hresult: 0x" << hex << hr << dec << ", as string: " << hrStr );
+	}
 }
 
 void InputDeviceNodeWasapi::process( Buffer *buffer )
 {
+	unique_lock<mutex> lock( mCaptureImpl->mCaptureMutex, std::try_to_lock );
+	if( ! lock.owns_lock() || mCaptureImpl->mAudioClientInvalidated || ! mCaptureImpl->mCaptureClient ) {
+		buffer->zero();
+		return;
+	}
+
 	mCaptureImpl->captureAudio();
+	if( mCaptureImpl->mAudioClientInvalidated ) {
+		buffer->zero();
+		lock.unlock();
+		disable();
+		return;
+	}
 
 	const size_t framesNeeded = buffer->getNumFrames();
 	if( mCaptureImpl->mNumFramesBuffered < framesNeeded ) {
 		LOG_XRUN( "[" << getContext()->getNumProcessedFrames() << "] buffer underrun. failed to read from ringbuffer, mCaptureImpl->mNumFramesBuffered: " << mCaptureImpl->mNumFramesBuffered << ", framesNeeded: " << framesNeeded );
 		markUnderrun();
+		buffer->zero();
 		return;
 	}
 
-	for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+	const size_t numCopyChannels = std::min( { getNumChannels(), buffer->getNumChannels(), mCaptureImpl->mRingBuffers.size() } );
+	for( size_t ch = 0; ch < numCopyChannels; ch++ ) {
 		bool readSuccess = mCaptureImpl->mRingBuffers[ch].read( buffer->getChannel( ch ), framesNeeded );
 		CI_VERIFY( readSuccess );
 	}
+	// Drain any surplus negotiated channels so all ring buffers stay synchronized with mNumFramesBuffered
+	for( size_t ch = numCopyChannels; ch < mCaptureImpl->mRingBuffers.size(); ch++ ) {
+		float discard[256];
+		size_t remaining = framesNeeded;
+		while( remaining > 0 ) {
+			size_t chunk = std::min( remaining, sizeof( discard ) / sizeof( discard[0] ) );
+			bool readSuccess = mCaptureImpl->mRingBuffers[ch].read( discard, chunk );
+			CI_VERIFY( readSuccess );
+			remaining -= chunk;
+		}
+	}
+	for( size_t ch = numCopyChannels; ch < buffer->getNumChannels(); ch++ )
+		memset( buffer->getChannel( ch ), 0, framesNeeded * sizeof( float ) );
 
 	mCaptureImpl->mNumFramesBuffered -= framesNeeded;
 }
