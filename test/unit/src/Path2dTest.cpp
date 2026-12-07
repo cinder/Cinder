@@ -644,6 +644,152 @@ TEST_CASE("Cubic-Cubic Intersection")
 		REQUIRE( results[0].t1 == Approx( 1.0 ).margin( 0.01 ) );
 		REQUIRE( results[0].t2 == Approx( 0.0 ).margin( 0.01 ) );
 	}
+
+	SECTION("intersectCubicCubic: Coincident and overlapping cubics do not explode")
+	{
+		dvec2 c1[4] = {
+			{ 0.0, 0.0 },
+			{ 33.0, 100.0 },
+			{ 67.0, 100.0 },
+			{ 100.0, 0.0 }
+		};
+
+		// Identical cubic at tight tolerances (previously ~2^27 calls / OOM)
+		REQUIRE( intersectCubicCubic( c1, c1, 1e-6 ).empty() );
+		REQUIRE( intersectCubicCubic( c1, c1, 1e-20 ).empty() );
+
+		// Reversed identical cubic
+		dvec2 cRev[4] = { c1[3], c1[2], c1[1], c1[0] };
+		REQUIRE( intersectCubicCubic( c1, cRev, 1e-6 ).empty() );
+
+		// Non-dyadic partial overlap: subsegment [0.1, 0.7] and reversed subsegment
+		dvec2 cSub[4];
+		subdivideCubicRange( c1, 0.1, 0.7, cSub );
+		REQUIRE( intersectCubicCubic( c1, cSub, 1e-6 ).empty() );
+		REQUIRE( intersectCubicCubic( cSub, c1, 1e-6 ).empty() );
+		dvec2 cSubRev[4] = { cSub[3], cSub[2], cSub[1], cSub[0] };
+		REQUIRE( intersectCubicCubic( c1, cSubRev, 1e-6 ).empty() );
+
+		// Partial endpoint overlap: [0.0, 0.7] vs [0.3, 1.0]
+		dvec2 cLeft[4], cRight[4];
+		subdivideCubicRange( c1, 0.0, 0.7, cLeft );
+		subdivideCubicRange( c1, 0.3, 1.0, cRight );
+		REQUIRE( intersectCubicCubic( cLeft, cRight, 1e-6 ).empty() );
+
+		// Nearly-coincident shifted partial overlap (within tolerance)
+		dvec2 cShifted[4];
+		for( int i = 0; i < 4; ++i ) {
+			cShifted[i] = cSub[i] + dvec2( 2e-7, -2e-7 );
+		}
+		REQUIRE( intersectCubicCubic( c1, cShifted, 1e-6 ).empty() );
+
+		// Elevated quadratic partial overlap (A3 == 0)
+		dvec2 q[3] = { { 0.0, 0.0 }, { 50.0, 100.0 }, { 100.0, 0.0 } };
+		dvec2 qCubic[4], qSub[4];
+		raiseQuadraticToCubic( q, qCubic );
+		subdivideCubicRange( qCubic, 0.2, 0.8, qSub );
+		REQUIRE( intersectCubicCubic( qCubic, qSub, 1e-6 ).empty() );
+
+		// Collinear overlapping straight cubics at extreme tolerance
+		dvec2 straight1[4] = { { 0.0, 0.0 }, { 1.0, 0.0 }, { 2.0, 0.0 }, { 3.0, 0.0 } };
+		dvec2 straight2[4] = { { 0.3, 0.0 }, { 1.1, 0.0 }, { 1.9, 0.0 }, { 2.7, 0.0 } };
+		REQUIRE( intersectCubicCubic( straight1, straight1, 1e-20 ).empty() );
+		REQUIRE( intersectCubicCubic( straight1, straight2, 1e-6 ).empty() );
+
+		// Collinear cubic whose interior extremum (8/9 at t=1/3) overlaps another straight cubic starting at 0.875
+		dvec2 humpLine[4] = { { 0.0, 0.0 }, { 2.0, 0.0 }, { 0.0, 0.0 }, { 0.0, 0.0 } };
+		dvec2 tipLine[4] = { { 0.875, 0.0 }, { 1.0, 0.0 }, { 1.125, 0.0 }, { 1.25, 0.0 } };
+		REQUIRE( intersectCubicCubic( humpLine, tipLine, 1e-6 ).empty() );
+
+		// Genuinely retracing collinear cubic self-intersection does not hang/OOM (x'(0.5) < 0)
+		dvec2 retracing[4] = { { 0.0, 0.0 }, { 200.0, 0.0 }, { -100.0, 0.0 }, { 100.0, 0.0 } };
+		REQUIRE( selfIntersectCubic( retracing, 1e-6, 0.01 ).empty() );
+
+		// Overlapping subsegments [0, 0.7] and [0.3, 1.0] of a self-intersecting loop must still find the isolated loop crossing
+		dvec2 loopCubic[4] = { { 0.0, 0.0 }, { 2.0, 1.0 }, { -1.0, 1.0 }, { 1.0, 0.0 } };
+		dvec2 loopA[4], loopB[4];
+		subdivideCubicRange( loopCubic, 0.0, 0.7, loopA );
+		subdivideCubicRange( loopCubic, 0.3, 1.0, loopB );
+		auto loopOverlapIsects = intersectCubicCubic( loopA, loopB, 1e-6 );
+		REQUIRE( loopOverlapIsects.size() == 1 );
+		dvec2 lpt1 = evalCubicBezier( loopA, loopOverlapIsects[0].t1 );
+		dvec2 lpt2 = evalCubicBezier( loopB, loopOverlapIsects[0].t2 );
+		REQUIRE( glm::distance( lpt1, lpt2 ) < 1e-3 );
+
+		// Loop crossing with one parameter inside the shared arc and one outside: [0, 0.95] vs [0.5, 1.0] and full loop vs [0.8, 1.0]
+		dvec2 loop95[4], loop50[4], loop80[4];
+		subdivideCubicRange( loopCubic, 0.0, 0.95, loop95 );
+		subdivideCubicRange( loopCubic, 0.5, 1.0, loop50 );
+		subdivideCubicRange( loopCubic, 0.8, 1.0, loop80 );
+
+		auto loopMixedIsects = intersectCubicCubic( loop95, loop50, 1e-6 );
+		REQUIRE( loopMixedIsects.size() == 1 );
+		REQUIRE( glm::distance( evalCubicBezier( loop95, loopMixedIsects[0].t1 ), evalCubicBezier( loop50, loopMixedIsects[0].t2 ) ) < 1e-3 );
+
+		auto loopTailIsects = intersectCubicCubic( loopCubic, loop80, 1e-6 );
+		REQUIRE( loopTailIsects.size() == 1 );
+		REQUIRE( glm::distance( evalCubicBezier( loopCubic, loopTailIsects[0].t1 ), evalCubicBezier( loop80, loopTailIsects[0].t2 ) ) < 1e-3 );
+
+		// Tiny (< 1e-6 parameter width) unshared prefix remainder on a loop must still be searched
+		double loopRoot = 0.5 * ( 1.0 - std::sqrt( 0.6 ) );
+		dvec2 loopTinyA[4], loopTinyB[4];
+		subdivideCubicRange( loopCubic, loopRoot - 2.5e-7, 0.7, loopTinyA );
+		subdivideCubicRange( loopCubic, loopRoot + 2.5e-7, 1.0, loopTinyB );
+		auto loopTinyIsects = intersectCubicCubic( loopTinyA, loopTinyB, 1e-9 );
+		REQUIRE( loopTinyIsects.size() == 1 );
+		REQUIRE( glm::distance( evalCubicBezier( loopTinyA, loopTinyIsects[0].t1 ), evalCubicBezier( loopTinyB, loopTinyIsects[0].t2 ) ) < 1e-4 );
+
+		// Two paths sharing one identical cubic segment while differing elsewhere (so whole-path isCoincident is false)
+		Path2d p1;
+		p1.moveTo( 0, 0 );
+		p1.curveTo( 33, 100, 67, 100, 100, 0 );
+		p1.lineTo( 200, 100 );
+
+		Path2d p2;
+		p2.moveTo( 0, 0 );
+		p2.curveTo( 33, 100, 67, 100, 100, 0 );
+		p2.lineTo( 200, -100 );
+
+		REQUIRE_FALSE( p1.isCoincident( p2 ) );
+		auto pathIsects = p1.findIntersections( p2 );
+		// Shared cubic segment pair (0, 0) must not emit spurious intersections; all hits occur at the diverging vertex (100, 0)
+		for( const auto& ix : pathIsects ) {
+			REQUIRE_FALSE( ( ix.segment1 == 0 && ix.segment2 == 0 ) );
+			REQUIRE( glm::distance( ix.point, vec2( 100.0f, 0.0f ) ) < 1e-2f );
+		}
+
+		// Very shallow crossing must NOT be falsely pruned: y = 0 vs y = 2^-18 * (3t - 1) crosses at t = 1/3
+		constexpr double shallowScale = 1.0 / 262144.0;
+		dvec2 shallowLine[4] = {
+			{ 0.0, -1.0 * shallowScale },
+			{ 1.0,  0.0 * shallowScale },
+			{ 2.0,  1.0 * shallowScale },
+			{ 3.0,  2.0 * shallowScale }
+		};
+		auto shallowIsects = intersectCubicCubic( straight1, shallowLine, 1e-6 );
+		REQUIRE( shallowIsects.size() == 1 );
+		REQUIRE( shallowIsects[0].t1 == Approx( 1.0 / 3.0 ).margin( 0.01 ) );
+		REQUIRE( shallowIsects[0].t2 == Approx( 1.0 / 3.0 ).margin( 0.01 ) );
+
+		// Grazing tangency y = (3t - 1)^2 touching y = 0 at t = 1/3 must still find the contact point
+		dvec2 qGrazing[3] = { { 0.0, 1.0 }, { 1.5, -2.0 }, { 3.0, 4.0 } };
+		dvec2 cGrazing[4];
+		raiseQuadraticToCubic( qGrazing, cGrazing );
+		auto grazingIsects = intersectCubicCubic( straight1, cGrazing, 1e-6 );
+		REQUIRE( grazingIsects.size() == 1 );
+		REQUIRE( grazingIsects[0].t1 == Approx( 1.0 / 3.0 ).margin( 0.01 ) );
+		REQUIRE( grazingIsects[0].t2 == Approx( 1.0 / 3.0 ).margin( 0.01 ) );
+
+		// Non-overlapping grazing tangency (parabola y = x^2 touching y = 0 at x = 0) must still find the contact point
+		dvec2 qParabola[3] = { { -1.0, 1.0 }, { 0.0, -1.0 }, { 1.0, 1.0 } };
+		dvec2 cParabola[4];
+		raiseQuadraticToCubic( qParabola, cParabola );
+		dvec2 cAxis[4] = { { -1.0, 0.0 }, { -1.0 / 3.0, 0.0 }, { 1.0 / 3.0, 0.0 }, { 1.0, 0.0 } };
+		auto tangentIsects = intersectCubicCubic( cParabola, cAxis, 1e-6 );
+		REQUIRE( tangentIsects.size() == 1 );
+		REQUIRE( tangentIsects[0].t1 == Approx( 0.5 ).margin( 0.01 ) );
+		REQUIRE( tangentIsects[0].t2 == Approx( 0.5 ).margin( 0.01 ) );
+	}
 }
 
 //=============================================================================
