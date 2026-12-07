@@ -44,15 +44,33 @@ namespace {
 // Constants
 constexpr double PI = 3.14159265358979323846;
 
-// Offset algorithm constants
-constexpr size_t N_LSE = 8;		// Number of points for least-squares fit
-constexpr double BLEND = 1e-3;	// Transverse error blend proportion
-constexpr size_t MAX_DEPTH = 8; // Maximum recursion depth
+// Offset algorithm constants (matching upstream linebender/kurbo PR #628)
+constexpr double SPLIT_MARGIN = 1e-6;
+constexpr double ROUND_ULPS = 8.0;
+constexpr size_t MAX_DEPTH = 12;
 constexpr double CUSP_EPSILON = 1e-12;
-constexpr double ITP_EPS = 1e-12;
+constexpr double STUB_MAX_PARAM = 0.05;
+constexpr double STUB_MAX_EXTENT = 1.0 / 8.0;
+constexpr double DET_EPSILON = 1e-9;
+constexpr double TIP_MAX_WIDTH = 0.01;
+constexpr double TURN_MAX_WIDTH = 0.03;
+constexpr double CUSP_MAX_WIDTH = 0.03;
+constexpr double TIP_REACH = 8.0;
+constexpr double TURN_REACH = 4.0;
+constexpr double TIP_SPLIT_RATIO = 2.0;
+constexpr double DIM_TUNE = 0.25;
+constexpr double ESTIMATE_SAFETY = 1.2;
+constexpr double OSCULATING_MAX_SLIP = 0.5;
+constexpr double OSCULATING_MAX_CUSP_RATIO = 3.0;
+constexpr double FALLBACK_MAX_CUSP_RATIO = 64.0;
 constexpr double TAN_DIST_EPSILON = 1e-12;
 constexpr double UTAN_EPSILON = 1e-12;
-constexpr double SUBDIVIDE_THRESH = 0.1;
+constexpr double DASH_ACCURACY = 1e-6;
+
+constexpr std::array<double, 2> SIDE_SIGNS = { 1.0, -1.0 };
+constexpr std::array<double, 8> OFFSET_SAMPLES = {
+	0.3125, 0.6875, 0.1875, 0.8125, 0.4375, 0.5625, 0.0625, 0.9375
+};
 
 inline bool isFinite( const glm::dvec2& v )
 {
@@ -65,40 +83,13 @@ inline bool isFiniteFloatRange( const glm::dvec2& v )
 	return std::isfinite( v.x ) && std::isfinite( v.y ) && std::abs( v.x ) <= MAX_F && std::abs( v.y ) <= MAX_F;
 }
 
-// Safe normalize that returns fallback instead of NaN for zero/tiny/non-finite vectors
-inline glm::dvec2 safeNormalize( const glm::dvec2& v, const glm::dvec2& fallback = glm::dvec2( 1.0, 0.0 ) )
+inline glm::dvec2 normalizeOr( const glm::dvec2& v, const glm::dvec2& fallback = glm::dvec2( 1.0, 0.0 ) )
 {
 	double len2 = glm::length2( v );
-	if( ! std::isfinite( len2 ) || len2 < UTAN_EPSILON )
+	if( ! std::isfinite( len2 ) || len2 <= 0.0 )
 		return fallback;
-	return v / std::sqrt( len2 );
+	return v * ( 1.0 / std::sqrt( len2 ) );
 }
-constexpr double DIM_TUNE = 0.25;
-constexpr double DASH_ACCURACY = 1e-6;
-
-// Precomputed Bernstein weights for refineLeastSquares (aWeights[i] = 3*mt*t*mt for t = (i+1)/(N_LSE+1))
-// Formula: t = (i+1)/9, mt = 1-t, weight = 3*mt*t*mt
-constexpr std::array<double, N_LSE> LSE_A_WEIGHTS = {
-	3.0 * ( 8.0 / 9.0 ) * ( 1.0 / 9.0 ) * ( 8.0 / 9.0 ), // t=1/9
-	3.0 * ( 7.0 / 9.0 ) * ( 2.0 / 9.0 ) * ( 7.0 / 9.0 ), // t=2/9
-	3.0 * ( 6.0 / 9.0 ) * ( 3.0 / 9.0 ) * ( 6.0 / 9.0 ), // t=3/9
-	3.0 * ( 5.0 / 9.0 ) * ( 4.0 / 9.0 ) * ( 5.0 / 9.0 ), // t=4/9
-	3.0 * ( 4.0 / 9.0 ) * ( 5.0 / 9.0 ) * ( 4.0 / 9.0 ), // t=5/9
-	3.0 * ( 3.0 / 9.0 ) * ( 6.0 / 9.0 ) * ( 3.0 / 9.0 ), // t=6/9
-	3.0 * ( 2.0 / 9.0 ) * ( 7.0 / 9.0 ) * ( 2.0 / 9.0 ), // t=7/9
-	3.0 * ( 1.0 / 9.0 ) * ( 8.0 / 9.0 ) * ( 1.0 / 9.0 ), // t=8/9
-};
-// bWeights is just aWeights reversed
-constexpr std::array<double, N_LSE> LSE_B_WEIGHTS = {
-	LSE_A_WEIGHTS[7],
-	LSE_A_WEIGHTS[6],
-	LSE_A_WEIGHTS[5],
-	LSE_A_WEIGHTS[4],
-	LSE_A_WEIGHTS[3],
-	LSE_A_WEIGHTS[2],
-	LSE_A_WEIGHTS[1],
-	LSE_A_WEIGHTS[0],
-};
 
 
 struct PathEl {
@@ -183,10 +174,17 @@ struct CubicBezD {
 
 	CubicBezD subsegment( double t0, double t1 ) const
 	{
-		glm::dvec2 p[4] = { this->p0, this->p1, this->p2, this->p3 };
-		glm::dvec2 result[4];
-		subdivideCubicRange( p, t0, t1, result );
-		return CubicBezD( result[0], result[1], result[2], result[3] );
+		glm::dvec2 sp0 = eval( t0 );
+		glm::dvec2 sp3 = eval( t1 );
+		double	   scale = ( t1 - t0 ) * ( 1.0 / 3.0 );
+		glm::dvec2 sp1 = sp0 + scale * evalDeriv( t0 );
+		glm::dvec2 sp2 = sp3 - scale * evalDeriv( t1 );
+		return CubicBezD( sp0, sp1, sp2, sp3 );
+	}
+
+	bool operator!=( const CubicBezD& o ) const
+	{
+		return p0 != o.p0 || p1 != o.p1 || p2 != o.p2 || p3 != o.p3;
 	}
 
 	double arclen( double accuracy = 1e-6 ) const
@@ -393,39 +391,196 @@ inline glm::dvec2 endTangent( const CubicBezD& c )
 
 enum class CuspType { Loop, DoubleInflection };
 
-std::optional<CuspType> detectCusp( const CubicBezD& c, double dimension )
+// Slow-point, tip, and cusp helpers (ported from upstream linebender/kurbo PR #628)
+
+constexpr std::array<double, 2> NO_TIPS = {
+	std::numeric_limits<double>::quiet_NaN(),
+	std::numeric_limits<double>::quiet_NaN()
+};
+
+struct SlowPoints {
+	std::array<double, 2> values = { 0.0, 0.0 };
+	size_t				  count = 0;
+
+	bool		  empty() const { return count == 0; }
+	const double* begin() const { return values.data(); }
+	const double* end() const { return values.data() + count; }
+};
+
+struct TipSplits {
+	std::array<double, 2> tips = NO_TIPS;
+	std::array<double, 6> splits = {};
+	size_t				  splitCount = 0;
+
+	bool		  emptySplits() const { return splitCount == 0; }
+	const double* splitsBegin() const { return splits.data(); }
+	const double* splitsEnd() const { return splits.data() + splitCount; }
+};
+
+inline bool isPoint( const CubicBezD& c )
+{
+	return c.p0 == c.p1 && c.p1 == c.p2 && c.p2 == c.p3;
+}
+
+inline std::pair<glm::dvec2, glm::dvec2> zeroHandleFactor( const glm::dvec2& q0, const glm::dvec2& q1, const glm::dvec2& q2 )
+{
+	glm::dvec2 a = 2.0 * q1;
+	return { a, ( q0 == glm::dvec2( 0.0 ) ) ? ( q2 - a ) : ( q0 - a ) };
+}
+
+inline double cuspSpeedSquared( const CubicBezD& c, double dimension )
 {
 	glm::dvec2 d01 = c.p1 - c.p0;
-	glm::dvec2 d02 = c.p2 - c.p0;
-	glm::dvec2 d03 = c.p3 - c.p0;
 	glm::dvec2 d12 = c.p2 - c.p1;
 	glm::dvec2 d23 = c.p3 - c.p2;
+	return 6.0 * std::sqrt( std::max( glm::length2( d12 - d01 ), glm::length2( d23 - d12 ) ) ) * dimension;
+}
 
-	double det_012 = cross2d( d01, d02 );
-	double det_123 = cross2d( d12, d23 );
-	double det_013 = cross2d( d01, d03 );
-	double det_023 = cross2d( d02, d03 );
+inline double turnSpeedSquared( const CubicBezD& c )
+{
+	glm::dvec2 c2Start = ( c.p2 - c.p1 ) - ( c.p1 - c.p0 );
+	glm::dvec2 c2End = ( c.p3 - c.p2 ) - ( c.p2 - c.p1 );
+	return ( 36.0 * TURN_MAX_WIDTH * TURN_MAX_WIDTH ) * std::max( glm::length2( c2Start ), glm::length2( c2End ) );
+}
 
-	if( det_012 * det_123 > 0.0 && det_012 * det_013 < 0.0 && det_012 * det_023 < 0.0 ) {
-		QuadBezD q = derivAsCurve( c );
+inline bool mayHaveSlowPoint( const CubicBezD& c, double maxWidth, double dimension )
+{
+	glm::dvec2 q0 = c.p1 - c.p0;
+	glm::dvec2 q1 = c.p2 - c.p1;
+	glm::dvec2 q2 = c.p3 - c.p2;
 
-		glm::dvec2 qpts[3] = { q.p0, q.p1, q.p2 };
-		double	   nearestDistSq = 0.0;
-		double	   nearestT = getClosestPointQuadraticT( qpts, glm::dvec2( 0.0, 0.0 ), &nearestDistSq );
+	double sharp = 4.0 * maxWidth * maxWidth;
+	double narrow = 4.0 * CUSP_MAX_WIDTH * CUSP_MAX_WIDTH;
+	double cusp = ( 4.0 / 9.0 ) * dimension * dimension;
 
-		glm::dvec2 d = q.eval( nearestT );
-		glm::dvec2 d2 = q.evalDeriv( nearestT );
-		double	   crossVal = cross2d( d, d2 );
+	if( q0 == glm::dvec2( 0.0 ) || q2 == glm::dvec2( 0.0 ) ) {
+		auto [a, m] = zeroHandleFactor( q0, q1, q2 );
+		double aA = glm::length2( a );
+		double aM = glm::dot( a, m );
+		double mM = glm::length2( m );
+		if( ! ( aM < 0.0 && 9.0 * aM * aM > 8.0 * aA * mM && -3.0 * aM < 4.0 * mM && aA + 3.0 * aM + 2.0 * mM > 0.0 ) ) {
+			return false;
+		}
+		double smallest, denominator;
+		if( -aM < mM ) {
+			smallest = aA * mM - aM * aM;
+			denominator = mM;
+		}
+		else {
+			smallest = aA + 2.0 * aM + mM;
+			denominator = 1.0;
+		}
+		double bound = 9.0 * aM * aM * smallest;
+		denominator = 16.0 * mM * mM * denominator;
+		double c2 = std::max( 0.25 * aA, 0.25 * aA + aM + mM );
+		return ! ( bound > sharp * c2 * denominator
+				   && ( bound > narrow * c2 * denominator || bound * bound > cusp * c2 * denominator * denominator ) );
+	}
 
-		double lhs = nearestDistSq * nearestDistSq * nearestDistSq;
-		double rhs = ( crossVal * dimension ) * ( crossVal * dimension );
+	double q0q0 = glm::length2( q0 );
+	double q1q1 = glm::length2( q1 );
+	double q2q2 = glm::length2( q2 );
+	double q0q1 = glm::dot( q0, q1 );
+	double q1q2 = glm::dot( q1, q2 );
+	double q0q2 = glm::dot( q0, q2 );
 
-		if( lhs <= rhs ) {
-			double a = 3.0 * det_012 + det_023 - 2.0 * det_013;
-			double b = -3.0 * det_012 + det_013;
-			double c_coef = det_012;
-			double disc = b * b - 4.0 * a * c_coef;
+	double smallest = std::min( { q0q0, q0q1, ( 2.0 * q1q1 + q0q2 ) * ( 1.0 / 3.0 ), q1q2, q2q2 } );
+	double c2 = std::max( q0q0 - 2.0 * q0q1 + q1q1, q1q1 - 2.0 * q1q2 + q2q2 );
+	return ! ( smallest > sharp * c2 && ( smallest > narrow * c2 || smallest * smallest > cusp * c2 ) );
+}
 
+SlowPoints slowPoints( const CubicBezD& c, double speedSquared )
+{
+	SlowPoints minima;
+	glm::dvec2 q0 = c.p1 - c.p0;
+	glm::dvec2 q1 = c.p2 - c.p1;
+	glm::dvec2 q2 = c.p3 - c.p2;
+	double	   limit = speedSquared * ( 1.0 / 9.0 );
+
+	if( q0 == glm::dvec2( 0.0 ) || q2 == glm::dvec2( 0.0 ) ) {
+		auto [a, m] = zeroHandleFactor( q0, q1, q2 );
+		double aA = glm::length2( a );
+		double aM = glm::dot( a, m );
+		double mM = glm::length2( m );
+		double discriminant = 9.0 * aM * aM - 8.0 * aA * mM;
+		if( aM < 0.0 && discriminant > 0.0 ) {
+			double t = ( -3.0 * aM + std::sqrt( discriminant ) ) / ( 4.0 * mM );
+			if( t < 1.0 && t * t * glm::length2( a + t * m ) <= limit ) {
+				minima.values[minima.count++] = ( q0 == glm::dvec2( 0.0 ) ) ? t : ( 1.0 - t );
+			}
+		}
+		return minima;
+	}
+
+	double q0q1 = glm::dot( q0, q1 );
+	double q1q2 = glm::dot( q1, q2 );
+	double q0q2 = glm::dot( q0, q2 );
+	double q0q0 = glm::length2( q0 );
+	double q1q1 = glm::length2( q1 );
+	double q2q2 = glm::length2( q2 );
+
+	double b[4] = {
+		3.0 * ( q0q1 - q0q0 ),
+		q0q2 - 3.0 * q0q1 + 2.0 * q1q1,
+		3.0 * q1q2 - 2.0 * q1q1 - q0q2,
+		3.0 * ( q2q2 - q1q2 )
+	};
+
+	bool negative = false;
+	bool rising = false;
+	for( double x : b ) {
+		negative |= ( x < 0.0 );
+		rising |= ( negative && x > 0.0 );
+	}
+	if( ! rising ) {
+		return minima;
+	}
+
+	constexpr double INSIDE = 1e-12;
+	double			 c0 = b[0];
+	double			 c1 = 3.0 * ( b[1] - b[0] );
+	double			 c2 = 3.0 * ( b[0] - 2.0 * b[1] + b[2] );
+	double			 c3 = b[3] - 3.0 * b[2] + 3.0 * b[1] - b[0];
+
+	double roots[3];
+	int	   nRoots = solveCubicStable( c0, c1, c2, c3, roots );
+	for( int i = 0; i < nRoots; ++i ) {
+		double t = roots[i];
+		double slope = c1 + t * ( 2.0 * c2 + t * 3.0 * c3 );
+		if( t > INSIDE && t < 1.0 - INSIDE && slope > 0.0 && minima.count < 2 ) {
+			minima.values[minima.count++] = t;
+		}
+	}
+	if( minima.count == 2 && minima.values[0] > minima.values[1] ) {
+		std::swap( minima.values[0], minima.values[1] );
+	}
+	return minima;
+}
+
+std::optional<CuspType> detectCuspAt( const CubicBezD& c, double dimension, const SlowPoints& minima )
+{
+	glm::dvec2 d01 = c.p1 - c.p0;
+	glm::dvec2 d23 = c.p3 - c.p2;
+	if( glm::length2( d01 ) == 0.0 || glm::length2( d23 ) == 0.0 ) {
+		return std::nullopt;
+	}
+
+	QuadBezD q = derivAsCurve( c );
+	for( double t : minima ) {
+		glm::dvec2 d = q.eval( t );
+		glm::dvec2 d2 = q.evalDeriv( t );
+		double	   dLen2 = glm::length2( d );
+		double	   d2Len2 = glm::length2( d2 );
+		if( dLen2 <= std::sqrt( d2Len2 ) * dimension && dLen2 < ( CUSP_MAX_WIDTH * CUSP_MAX_WIDTH ) * d2Len2 ) {
+			glm::dvec2 d02 = c.p2 - c.p0;
+			glm::dvec2 d03 = c.p3 - c.p0;
+			double	   det012 = cross2d( d01, d02 );
+			double	   det013 = cross2d( d01, d03 );
+			double	   det023 = cross2d( d02, d03 );
+			double	   a = 3.0 * det012 + det023 - 2.0 * det013;
+			double	   b = -3.0 * det012 + det013;
+			double	   cc = det012;
+			double	   disc = b * b - 4.0 * a * cc;
 			if( disc > 0.0 ) {
 				return CuspType::DoubleInflection;
 			}
@@ -434,142 +589,480 @@ std::optional<CuspType> detectCusp( const CubicBezD& c, double dimension )
 			}
 		}
 	}
-
 	return std::nullopt;
 }
 
-CubicBezD regularizeCusp( const CubicBezD& c, double dimension )
+std::optional<CubicBezD> regularizeCuspAt( const CubicBezD& c, double dimension, const SlowPoints& minima )
 {
-	CubicBezD result = c;
-
-	auto cuspType = detectCusp( c, dimension );
-	if( cuspType.has_value() ) {
-		glm::dvec2 d01 = result.p1 - result.p0;
-		double	   d01h = glm::length( d01 );
-		glm::dvec2 d23 = result.p3 - result.p2;
-		double	   d23h = glm::length( d23 );
-
-		switch( *cuspType ) {
-			case CuspType::Loop:
-				if( d01h > 0.0 ) {
-					result.p1 = result.p1 + ( dimension / d01h ) * d01;
-				}
-				if( d23h > 0.0 ) {
-					result.p2 = result.p2 - ( dimension / d23h ) * d23;
-				}
-				break;
-			case CuspType::DoubleInflection:
-				if( d01h > 2.0 * dimension ) {
-					result.p1 = result.p1 - ( dimension / d01h ) * d01;
-				}
-				if( d23h > 2.0 * dimension ) {
-					result.p2 = result.p2 + ( dimension / d23h ) * d23;
-				}
-				break;
-		}
+	auto cuspType = detectCuspAt( c, dimension, minima );
+	if( ! cuspType.has_value() ) {
+		return std::nullopt;
 	}
 
+	CubicBezD  result = c;
+	glm::dvec2 d01 = result.p1 - result.p0;
+	double	   d01h = glm::length( d01 );
+	glm::dvec2 d23 = result.p3 - result.p2;
+	double	   d23h = glm::length( d23 );
+
+	switch( *cuspType ) {
+		case CuspType::Loop:
+			if( d01h > 0.0 ) {
+				result.p1 += ( dimension / d01h ) * d01;
+			}
+			if( d23h > 0.0 ) {
+				result.p2 -= ( dimension / d23h ) * d23;
+			}
+			return result;
+		case CuspType::DoubleInflection:
+			{
+				bool nudge0 = d01h > 2.0 * dimension;
+				bool nudge1 = d23h > 2.0 * dimension;
+				if( nudge0 ) {
+					result.p1 -= ( dimension / d01h ) * d01;
+				}
+				if( nudge1 ) {
+					result.p2 += ( dimension / d23h ) * d23;
+				}
+				if( nudge0 || nudge1 ) {
+					return result;
+				}
+				return std::nullopt;
+			}
+	}
+	return std::nullopt;
+}
+
+TipSplits tipSplitsAt( const CubicBezD& c, const SlowPoints& minima )
+{
+	constexpr double MIN_GAP = 1e-14;
+	QuadBezD		 q = derivAsCurve( c );
+	TipSplits		 result;
+	size_t			 nTips = 0;
+	double			 last = 0.0;
+
+	for( double t : minima ) {
+		double speedSquared = glm::length2( q.eval( t ) );
+		double accelSquared = glm::length2( q.evalDeriv( t ) );
+		double widthSquared = speedSquared / accelSquared;
+		if( ! ( widthSquared < TURN_MAX_WIDTH * TURN_MAX_WIDTH ) ) {
+			continue;
+		}
+		double reachFactor;
+		if( widthSquared < TIP_MAX_WIDTH * TIP_MAX_WIDTH ) {
+			result.tips[nTips++] = t;
+			reachFactor = TIP_REACH;
+		}
+		else {
+			reachFactor = TURN_REACH;
+		}
+		double reach = reachFactor * std::sqrt( widthSquared );
+		double candidates[3] = { t - reach, t, t + reach };
+		for( double split : candidates ) {
+			if( split > last + MIN_GAP && split < 1.0 - MIN_GAP && result.splitCount < 6 ) {
+				result.splits[result.splitCount++] = split;
+				last = split;
+			}
+		}
+	}
 	return result;
 }
 
-std::array<double, 2> inflections( const CubicBezD& c, int& numInflections )
+std::pair<CubicBezD, TipSplits> regularizeAndSplitTips( const CubicBezD& c, double tolerance )
 {
-	std::array<double, 2> result = { 0.0, 0.0 };
-	numInflections = 0;
-
-	glm::dvec2 a = c.p1 - c.p0;
-	glm::dvec2 b = ( c.p2 - c.p1 ) - a;
-	glm::dvec2 c_coef = ( c.p3 - c.p0 ) - 3.0 * ( c.p2 - c.p1 );
-
-	double c0 = cross2d( a, b );
-	double c1 = cross2d( a, c_coef );
-	double c2 = cross2d( b, c_coef );
-
-	double roots[2];
-	int	   nRoots = solveQuadraticStable( c0, c1, c2, roots );
-
-	for( int i = 0; i < nRoots; ++i ) {
-		if( roots[i] >= 0.0 && roots[i] <= 1.0 ) {
-			result[numInflections++] = roots[i];
-		}
+	double	   dimension = tolerance * DIM_TUNE;
+	SlowPoints minima = slowPoints( c, std::max( cuspSpeedSquared( c, dimension ), turnSpeedSquared( c ) ) );
+	if( minima.empty() ) {
+		return { c, TipSplits() };
 	}
-
-	return result;
+	auto regularized = regularizeCuspAt( c, dimension, minima );
+	if( ! regularized.has_value() ) {
+		return { c, tipSplitsAt( c, minima ) };
+	}
+	SlowPoints regMinima = slowPoints( *regularized, turnSpeedSquared( *regularized ) );
+	return { *regularized, tipSplitsAt( *regularized, regMinima ) };
 }
+
+// Offset approximation fits, geometric bounds, and osculating-parabola error estimate
+
+enum class EndpointSide : size_t {
+	Start = 0,
+	End = 1
+};
 
 struct OffsetRec {
-	double	   t0;
-	double	   t1;
-	glm::dvec2 utan0;
-	glm::dvec2 utan1;
-	double	   cusp0;
-	double	   cusp1;
-	size_t	   depth;
+	double				  t0;
+	double				  t1;
+	glm::dvec2			  utan0;
+	glm::dvec2			  utan1;
+	std::array<double, 2> cusp0;
+	std::array<double, 2> cusp1;
+	size_t				  depth;
 
-	OffsetRec( double t0_, double t1_, const glm::dvec2& utan0_, const glm::dvec2& utan1_, double cusp0_, double cusp1_, size_t depth_ )
-		: t0( t0_ )
-		, t1( t1_ )
-		, utan0( utan0_ )
-		, utan1( utan1_ )
-		, cusp0( cusp0_ )
-		, cusp1( cusp1_ )
-		, depth( depth_ )
+	std::pair<OffsetRec, OffsetRec> split( double t, const glm::dvec2& utanT, double kappaD ) const
 	{
+		std::array<double, 2> cuspT = { kappaD + 1.0, -kappaD + 1.0 };
+		OffsetRec			  first = *this;
+		first.t1 = t;
+		first.utan1 = utanT;
+		first.cusp1 = cuspT;
+		first.depth = depth + 1;
+
+		OffsetRec second = *this;
+		second.t0 = t;
+		second.utan0 = utanT;
+		second.cusp0 = cuspT;
+		second.depth = depth + 1;
+		return { first, second };
 	}
 };
 
-struct ErrEval {
-	double						  errSquared;
-	std::array<glm::dvec2, N_LSE> unorms;
-	std::array<glm::dvec2, N_LSE> errVecs;
+struct Acceptance {
+	bool				  accepted = false;
+	std::optional<double> split;
 };
 
-struct SubdivisionPoint {
-	double	   t;
-	glm::dvec2 utan;
+struct OffsetFit {
+	CubicBezD approx;
+	CubicBezD delta;
+	bool	  clamped = false;
 };
 
+using OffsetOutputs = std::array<BezPathD*, 2>;
+
+inline double nanPropagatingMax( double a, double b )
+{
+	return ( std::isnan( a ) || b <= a ) ? a : b;
+}
+
+inline std::pair<double, double> drawArcParams( const glm::dvec2& utan0, const glm::dvec2& utan1 )
+{
+	double cosTh = glm::dot( utan1, utan0 );
+	double sinTh = cross2d( utan1, utan0 );
+	double cosHalf = std::sqrt( std::max( 0.5 * ( 1.0 + cosTh ), 0.0 ) );
+	double sinHalf = std::copysign( std::sqrt( std::max( 0.5 * ( 1.0 - cosTh ), 0.0 ) ), sinTh );
+	double a = ( 4.0 / 3.0 ) * sinHalf / ( 1.0 + cosHalf );
+	return { a, -a };
+}
+
+inline std::optional<glm::dvec2> unitNormalAt( const CubicBezD& c, double t )
+{
+	constexpr double TAN_EPSILON = 1e-12;
+	glm::dvec2		 tan = c.evalDeriv( t );
+	double			 len = glm::length( tan );
+	if( ! ( len >= TAN_EPSILON ) ) {
+		return std::nullopt;
+	}
+	return perp( tan ) / len;
+}
+
+inline std::optional<std::pair<double, double>> onePointFit( const CubicBezD& seg, const OffsetRec& rec )
+{
+	double det = cross2d( rec.utan0, rec.utan1 );
+	if( ! ( std::abs( det ) >= DET_EPSILON ) ) {
+		return std::nullopt;
+	}
+	glm::dvec2 n0 = perp( rec.utan0 );
+	glm::dvec2 n1 = perp( rec.utan1 );
+	auto	   nMid = unitNormalAt( seg, 0.5 );
+	if( ! nMid.has_value() ) {
+		return std::nullopt;
+	}
+	glm::dvec2 rhs = ( 8.0 / 3.0 ) * ( *nMid - 0.5 * ( n0 + n1 ) );
+	double	   a = cross2d( rhs, rec.utan1 ) / det;
+	double	   b = cross2d( rec.utan0, rhs ) / det;
+	return std::make_pair( a, b );
+}
+
+inline std::optional<std::pair<double, double>> twoPointFit( const CubicBezD& seg, const OffsetRec& rec )
+{
+	glm::dvec2		 n0 = perp( rec.utan0 );
+	glm::dvec2		 n1 = perp( rec.utan1 );
+	double			 matrix[2][2];
+	double			 rhs[2];
+	constexpr double ts[2] = { 1.0 / 3.0, 2.0 / 3.0 };
+	for( size_t i = 0; i < 2; ++i ) {
+		auto nOpt = unitNormalAt( seg, ts[i] );
+		if( ! nOpt.has_value() ) {
+			return std::nullopt;
+		}
+		glm::dvec2 n = *nOpt;
+		double	   t = ts[i];
+		double	   mt = 1.0 - t;
+		double	   w0 = mt * mt * mt;
+		double	   w1 = 3.0 * mt * mt * t;
+		double	   w2 = 3.0 * mt * t * t;
+		double	   w3 = t * t * t;
+		matrix[i][0] = w1 * glm::dot( rec.utan0, n );
+		matrix[i][1] = w2 * glm::dot( rec.utan1, n );
+		rhs[i] = 1.0 - glm::dot( ( w0 + w1 ) * n0 + ( w2 + w3 ) * n1, n );
+	}
+	double det = matrix[0][0] * matrix[1][1] - matrix[0][1] * matrix[1][0];
+	if( ! ( std::abs( det ) >= DET_EPSILON ) ) {
+		return std::nullopt;
+	}
+	double a = ( rhs[0] * matrix[1][1] - matrix[0][1] * rhs[1] ) / det;
+	double b = ( matrix[0][0] * rhs[1] - rhs[0] * matrix[1][0] ) / det;
+	return std::make_pair( a, b );
+}
+
+std::optional<double> hullBound( const CubicBezD& seg, const OffsetRec& rec, const CubicBezD& delta, double d )
+{
+	constexpr double TAN_EPSILON = 1e-12;
+	glm::dvec2		 directions[3];
+	size_t			 nDirs = 0;
+	directions[nDirs++] = rec.utan0;
+	glm::dvec2 middle = seg.p2 - seg.p1;
+	double	   middleLen = glm::length( middle );
+	if( middleLen > TAN_EPSILON ) {
+		directions[nDirs++] = middle / middleLen;
+	}
+	directions[nDirs++] = rec.utan1;
+
+	for( size_t i = 0; i < nDirs; ++i ) {
+		for( size_t j = 0; j < i; ++j ) {
+			if( ! ( glm::dot( directions[i], directions[j] ) > 0.0 ) ) {
+				return std::nullopt;
+			}
+		}
+	}
+
+	const glm::dvec2 vertices[4] = { delta.p0, delta.p1, delta.p2, delta.p3 };
+	double			 worst = 0.0;
+	for( size_t i = 0; i < nDirs; ++i ) {
+		glm::dvec2 normal = perp( directions[i] );
+		for( const glm::dvec2& vertex : vertices ) {
+			if( ! ( glm::dot( vertex, normal ) > 0.0 ) ) {
+				return std::nullopt;
+			}
+			worst = nanPropagatingMax( worst, glm::length2( vertex - normal ) );
+		}
+	}
+	return std::abs( d ) * std::sqrt( worst );
+}
+
+inline double hairlineBound( const CubicBezD& delta, double d )
+{
+	const glm::dvec2 pts[4] = { delta.p0, delta.p1, delta.p2, delta.p3 };
+	double			 largest = 0.0;
+	for( const glm::dvec2& p : pts ) {
+		largest = nanPropagatingMax( largest, glm::length2( p ) );
+	}
+	return std::abs( d ) * ( std::sqrt( largest ) + 1.0 );
+}
+
+inline std::optional<double> smallPieceBound( const CubicBezD& seg, const OffsetRec& rec, const glm::dvec2& middle, const OffsetFit& arc, double d )
+{
+	if( arc.clamped ) {
+		return std::nullopt;
+	}
+	double turn0 = cross2d( rec.utan0, middle );
+	double turn1 = cross2d( middle, rec.utan1 );
+	double turn = cross2d( rec.utan0, rec.utan1 );
+	bool   allOneWay = ( turn0 >= 0.0 && turn1 >= 0.0 && turn >= 0.0 ) || ( turn0 <= 0.0 && turn1 <= 0.0 && turn <= 0.0 );
+	double cosTh = glm::dot( rec.utan0, rec.utan1 );
+	if( ! allOneWay || ! ( cosTh > 0.0 ) || ! ( glm::dot( rec.utan0, middle ) >= 0.0 ) ) {
+		return std::nullopt;
+	}
+
+	const glm::dvec2 points[4] = { seg.p0, seg.p1, seg.p2, seg.p3 };
+	double			 diameterSquared = 0.0;
+	for( size_t i = 0; i < 4; ++i ) {
+		for( size_t j = 0; j < i; ++j ) {
+			diameterSquared = nanPropagatingMax( diameterSquared, glm::length2( points[i] - points[j] ) );
+		}
+	}
+
+	double cosHalf = std::sqrt( 0.5 * ( 1.0 + cosTh ) );
+	double cosQuarterSquared = 0.5 * ( 1.0 + cosHalf );
+	double sinQuarterSquared = 0.5 * ( 1.0 - cosHalf );
+	double sinQuarter6 = sinQuarterSquared * sinQuarterSquared * sinQuarterSquared;
+	double epsilon = ( 2.0 / 27.0 ) * sinQuarter6 / cosQuarterSquared;
+	return std::sqrt( diameterSquared ) + std::abs( d ) * epsilon;
+}
+
+double overshoot( const CubicBezD& c )
+{
+	glm::dvec2 dir = c.p2 - c.p3;
+	double	   length = glm::length( dir );
+	if( ! ( length > 0.0 ) ) {
+		return 0.0;
+	}
+	dir /= length;
+	double x[4] = { glm::dot( c.p0 - c.p3, dir ), glm::dot( c.p1 - c.p3, dir ), length, 0.0 };
+	auto   at = [&x]( double u ) {
+		  double mu = 1.0 - u;
+		  return x[0] * mu * mu * mu + 3.0 * mu * u * ( x[1] * mu + x[2] * u ) + x[3] * u * u * u;
+	};
+	double a = x[1] - x[0];
+	double b = x[2] - x[1];
+	double e = x[3] - x[2];
+	double most = std::max( x[0], 0.0 );
+	double roots[2];
+	int	   nRoots = solveQuadraticStable( a, 2.0 * ( b - a ), a - 2.0 * b + e, roots );
+	for( int i = 0; i < nRoots; ++i ) {
+		double u = roots[i];
+		if( u > 0.0 && u < 1.0 ) {
+			most = std::max( most, at( u ) );
+		}
+	}
+	return most;
+}
+
+enum class OsculatingKind {
+	DecidedTrue,
+	DecidedFalse,
+	Untrusted,
+	Cusp
+};
+
+struct OsculatingResult {
+	OsculatingKind kind;
+	double		   cuspU = 0.0;
+};
+
+struct OffsetSamples {
+	double aS[8];
+	double s2[8];
+	double s3[8];
+	double kD[8];
+	double halfKbb[8];
+	double bb[8];
+
+	static OffsetSamples build( const CubicBezD& seg, const CubicBezD& delta, double d )
+	{
+		glm::dvec2 c1[3] = {
+			3.0 * ( seg.p1 - seg.p0 ),
+			3.0 * ( seg.p2 - seg.p1 ),
+			3.0 * ( seg.p3 - seg.p2 )
+		};
+		glm::dvec2 c2[2] = {
+			2.0 * ( c1[1] - c1[0] ),
+			2.0 * ( c1[2] - c1[1] )
+		};
+		glm::dvec2 dp[4] = { delta.p0, delta.p1, delta.p2, delta.p3 };
+
+		OffsetSamples res;
+		for( size_t i = 0; i < 8; ++i ) {
+			double	   t = OFFSET_SAMPLES[i];
+			double	   mt = 1.0 - t;
+			glm::dvec2 dT = dp[0] * ( mt * mt * mt )
+				+ dp[1] * ( 3.0 * mt * mt * t )
+				+ dp[2] * ( 3.0 * mt * t * t )
+				+ dp[3] * ( t * t * t );
+			glm::dvec2 q = c1[0] * ( mt * mt ) + c1[1] * ( 2.0 * mt * t ) + c1[2] * ( t * t );
+			glm::dvec2 qq = c2[0] * mt + c2[1] * t;
+			double	   speed2 = glm::length2( q );
+			double	   b = glm::dot( q, dT );
+			double	   s = std::sqrt( speed2 );
+			double	   a = glm::dot( perp( q ), dT );
+			double	   k = cross2d( qq, q );
+			res.aS[i] = a * s;
+			res.s2[i] = speed2;
+			res.s3[i] = speed2 * s;
+			res.kD[i] = k * d;
+			res.halfKbb[i] = 0.5 * res.kD[i] * b * b;
+			res.bb[i] = b * b;
+		}
+		return res;
+	}
+
+	bool equalParameterWithin( double limit ) const
+	{
+		double limitSquared = limit * limit;
+		bool   within = true;
+		for( size_t i = 0; i < 8; ++i ) {
+			double radial = aS[i] - s2[i];
+			within &= ( radial * radial + bb[i] * s2[i] <= limitSquared * s2[i] * s2[i] );
+		}
+		return within;
+	}
+
+	OsculatingResult osculating( double sideSign, double limit, double maxSlip, double cuspSign ) const
+	{
+		double e[8];
+		double numerator[8];
+		double denominator[8];
+		for( size_t i = 0; i < 8; ++i ) {
+			e[i] = s3[i] + sideSign * kD[i];
+			denominator[i] = s2[i] * e[i];
+			numerator[i] = aS[i] * e[i] - denominator[i] + sideSign * halfKbb[i];
+		}
+		double slipScale = maxSlip * maxSlip;
+		bool   trusted = true;
+		for( size_t i = 0; i < 8; ++i ) {
+			if( e[i] * cuspSign <= 0.0 ) {
+				return { OsculatingKind::Cusp, OFFSET_SAMPLES[i] };
+			}
+			if( ! ( std::abs( numerator[i] ) <= limit * std::abs( denominator[i] ) ) ) {
+				return { OsculatingKind::DecidedFalse, 0.0 };
+			}
+			trusted &= ( bb[i] <= slipScale * s2[i] );
+		}
+		return { trusted ? OsculatingKind::DecidedTrue : OsculatingKind::Untrusted, 0.0 };
+	}
+};
 
 class CubicOffset {
   public:
-	CubicOffset( const CubicBezD& c, double d, double tolerance );
+	CubicOffset( const CubicBezD& c, double d, double tolerance, const std::array<double, 2>& tips );
 
-	void offsetRec( const OffsetRec& rec, BezPathD& result );
-
-	const CubicBezD& getCubic() const { return mC; }
-	const QuadBezD&	 getDeriv() const { return mQ; }
-	double			 getC0() const { return mC0; }
-	double			 getC1() const { return mC1; }
-	double			 getC2() const { return mC2; }
-
-	double endpointCusp( const glm::dvec2& tan, double y ) const;
+	OffsetRec		root( const CubicBezD& orig );
+	double			curvatureTimesD( double t ) const;
+	void			offsetRec( const OffsetRec& rec, std::array<bool, 2> sides, OffsetOutputs& out ) const;
+	const QuadBezD& getDeriv() const { return mQ; }
 
   private:
-	double cuspSign( double t ) const;
+	std::array<double, 2>			   endCusp( EndpointSide end );
+	std::array<double, 2>			   endCuspOfStub( EndpointSide end );
+	bool							   smoothsStub( EndpointSide end ) const;
+	bool							   smoothedAt( const OffsetRec& rec, EndpointSide end, size_t side ) const;
+	double							   distance( size_t side ) const { return SIDE_SIGNS[side] * mD; }
+	std::pair<double, double>		   scaledCuspAndDeriv( size_t side, double t ) const;
+	double							   findCusp( size_t side, double a, double b, double s ) const;
+	void							   splitAtCusp( size_t side, const OffsetRec& rec, OffsetOutputs& out ) const;
+	bool							   splitAtSample( size_t side, const OffsetRec& rec, double u, OffsetOutputs& out ) const;
+	OffsetFit						   fit( size_t side, const CubicBezD& seg, const OffsetRec& rec, const std::optional<std::pair<double, double>>& linearFit, std::optional<std::pair<double, double>>& arc ) const;
+	Acceptance						   acceptFit( size_t side, const OffsetRec& rec, const OffsetFit& fit, const OffsetSamples& samples, bool isTwoPoint ) const;
+	bool							   atStub( size_t side, const OffsetRec& rec ) const;
+	bool							   overshootsStub( size_t side, const OffsetRec& rec, const CubicBezD& approx ) const;
+	bool							   triesArc( const OffsetRec& rec ) const;
+	std::optional<CubicBezD>		   acceptArc( size_t side, const CubicBezD& seg, const OffsetRec& rec, const std::pair<double, double>& arcParams, bool doTriesArc, bool isSmall, std::optional<std::optional<double>>& hull ) const;
+	bool							   triesOsculating( double cusp0, double cusp1 ) const;
+	bool							   acceptFallback( double cusp0, double cusp1 ) const;
+	bool							   accepts( double bound, const CubicBezD& seg, const CubicBezD& approx ) const;
+	CubicBezD						   piece( const OffsetRec& rec ) const;
+	OffsetFit						   apply( size_t side, const CubicBezD& seg, const OffsetRec& rec, double a, double b ) const;
+	void							   handles( size_t side, const CubicBezD& seg, const OffsetRec& rec, double a, double b, double& l0, double& l1, bool& clamp0, bool& clamp1 ) const;
+	bool							   clamps( size_t side, const CubicBezD& seg, const OffsetRec& rec, double a, double b ) const;
+	std::pair<double, glm::dvec2>	   findSubdivisionPoint( const OffsetRec& rec ) const;
+	std::optional<std::pair<double, glm::dvec2>> splitTowardTip( const OffsetRec& rec ) const;
+	glm::dvec2						   hodographMiddle( const OffsetRec& rec ) const;
 
-	void subdivide( const OffsetRec& rec, BezPathD& result, double t, const glm::dvec2& utanT, double cuspTMinus, double cuspTPlus );
+	static void emit( OffsetOutputs& out, size_t side, const CubicBezD& approx )
+	{
+		// Defensive guard against extreme coordinate overflow; upstream assumes finite control points.
+		if( out[side] != nullptr && isFinite( approx.p1 ) && isFinite( approx.p2 ) && isFinite( approx.p3 ) ) {
+			out[side]->curveTo( approx.p1, approx.p2, approx.p3 );
+		}
+	}
 
-	CubicBezD						apply( const OffsetRec& rec, double a, double b ) const;
-	std::pair<double, double>		drawArc( const OffsetRec& rec ) const;
-	ErrEval							evalErr( const OffsetRec& rec, const CubicBezD& cApprox, std::array<double, N_LSE>& ts ) const;
-	std::pair<double, double>		refineLeastSquares( const OffsetRec& rec, double a, double b, const ErrEval& err ) const;
-	SubdivisionPoint				findSubdivisionPoint( const OffsetRec& rec ) const;
-	std::optional<SubdivisionPoint> subdivideForTangent( const glm::dvec2& utan0, double t0, double t1, const glm::dvec2& tan, bool force ) const;
-
-	CubicBezD mC;
-	QuadBezD  mQ;
-	double	  mD;
-	double	  mC0, mC1, mC2;
-	double	  mTolerance;
+	CubicBezD			  mC;
+	QuadBezD			  mQ;
+	double				  mD;
+	double				  mC0, mC1, mC2;
+	double				  mTolerance;
+	bool				  mSmoothedStub[2][2] = { { false, false }, { false, false } };
+	std::array<double, 2> mTips;
 };
 
-CubicOffset::CubicOffset( const CubicBezD& c, double d, double tolerance )
+CubicOffset::CubicOffset( const CubicBezD& c, double d, double tolerance, const std::array<double, 2>& tips )
 	: mC( c )
+	, mQ( derivAsCurve( c ) )
 	, mD( d )
 	, mTolerance( tolerance )
+	, mTips( tips )
 {
-	mQ = derivAsCurve( c );
-
 	double d2 = 2.0 * d;
 	double p1xp0 = cross2d( mQ.p1, mQ.p0 );
 	double p2xp0 = cross2d( mQ.p2, mQ.p0 );
@@ -580,348 +1073,578 @@ CubicOffset::CubicOffset( const CubicBezD& c, double d, double tolerance )
 	mC2 = d2 * ( p2xp1 - p2xp0 + p1xp0 );
 }
 
-double CubicOffset::cuspSign( double t ) const
+OffsetRec CubicOffset::root( const CubicBezD& orig )
+{
+	OffsetRec rec;
+	rec.t0 = 0.0;
+	rec.t1 = 1.0;
+	rec.utan0 = startTangent( orig );
+	rec.utan1 = endTangent( orig );
+	rec.cusp0 = endCusp( EndpointSide::Start );
+	rec.cusp1 = endCusp( EndpointSide::End );
+	rec.depth = 0;
+	return rec;
+}
+
+double CubicOffset::curvatureTimesD( double t ) const
 {
 	double y = ( mC2 * t + mC1 ) * t + mC0;
 	double ds2 = glm::length2( mQ.eval( t ) );
-	double ds = std::sqrt( ds2 );
-	double denom = ds2 * ds;
+	double denom = ds2 * std::sqrt( ds2 );
 	if( ! std::isfinite( denom ) || denom <= 0.0 ) {
+		// Defensive fallback (unlike upstream's raw division which yields NaN/Inf):
+		// preserve the limit sign at stationary points and return 0 (cusp value 1) on overflow/NaN.
 		if( ! std::isfinite( y ) || std::isinf( denom ) ) {
-			return 1.0;
+			return 0.0;
 		}
 		// At a stationary point Q(t*) == 0, y(t) == mC2 * (t - t*)^2 so y / |Q|^3 -> sign(mC2) * inf.
 		double signSrc = ( y != 0.0 ) ? y : mC2;
-		return ( ! std::isfinite( signSrc ) || signSrc == 0.0 ) ? 1.0 : std::copysign( 1e12, signSrc );
+		return ( ! std::isfinite( signSrc ) || signSrc == 0.0 ) ? 0.0 : std::copysign( 1e12, signSrc );
 	}
-	double val = y / denom + 1.0;
+	double val = y / denom;
 	if( ! std::isfinite( val ) ) {
-		return std::isfinite( y ) ? std::copysign( 1e12, y ) : 1.0;
+		return std::isfinite( y ) ? std::copysign( 1e12, y ) : 0.0;
 	}
 	return val;
 }
 
-double CubicOffset::endpointCusp( const glm::dvec2& tan, double y ) const
+std::array<double, 2> CubicOffset::endCusp( EndpointSide end )
 {
-	double tanDist = std::max( glm::length( tan ), TAN_DIST_EPSILON );
-	double rsqrt = 1.0 / tanDist;
-	return y * ( rsqrt * rsqrt * rsqrt ) + 1.0;
+	glm::dvec2 tan = ( end == EndpointSide::Start ) ? mQ.p0 : mQ.p2;
+	double	   y = ( end == EndpointSide::Start ) ? mC0 : ( mC0 + mC1 + mC2 );
+	double	   tanDist = glm::length( tan );
+	if( tanDist >= TAN_DIST_EPSILON ) {
+		double rsqrt = 1.0 / tanDist;
+		double kappaD = y * ( rsqrt * rsqrt * rsqrt );
+		return { kappaD + 1.0, -kappaD + 1.0 };
+	}
+	return endCuspOfStub( end );
 }
 
-void CubicOffset::subdivide( const OffsetRec& rec, BezPathD& result, double t, const glm::dvec2& utanT, double cuspTMinus, double cuspTPlus )
+std::array<double, 2> CubicOffset::endCuspOfStub( EndpointSide end )
 {
-	OffsetRec rec0( rec.t0, t, rec.utan0, utanT, rec.cusp0, cuspTMinus, rec.depth + 1 );
-	offsetRec( rec0, result );
-
-	OffsetRec rec1( t, rec.t1, utanT, rec.utan1, cuspTPlus, rec.cusp1, rec.depth + 1 );
-	offsetRec( rec1, result );
-}
-
-CubicBezD CubicOffset::apply( const OffsetRec& rec, double a, double b ) const
-{
-	double s = ( 1.0 / 3.0 ) * ( rec.t1 - rec.t0 );
-
-	glm::dvec2 p0 = mC.eval( rec.t0 ) + mD * perp( rec.utan0 );
-	double	   l0 = s * glm::length( mQ.eval( rec.t0 ) ) + a * mD;
-	glm::dvec2 p1 = p0;
-	if( l0 * rec.cusp0 > 0.0 ) {
-		p1 = p1 + l0 * rec.utan0;
-	}
-
-	glm::dvec2 p3 = mC.eval( rec.t1 ) + mD * perp( rec.utan1 );
-	double	   l1 = s * glm::length( mQ.eval( rec.t1 ) ) - b * mD;
-	glm::dvec2 p2 = p3;
-	if( l1 * rec.cusp1 > 0.0 ) {
-		p2 = p2 - l1 * rec.utan1;
-	}
-
-	return CubicBezD( p0, p1, p2, p3 );
-}
-
-std::pair<double, double> CubicOffset::drawArc( const OffsetRec& rec ) const
-{
-	double th = std::atan2( cross2d( rec.utan1, rec.utan0 ), glm::dot( rec.utan1, rec.utan0 ) );
-	double a = ( 2.0 / 3.0 ) / ( 1.0 + std::cos( 0.5 * th ) ) * 2.0 * std::sin( 0.5 * th );
-	return { a, -a };
-}
-
-ErrEval CubicOffset::evalErr( const OffsetRec& rec, const CubicBezD& cApprox, std::array<double, N_LSE>& ts ) const
-{
-	QuadBezD qa = derivAsCurve( cApprox );
-
-	ErrEval result;
-	result.errSquared = 0.0;
-
-	for( size_t i = 0; i < N_LSE; ++i ) {
-		double ta = static_cast<double>( i + 1 ) / static_cast<double>( N_LSE + 1 );
-		double t = ts[i];
-
-		glm::dvec2 p = mC.eval( t );
-
-		glm::dvec2 pa = cApprox.eval( ta );
-		glm::dvec2 tana = qa.eval( ta );
-		double	   denom = glm::dot( tana, mQ.eval( t ) );
-		if( std::abs( denom ) > 1e-12 ) {
-			t += glm::dot( tana, pa - p ) / denom;
-		}
-		t = std::clamp( t, rec.t0, rec.t1 );
-		ts[i] = t;
-
-		double	   cusp = ( rec.cusp0 >= 0.0 ) ? 1.0 : -1.0;
-		glm::dvec2 unorm = cusp * perp( safeNormalize( tana ) );
-		result.unorms[i] = unorm;
-
-		glm::dvec2 pNew = mC.eval( t ) + mD * unorm;
-		glm::dvec2 errVec = pa - pNew;
-		result.errVecs[i] = errVec;
-
-		double distErrSquared = glm::length2( errVec );
-		if( ! std::isfinite( distErrSquared ) ) {
-			distErrSquared = 1e12;
-		}
-		result.errSquared = std::max( distErrSquared, result.errSquared );
-	}
-
-	return result;
-}
-
-std::pair<double, double> CubicOffset::refineLeastSquares( const OffsetRec& rec, double a, double b, const ErrEval& err ) const
-{
-	// Use precomputed Bernstein weights (LSE_A_WEIGHTS and LSE_B_WEIGHTS)
-	double aa = 0.0, ab = 0.0, ac = 0.0, bb = 0.0, bc = 0.0;
-
-	for( size_t i = 0; i < N_LSE; ++i ) {
-		glm::dvec2 n = err.unorms[i];
-		glm::dvec2 errVec = err.errVecs[i];
-
-		double c_n = glm::dot( errVec, n );
-		double c_t = cross2d( errVec, n );
-		double a_n = LSE_A_WEIGHTS[i] * glm::dot( rec.utan0, n );
-		double a_t = LSE_A_WEIGHTS[i] * cross2d( rec.utan0, n );
-		double b_n = LSE_B_WEIGHTS[i] * glm::dot( rec.utan1, n );
-		double b_t = LSE_B_WEIGHTS[i] * cross2d( rec.utan1, n );
-
-		aa += a_n * a_n + BLEND * ( a_t * a_t );
-		ab += a_n * b_n + BLEND * a_t * b_t;
-		ac += a_n * c_n + BLEND * a_t * c_t;
-		bb += b_n * b_n + BLEND * ( b_t * b_t );
-		bc += b_n * c_n + BLEND * b_t * c_t;
-	}
-
-	double det = aa * bb - ab * ab;
-	if( std::abs( det ) < 1e-12 || mD == 0.0 ) {
-		return { a, b };
-	}
-
-	double idet = 1.0 / ( mD * det );
-	if( ! std::isfinite( idet ) ) {
-		return { a, b };
-	}
-	double deltaA = idet * ( ac * bb - ab * bc );
-	double deltaB = idet * ( aa * bc - ac * ab );
-
-	return { a - deltaA, b - deltaB };
-}
-
-SubdivisionPoint CubicOffset::findSubdivisionPoint( const OffsetRec& rec ) const
-{
-	double	   t = 0.5 * ( rec.t0 + rec.t1 );
-	glm::dvec2 qT = mQ.eval( t );
-
-	double x0 = std::abs( cross2d( rec.utan0, qT ) );
-	double x1 = std::abs( cross2d( rec.utan1, qT ) );
-
-	if( x0 > SUBDIVIDE_THRESH * x1 && x1 > SUBDIVIDE_THRESH * x0 ) {
-		glm::dvec2 utan = safeNormalize( qT );
-		return SubdivisionPoint{ t, utan };
-	}
-
-	glm::dvec2 chord = mC.eval( rec.t1 ) - mC.eval( rec.t0 );
-	if( cross2d( chord, rec.utan0 ) * cross2d( chord, rec.utan1 ) < 0.0 ) {
-		glm::dvec2 tan = rec.utan0 + rec.utan1;
-		auto	   subdivision = subdivideForTangent( rec.utan0, rec.t0, rec.t1, tan, false );
-		if( subdivision.has_value() ) {
-			return *subdivision;
-		}
-	}
-
-	int	 numInflect;
-	auto inflectTs = inflections( mC, numInflect );
-
-	// Use fixed-size stack arrays instead of std::vector (max 4 tangents: 2 endpoints + 2 inflections)
-	std::array<glm::dvec2, 4> tangents;
-	std::array<double, 4>	  ts;
-	size_t					  numTangents = 0;
-
-	tangents[numTangents] = rec.utan0;
-	ts[numTangents] = rec.t0;
-	++numTangents;
-
-	for( int i = 0; i < numInflect; ++i ) {
-		double inflectT = inflectTs[i];
-		if( inflectT > rec.t0 && inflectT < rec.t1 ) {
-			tangents[numTangents] = mQ.eval( inflectT );
-			ts[numTangents] = inflectT;
-			++numTangents;
-		}
-	}
-
-	tangents[numTangents] = rec.utan1;
-	ts[numTangents] = rec.t1;
-	++numTangents;
-
-	std::array<double, 3> arcAngles; // max 3 angles between 4 tangents
-	double				  sum = 0.0;
-
-	for( size_t i = 0; i < numTangents - 1; ++i ) {
-		glm::dvec2 tan0 = tangents[i];
-		glm::dvec2 tan1 = tangents[i + 1];
-		double	   th = std::atan2( cross2d( tan0, tan1 ), glm::dot( tan0, tan1 ) );
-		sum += std::abs( th );
-		arcAngles[i] = th;
-	}
-	size_t numAngles = numTangents - 1;
-
-	double target = sum * 0.5;
-	size_t idx = 0;
-	while( idx < numAngles && std::abs( arcAngles[idx] ) < target ) {
-		target -= std::abs( arcAngles[idx] );
-		++idx;
-	}
-
-	if( idx >= numAngles ) {
-		idx = numAngles - 1;
-	}
-
-	double	   rotAngle = std::copysign( target, arcAngles[idx] );
-	glm::dvec2 base = tangents[idx];
-	glm::dvec2 tan = glm::dvec2( base.x * std::cos( rotAngle ) - base.y * std::sin( rotAngle ), base.x * std::sin( rotAngle ) + base.y * std::cos( rotAngle ) );
-
-	glm::dvec2 utan0 = ( idx == 0 ) ? rec.utan0 : safeNormalize( base, rec.utan0 );
-	auto	   result = subdivideForTangent( utan0, ts[idx], ts[idx + 1], tan, true );
-
-	return result.value_or( SubdivisionPoint{ t, safeNormalize( qT, rec.utan0 ) } );
-}
-
-std::optional<SubdivisionPoint> CubicOffset::subdivideForTangent( const glm::dvec2& utan0, double t0, double t1, const glm::dvec2& tan, bool force ) const
-{
-	double t = 0.0;
-	int	   nSoln = 0;
-
-	double z0 = cross2d( tan, mQ.p0 );
-	double z1 = cross2d( tan, mQ.p1 );
-	double z2 = cross2d( tan, mQ.p2 );
-
-	double c0 = z0;
-	double c1 = 2.0 * ( z1 - z0 );
-	double c2 = ( z2 - z1 ) - ( z1 - z0 );
-
-	double roots[2];
-	int	   nRoots = solveQuadraticStable( c0, c1, c2, roots );
-
-	for( int i = 0; i < nRoots; ++i ) {
-		if( roots[i] >= t0 && roots[i] <= t1 ) {
-			t = roots[i];
-			++nSoln;
-		}
-	}
-
-	if( nSoln != 1 ) {
-		if( ! force ) {
-			return std::nullopt;
-		}
-		if( glm::length2( mQ.eval( t0 ) ) > glm::length2( mQ.eval( t1 ) ) ) {
-			t = t1;
+	std::array<double, 2> cusp = { 1.0, 1.0 };
+	if( mC2 != 0.0 && ! std::isnan( mC2 ) ) {
+		size_t side = ( mC2 > 0.0 ) ? 1 : 0;
+		if( smoothsStub( end ) ) {
+			mSmoothedStub[static_cast<size_t>( end )][side] = true;
 		}
 		else {
-			t = t0;
+			cusp[side] = -1.0;
 		}
 	}
-
-	glm::dvec2 q = mQ.eval( t );
-	glm::dvec2 fallback = ( glm::length2( tan ) >= UTAN_EPSILON ) ? safeNormalize( tan ) : perp( utan0 );
-	glm::dvec2 utan = ( nSoln == 1 ) ? safeNormalize( q, fallback ) : fallback;
-
-	return SubdivisionPoint{ t, utan };
+	return cusp;
 }
 
-void CubicOffset::offsetRec( const OffsetRec& rec, BezPathD& result )
+bool CubicOffset::smoothsStub( EndpointSide end ) const
 {
-	// Guard against infinite recursion: check depth first and bail on NaN/inf values
-	if( rec.depth >= MAX_DEPTH || ! std::isfinite( rec.t0 ) || ! std::isfinite( rec.t1 ) || ! std::isfinite( rec.cusp0 ) || ! std::isfinite( rec.cusp1 ) || ! isFinite( rec.utan0 ) || ! isFinite( rec.utan1 ) ) {
-		// Fallback: output a simple curve from current position to endpoint
-		// Use safe t values and recompute tangents if needed (stored tangents may be NaN)
-		double	   t0 = std::isfinite( rec.t0 ) ? rec.t0 : 0.0;
-		double	   t1 = std::isfinite( rec.t1 ) ? rec.t1 : 1.0;
-		glm::dvec2 tan0 = ( std::isfinite( rec.t0 ) && isFinite( rec.utan0 ) ) ? rec.utan0 : startTangent( mC );
-		glm::dvec2 tan1 = ( std::isfinite( rec.t1 ) && isFinite( rec.utan1 ) ) ? rec.utan1 : endTangent( mC );
+	glm::dvec2 q1 = mQ.p1;
+	glm::dvec2 other = ( end == EndpointSide::Start ) ? mQ.p2 : mQ.p0;
+	double	   len2 = glm::length2( q1 );
+	double	   len = std::sqrt( len2 );
+	double	   m = std::abs( mD * cross2d( q1, other ) );
+	return len2 > 0.0
+		&& m <= 4.0 * STUB_MAX_PARAM * len2 * len
+		&& m * m <= 16.0 * STUB_MAX_EXTENT * mTolerance * len2 * len2 * len;
+}
 
-		glm::dvec2 p0 = mC.eval( t0 ) + mD * perp( tan0 );
-		glm::dvec2 p3 = mC.eval( t1 ) + mD * perp( tan1 );
-		// Linear fallback control points
-		glm::dvec2 p1 = p0 + ( p3 - p0 ) / 3.0;
-		glm::dvec2 p2 = p0 + 2.0 * ( p3 - p0 ) / 3.0;
-		if( isFinite( p1 ) && isFinite( p2 ) && isFinite( p3 ) ) {
-			result.curveTo( p1, p2, p3 );
+bool CubicOffset::smoothedAt( const OffsetRec& rec, EndpointSide end, size_t side ) const
+{
+	bool atCurveEnd = ( end == EndpointSide::Start ) ? ( rec.t0 == 0.0 ) : ( rec.t1 == 1.0 );
+	return atCurveEnd && mSmoothedStub[static_cast<size_t>( end )][side];
+}
+
+std::pair<double, double> CubicOffset::scaledCuspAndDeriv( size_t side, double t ) const
+{
+	glm::dvec2 q = mQ.eval( t );
+	glm::dvec2 qDeriv = mQ.evalDeriv( t );
+	double	   m = glm::length2( q );
+	double	   mDeriv = 2.0 * glm::dot( q, qDeriv );
+	double	   sign = SIDE_SIGNS[side];
+	double	   n = sign * ( ( mC2 * t + mC1 ) * t + mC0 );
+	double	   nDeriv = sign * ( 2.0 * mC2 * t + mC1 );
+	double	   speed = std::sqrt( m );
+	return { n + m * speed, nDeriv + 1.5 * speed * mDeriv };
+}
+
+double CubicOffset::findCusp( size_t side, double a, double b, double s ) const
+{
+	constexpr double EPS = 1e-12;
+	double			 t = 0.5 * ( a + b );
+	double			 stepOld = b - a;
+	for( int iter = 0; iter < 100; ++iter ) {
+		auto [yRaw, dyRaw] = scaledCuspAndDeriv( side, t );
+		double y = s * yRaw;
+		double dy = s * dyRaw;
+		if( y > 0.0 ) {
+			b = t;
 		}
+		else if( y < 0.0 ) {
+			a = t;
+		}
+		else {
+			return t;
+		}
+		if( b - a <= 2.0 * EPS ) {
+			break;
+		}
+		double step = y / dy;
+		if( std::abs( step ) < EPS ) {
+			return std::clamp( t - step, a, b );
+		}
+		double newton = t - step;
+		if( newton > a && newton < b && std::abs( 2.0 * y ) <= std::abs( stepOld * dy ) ) {
+			stepOld = std::abs( step );
+			t = newton;
+		}
+		else {
+			stepOld = 0.5 * ( b - a );
+			t = 0.5 * ( a + b );
+		}
+	}
+	return 0.5 * ( a + b );
+}
+
+void CubicOffset::splitAtCusp( size_t side, const OffsetRec& rec, OffsetOutputs& out ) const
+{
+	std::array<bool, 2> only = { false, false };
+	only[side] = true;
+	double a = rec.t0;
+	double b = rec.t1;
+	double t = findCusp( side, a, b, std::copysign( 1.0, rec.cusp1[side] ) );
+	double margin = SPLIT_MARGIN * ( b - a );
+	if( t <= a + margin || t >= b - margin ) {
+		OffsetRec adjusted = rec;
+		if( t <= a + margin ) {
+			adjusted.cusp0[side] = std::copysign( CUSP_EPSILON, rec.cusp1[side] );
+		}
+		else {
+			adjusted.cusp1[side] = std::copysign( CUSP_EPSILON, rec.cusp0[side] );
+		}
+		offsetRec( adjusted, only, out );
 		return;
 	}
 
-	if( rec.cusp0 * rec.cusp1 < 0.0 ) {
-		double a = rec.t0;
-		double b = rec.t1;
-		double s = ( rec.cusp1 > 0.0 ) ? 1.0 : -1.0;
-
-		auto   f = [this, s]( double t ) { return s * cuspSign( t ); };
-		double k1 = 0.2 / ( b - a );
-		double t = solveItp( f, a, b, ITP_EPS, 1, k1, s * rec.cusp0, s * rec.cusp1 );
-
-		glm::dvec2 utanT = safeNormalize( mQ.eval( t ), rec.utan0 );
-		double	   cuspTMinus = std::copysign( CUSP_EPSILON, rec.cusp0 );
-		double	   cuspTPlus = std::copysign( CUSP_EPSILON, rec.cusp1 );
-
-		subdivide( rec, result, t, utanT, cuspTMinus, cuspTPlus );
-		return;
+	glm::dvec2 qT = mQ.eval( t );
+	glm::dvec2 utan;
+	if( glm::length2( qT ) >= UTAN_EPSILON ) {
+		utan = normalizeOr( qT, rec.utan0 );
 	}
-
-	auto [a, b] = drawArc( rec );
-	double dt = ( rec.t1 - rec.t0 ) / static_cast<double>( N_LSE + 1 );
-
-	std::array<double, N_LSE> ts;
-	for( size_t i = 0; i < N_LSE; ++i ) {
-		ts[i] = rec.t0 + static_cast<double>( i + 1 ) * dt;
-	}
-
-	CubicBezD cApprox = apply( rec, a, b );
-	ErrEval	  err = evalErr( rec, cApprox, ts );
-
-	constexpr int N_REFINE = 2;
-	for( int i = 0; i < N_REFINE; ++i ) {
-		if( err.errSquared <= mTolerance * mTolerance ) {
-			break;
-		}
-
-		auto [a2, b2] = refineLeastSquares( rec, a, b, err );
-		CubicBezD cApprox2 = apply( rec, a2, b2 );
-		ErrEval	  err2 = evalErr( rec, cApprox2, ts );
-
-		if( err2.errSquared >= err.errSquared ) {
-			break;
-		}
-
-		err = err2;
-		a = a2;
-		b = b2;
-		cApprox = cApprox2;
-	}
-
-	if( rec.depth < MAX_DEPTH && err.errSquared > mTolerance * mTolerance ) {
-		SubdivisionPoint sub = findSubdivisionPoint( rec );
-		double			 cusp = cuspSign( sub.t );
-		subdivide( rec, result, sub.t, sub.utan, cusp, cusp );
+	else if( t - a < b - t ) {
+		utan = rec.utan0;
 	}
 	else {
-		result.curveTo( cApprox.p1, cApprox.p2, cApprox.p3 );
+		utan = rec.utan1;
+	}
+	auto [rec0, rec1] = rec.split( t, utan, curvatureTimesD( t ) );
+	rec0.cusp1[side] = std::copysign( CUSP_EPSILON, rec.cusp0[side] );
+	rec1.cusp0[side] = std::copysign( CUSP_EPSILON, rec.cusp1[side] );
+	rec0.depth = std::max<size_t>( rec.depth, 1 );
+	rec1.depth = rec0.depth;
+	offsetRec( rec0, only, out );
+	offsetRec( rec1, only, out );
+}
+
+bool CubicOffset::splitAtSample( size_t side, const OffsetRec& rec, double u, OffsetOutputs& out ) const
+{
+	double	   t = rec.t0 + u * ( rec.t1 - rec.t0 );
+	glm::dvec2 qT = mQ.eval( t );
+	if( glm::length2( qT ) < UTAN_EPSILON ) {
+		return false;
+	}
+	std::array<bool, 2> only = { false, false };
+	only[side] = true;
+	auto [rec0, rec1] = rec.split( t, normalizeOr( qT, rec.utan0 ), curvatureTimesD( t ) );
+	offsetRec( rec0, only, out );
+	offsetRec( rec1, only, out );
+	return true;
+}
+
+OffsetFit CubicOffset::fit( size_t side, const CubicBezD& seg, const OffsetRec& rec, const std::optional<std::pair<double, double>>& linearFit, std::optional<std::pair<double, double>>& arc ) const
+{
+	if( linearFit.has_value() && ! clamps( side, seg, rec, linearFit->first, linearFit->second ) ) {
+		return apply( side, seg, rec, linearFit->first, linearFit->second );
+	}
+	if( ! arc.has_value() ) {
+		arc = drawArcParams( rec.utan0, rec.utan1 );
+	}
+	return apply( side, seg, rec, arc->first, arc->second );
+}
+
+Acceptance CubicOffset::acceptFit( size_t side, const OffsetRec& rec, const OffsetFit& fitRes, const OffsetSamples& samples, bool isTwoPoint ) const
+{
+	double cusp0 = rec.cusp0[side];
+	double cusp1 = rec.cusp1[side];
+	double limit = mTolerance / ( ESTIMATE_SAFETY * std::abs( mD ) );
+	double sideSign = SIDE_SIGNS[side];
+
+	if( cusp0 * cusp1 < 0.0 ) {
+		return { samples.equalParameterWithin( limit ), std::nullopt };
+	}
+
+	double cuspSign = std::copysign( 1.0, cusp0 );
+	if( triesOsculating( cusp0, cusp1 ) ) {
+		double			 maxSlip = ( isTwoPoint && ! fitRes.clamped ) ? OSCULATING_MAX_SLIP : std::numeric_limits<double>::infinity();
+		OsculatingResult osc = samples.osculating( sideSign, limit, maxSlip, cuspSign );
+		switch( osc.kind ) {
+			case OsculatingKind::DecidedTrue:
+				return { true, std::nullopt };
+			case OsculatingKind::DecidedFalse:
+				return { false, std::nullopt };
+			case OsculatingKind::Cusp:
+				return { false, osc.cuspU };
+			case OsculatingKind::Untrusted:
+				break;
+		}
+	}
+
+	bool accepted = acceptFallback( cusp0, cusp1 )
+		&& ( samples.osculating( sideSign, limit, OSCULATING_MAX_SLIP, cuspSign ).kind == OsculatingKind::DecidedTrue );
+	return { accepted, std::nullopt };
+}
+
+bool CubicOffset::atStub( size_t side, const OffsetRec& rec ) const
+{
+	return smoothedAt( rec, EndpointSide::Start, side ) || smoothedAt( rec, EndpointSide::End, side );
+}
+
+bool CubicOffset::overshootsStub( size_t side, const OffsetRec& rec, const CubicBezD& approx ) const
+{
+	auto runsPast = [this]( const CubicBezD& c ) {
+		glm::dvec2 handle = c.p2 - c.p3;
+		bool	   behind = glm::dot( c.p0 - c.p3, handle ) <= 0.0 && glm::dot( c.p1 - c.p3, handle ) <= 0.0;
+		bool	   isShort = ( 4.0 / 9.0 ) * ( 4.0 / 9.0 ) * glm::length2( handle ) <= mTolerance * mTolerance;
+		return ! ( behind && isShort ) && overshoot( c ) > mTolerance;
+	};
+	CubicBezD reversed( approx.p3, approx.p2, approx.p1, approx.p0 );
+	return ( smoothedAt( rec, EndpointSide::Start, side ) && runsPast( reversed ) )
+		|| ( smoothedAt( rec, EndpointSide::End, side ) && runsPast( approx ) );
+}
+
+bool CubicOffset::triesArc( const OffsetRec& rec ) const
+{
+	return mD * mD * glm::length2( rec.utan1 - rec.utan0 ) <= mTolerance * mTolerance
+		|| 2.0 * std::abs( mD ) <= mTolerance;
+}
+
+std::optional<CubicBezD> CubicOffset::acceptArc( size_t side, const CubicBezD& seg, const OffsetRec& rec, const std::pair<double, double>& arcParams, bool doTriesArc, bool isSmall, std::optional<std::optional<double>>& hull ) const
+{
+	double	  d = distance( side );
+	OffsetFit arc = apply( side, seg, rec, arcParams.first, arcParams.second );
+	auto	  within = [&]( const std::optional<double>& bound ) {
+		 return bound.has_value() && accepts( *bound, seg, arc.approx );
+	};
+
+	bool accepted = false;
+	if( doTriesArc ) {
+		if( 2.0 * std::abs( d ) <= mTolerance && accepts( hairlineBound( arc.delta, d ), seg, arc.approx ) ) {
+			accepted = true;
+		}
+		else {
+			std::optional<double> hb;
+			if( arc.clamped ) {
+				hb = hullBound( seg, rec, arc.delta, d );
+			}
+			else {
+				if( ! hull.has_value() ) {
+					hull = hullBound( seg, rec, arc.delta, d );
+				}
+				hb = *hull;
+			}
+			accepted = within( hb );
+		}
+	}
+	if( ! accepted && isSmall ) {
+		accepted = within( smallPieceBound( seg, rec, hodographMiddle( rec ), arc, d ) );
+	}
+	if( accepted ) {
+		return arc.approx;
+	}
+	return std::nullopt;
+}
+
+bool CubicOffset::triesOsculating( double cusp0, double cusp1 ) const
+{
+	double abs0 = std::abs( cusp0 );
+	double abs1 = std::abs( cusp1 );
+	double cuspMin = std::min( abs0, abs1 );
+	double cuspMax = std::max( abs0, abs1 );
+	return cusp0 * cusp1 > 0.0 && ( cuspMax <= OSCULATING_MAX_CUSP_RATIO * cuspMin || cuspMin == CUSP_EPSILON );
+}
+
+bool CubicOffset::acceptFallback( double cusp0, double cusp1 ) const
+{
+	double cuspMin = std::min( cusp0, cusp1 );
+	double cuspMax = std::max( cusp0, cusp1 );
+	if( cuspMin > 0.0 && cuspMin != CUSP_EPSILON && cuspMax > FALLBACK_MAX_CUSP_RATIO * cuspMin ) {
+		return false;
+	}
+	return cusp0 * cusp1 > 0.0;
+}
+
+bool CubicOffset::accepts( double bound, const CubicBezD& seg, const CubicBezD& approx ) const
+{
+	if( ! std::isfinite( bound ) ) {
+		return false;
+	}
+	const glm::dvec2 pts[8] = { seg.p0, seg.p1, seg.p2, seg.p3, approx.p0, approx.p1, approx.p2, approx.p3 };
+	double			 largest = 0.0;
+	for( const glm::dvec2& p : pts ) {
+		if( ! isFinite( p ) ) {
+			return false;
+		}
+		largest = std::max( largest, std::max( std::abs( p.x ), std::abs( p.y ) ) );
+	}
+	return bound + ROUND_ULPS * std::numeric_limits<double>::epsilon() * largest <= mTolerance;
+}
+
+CubicBezD CubicOffset::piece( const OffsetRec& rec ) const
+{
+	if( rec.depth == 0 ) {
+		return mC;
+	}
+	glm::dvec2 sp0 = mC.eval( rec.t0 );
+	glm::dvec2 sp3 = mC.eval( rec.t1 );
+	double	   scale = ( rec.t1 - rec.t0 ) * ( 1.0 / 3.0 );
+	glm::dvec2 sp1 = sp0 + scale * mQ.eval( rec.t0 );
+	glm::dvec2 sp2 = sp3 - scale * mQ.eval( rec.t1 );
+	return CubicBezD( sp0, sp1, sp2, sp3 );
+}
+
+void CubicOffset::handles( size_t side, const CubicBezD& seg, const OffsetRec& rec, double a, double b, double& l0, double& l1, bool& clamp0, bool& clamp1 ) const
+{
+	double d = distance( side );
+	double sourceL0 = glm::dot( seg.p1 - seg.p0, rec.utan0 );
+	double sourceL1 = glm::dot( seg.p3 - seg.p2, rec.utan1 );
+	l0 = sourceL0 + a * d;
+	l1 = sourceL1 - b * d;
+	bool flip0 = smoothedAt( rec, EndpointSide::Start, side );
+	bool flip1 = smoothedAt( rec, EndpointSide::End, side );
+	clamp0 = l0 * rec.cusp0[side] * ( flip0 ? -1.0 : 1.0 ) <= 0.0;
+	clamp1 = l1 * rec.cusp1[side] * ( flip1 ? -1.0 : 1.0 ) <= 0.0;
+}
+
+bool CubicOffset::clamps( size_t side, const CubicBezD& seg, const OffsetRec& rec, double a, double b ) const
+{
+	double l0, l1;
+	bool   clamp0, clamp1;
+	handles( side, seg, rec, a, b, l0, l1, clamp0, clamp1 );
+	return clamp0 || clamp1;
+}
+
+OffsetFit CubicOffset::apply( size_t side, const CubicBezD& seg, const OffsetRec& rec, double a, double b ) const
+{
+	double	   d = distance( side );
+	glm::dvec2 n0 = perp( rec.utan0 );
+	glm::dvec2 n1 = perp( rec.utan1 );
+	glm::dvec2 p0 = seg.p0 + d * n0;
+	glm::dvec2 p3 = seg.p3 + d * n1;
+	double	   l0, l1;
+	bool	   clamp0, clamp1;
+	handles( side, seg, rec, a, b, l0, l1, clamp0, clamp1 );
+
+	glm::dvec2 p1 = p0 + l0 * rec.utan0;
+	glm::dvec2 delta1 = n0 + a * rec.utan0;
+	if( clamp0 ) {
+		p1 = p0;
+		delta1 = ( p1 - seg.p1 ) / d;
+	}
+	glm::dvec2 p2 = p3 - l1 * rec.utan1;
+	glm::dvec2 delta2 = n1 + b * rec.utan1;
+	if( clamp1 ) {
+		p2 = p3;
+		delta2 = ( p2 - seg.p2 ) / d;
+	}
+	return OffsetFit{
+		CubicBezD( p0, p1, p2, p3 ),
+		CubicBezD( n0, delta1, delta2, n1 ),
+		clamp0 || clamp1
+	};
+}
+
+std::optional<std::pair<double, glm::dvec2>> CubicOffset::splitTowardTip( const OffsetRec& rec ) const
+{
+	bool   hasNearest = false;
+	double bestNear = 0.0;
+	double bestFar = 0.0;
+	double bestTip = 0.0;
+	double bestAway = 0.0;
+	for( double tip : mTips ) {
+		double nearDist, farDist, away;
+		if( tip <= rec.t0 ) {
+			nearDist = rec.t0 - tip;
+			farDist = rec.t1 - tip;
+			away = 1.0;
+		}
+		else if( tip >= rec.t1 ) {
+			nearDist = tip - rec.t1;
+			farDist = tip - rec.t0;
+			away = -1.0;
+		}
+		else {
+			continue;
+		}
+		if( ! hasNearest || nearDist < bestNear ) {
+			hasNearest = true;
+			bestNear = nearDist;
+			bestFar = farDist;
+			bestTip = tip;
+			bestAway = away;
+		}
+	}
+	if( ! hasNearest || ! ( bestNear > 0.0 && bestFar > TIP_SPLIT_RATIO * bestNear ) ) {
+		return std::nullopt;
+	}
+	double	   t = bestTip + bestAway * std::sqrt( bestNear * bestFar );
+	glm::dvec2 qT = mQ.eval( t );
+	if( glm::length2( qT ) > 0.0 ) {
+		return std::make_pair( t, normalizeOr( qT, rec.utan0 ) );
+	}
+	return std::nullopt;
+}
+
+std::pair<double, glm::dvec2> CubicOffset::findSubdivisionPoint( const OffsetRec& rec ) const
+{
+	if( ! std::isnan( mTips[0] ) ) {
+		auto pt = splitTowardTip( rec );
+		if( pt.has_value() ) {
+			return *pt;
+		}
+	}
+	double	   t = 0.5 * ( rec.t0 + rec.t1 );
+	glm::dvec2 qT = mQ.eval( t );
+	glm::dvec2 utan = ( glm::length2( qT ) > 0.0 ) ? normalizeOr( qT, rec.utan0 ) : rec.utan0;
+	return { t, utan };
+}
+
+glm::dvec2 CubicOffset::hodographMiddle( const OffsetRec& rec ) const
+{
+	return mQ.eval( rec.t0 ) + ( 0.5 * ( rec.t1 - rec.t0 ) ) * mQ.evalDeriv( rec.t0 );
+}
+
+void CubicOffset::offsetRec( const OffsetRec& rec, std::array<bool, 2> sides, OffsetOutputs& out ) const
+{
+	CubicBezD seg = piece( rec );
+
+	bool								   doTriesArc = triesArc( rec );
+	bool								   isSmall = glm::length2( seg.p3 - seg.p0 ) <= mTolerance * mTolerance;
+	std::optional<std::pair<double, double>> arc;
+	if( doTriesArc || isSmall ) {
+		auto								 params = drawArcParams( rec.utan0, rec.utan1 );
+		arc = params;
+		std::optional<std::optional<double>> hull;
+		for( size_t side = 0; side < 2; ++side ) {
+			if( sides[side] ) {
+				auto approx = acceptArc( side, seg, rec, params, doTriesArc, isSmall, hull );
+				if( approx.has_value() ) {
+					emit( out, side, *approx );
+					sides[side] = false;
+				}
+			}
+		}
+		if( ! sides[0] && ! sides[1] ) {
+			return;
+		}
+	}
+
+	bool hasInflection = ( ( rec.cusp0[0] - 1.0 ) * ( rec.cusp1[0] - 1.0 ) < 0.0 )
+		|| ( ( rec.cusp0[1] - 1.0 ) * ( rec.cusp1[1] - 1.0 ) < 0.0 );
+	auto linearFit = hasInflection ? twoPointFit( seg, rec ) : onePointFit( seg, rec );
+	bool isTwoPoint = hasInflection && linearFit.has_value();
+	bool atLimit = rec.depth >= MAX_DEPTH;
+
+	size_t		  first = sides[0] ? 0 : 1;
+	OffsetFit	  fitRes = fit( first, seg, rec, linearFit, arc );
+	OffsetSamples samples = OffsetSamples::build( seg, fitRes.delta, mD );
+	Acceptance	  acc = acceptFit( first, rec, fitRes, samples, isTwoPoint );
+	if( acc.accepted && atStub( first, rec ) ) {
+		acc.accepted = ! overshootsStub( first, rec, fitRes.approx );
+	}
+	if( ! acc.accepted && rec.cusp0[first] * rec.cusp1[first] < 0.0 ) {
+		sides[first] = false;
+		splitAtCusp( first, rec, out );
+	}
+	else if( acc.accepted || atLimit ) {
+		emit( out, first, fitRes.approx );
+		sides[first] = false;
+	}
+	else if( acc.split.has_value() ) {
+		if( splitAtSample( first, rec, *acc.split, out ) ) {
+			sides[first] = false;
+		}
+	}
+
+	if( first == 0 && sides[1] ) {
+		CubicBezD prevDelta = fitRes.delta;
+		OffsetFit fit1 = fit( 1, seg, rec, linearFit, arc );
+		if( fit1.delta != prevDelta ) {
+			samples = OffsetSamples::build( seg, fit1.delta, mD );
+		}
+		Acceptance acc1 = acceptFit( 1, rec, fit1, samples, isTwoPoint );
+		if( acc1.accepted && atStub( 1, rec ) ) {
+			acc1.accepted = ! overshootsStub( 1, rec, fit1.approx );
+		}
+		if( ! acc1.accepted && rec.cusp0[1] * rec.cusp1[1] < 0.0 ) {
+			sides[1] = false;
+			splitAtCusp( 1, rec, out );
+		}
+		else if( acc1.accepted || atLimit ) {
+			emit( out, 1, fit1.approx );
+			sides[1] = false;
+		}
+		else if( acc1.split.has_value() ) {
+			if( splitAtSample( 1, rec, *acc1.split, out ) ) {
+				sides[1] = false;
+			}
+		}
+	}
+
+	if( ! sides[0] && ! sides[1] ) {
+		return;
+	}
+
+	auto [t, utan] = findSubdivisionPoint( rec );
+	auto [rec0, rec1] = rec.split( t, utan, curvatureTimesD( t ) );
+	offsetRec( rec0, sides, out );
+	offsetRec( rec1, sides, out );
+}
+
+void offsetSidesAtSlowPoint( const CubicBezD& c, double d, double tolerance, OffsetOutputs& out )
+{
+	auto [regularized, tips] = regularizeAndSplitTips( c, tolerance );
+	CubicOffset			co( regularized, d, tolerance, tips.tips );
+	OffsetRec			rootRec = co.root( c );
+	std::array<bool, 2> sides = { out[0] != nullptr, out[1] != nullptr };
+	if( tips.emptySplits() ) {
+		co.offsetRec( rootRec, sides, out );
+		return;
+	}
+	OffsetRec rest = rootRec;
+	for( size_t i = 0; i < tips.splitCount; ++i ) {
+		double	   t = tips.splits[i];
+		glm::dvec2 qT = co.getDeriv().eval( t );
+		if( ! ( glm::length2( qT ) > 0.0 ) ) {
+			continue;
+		}
+		auto [pieceRec, afterRec] = rest.split( t, normalizeOr( qT, rest.utan0 ), co.curvatureTimesD( t ) );
+		pieceRec.depth = 1;
+		co.offsetRec( pieceRec, sides, out );
+		rest = afterRec;
+	}
+	rest.depth = 1;
+	co.offsetRec( rest, sides, out );
+}
+
+inline void offsetSides( const CubicBezD& c, double d, double tolerance, OffsetOutputs out )
+{
+	if( mayHaveSlowPoint( c, TURN_MAX_WIDTH, tolerance * DIM_TUNE ) ) {
+		offsetSidesAtSlowPoint( c, d, tolerance, out );
+	}
+	else {
+		CubicOffset			co( c, d, tolerance, NO_TIPS );
+		OffsetRec			rootRec = co.root( c );
+		std::array<bool, 2> sides = { out[0] != nullptr, out[1] != nullptr };
+		co.offsetRec( rootRec, sides, out );
 	}
 }
 
@@ -933,22 +1656,45 @@ void offsetCubic( const CubicBezD& c, double d, double tolerance, BezPathD& resu
 		return;
 	}
 
-	double safeTolerance = std::isfinite( tolerance ) ? std::max( tolerance, 0.0 ) : 0.25;
+	if( d == 0.0 ) {
+		result.moveTo( c.p0 );
+		result.curveTo( c.p1, c.p2, c.p3 );
+		return;
+	}
 
-	CubicBezD	cRegularized = regularizeCusp( c, safeTolerance * DIM_TUNE );
-	CubicOffset co( cRegularized, d, safeTolerance );
+	if( isPoint( c ) ) {
+		return;
+	}
 
-	// startTangent/endTangent already return normalized vectors
 	glm::dvec2 utan0 = startTangent( c );
-	glm::dvec2 utan1 = endTangent( c );
+	glm::dvec2 startPt = c.p0 + d * perp( utan0 );
+	if( ! isFinite( startPt ) ) {
+		return;
+	}
+	result.moveTo( startPt );
 
-	double cusp0 = co.endpointCusp( co.getDeriv().p0, co.getC0() );
-	double cusp1 = co.endpointCusp( co.getDeriv().p2, co.getC0() + co.getC1() + co.getC2() );
+	double safeTolerance = ( std::isfinite( tolerance ) && tolerance > 0.0 ) ? tolerance : 0.25;
+	offsetSides( c, d, safeTolerance, { &result, nullptr } );
+}
 
-	result.moveTo( c.p0 + d * perp( utan0 ) );
+void offsetCubicPair( const CubicBezD& c, double d, double tolerance, BezPathD& positive, BezPathD& negative )
+{
+	if( ! isFinite( c.p0 ) || ! isFinite( c.p1 ) || ! isFinite( c.p2 ) || ! isFinite( c.p3 ) || ! std::isfinite( d ) ) {
+		return;
+	}
 
-	OffsetRec rec( 0.0, 1.0, utan0, utan1, cusp0, cusp1, 0 );
-	co.offsetRec( rec, result );
+	if( d == 0.0 ) {
+		positive.curveTo( c.p1, c.p2, c.p3 );
+		negative.curveTo( c.p1, c.p2, c.p3 );
+		return;
+	}
+
+	if( isPoint( c ) ) {
+		return;
+	}
+
+	double safeTolerance = ( std::isfinite( tolerance ) && tolerance > 0.0 ) ? tolerance : 0.25;
+	offsetSides( c, d, safeTolerance, { &positive, &negative } );
 }
 
 void roundCap( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm );
@@ -1123,7 +1869,6 @@ class StrokeContext {
 	BezPathD mOutput;
 	BezPathD mForwardPath;
 	BezPathD mBackwardPath;
-	BezPathD mResultPath;
 
 	glm::dvec2 mStartPt = glm::dvec2( 0.0 );
 	glm::dvec2 mStartNorm = glm::dvec2( 0.0 );
@@ -1442,47 +2187,7 @@ void StrokeContext::doCubic( const StrokeStyle& style, const CubicBezD& c, doubl
 		}
 	}
 
-	mResultPath.clear();
-	offsetCubic( c, -0.5 * style.getWidth(), tolerance, mResultPath );
-
-	bool first = true;
-	for( const auto& el : mResultPath ) {
-		if( first && el.type == Path2d::MOVETO ) {
-			first = false;
-			continue;
-		}
-		switch( el.type ) {
-			case Path2d::LINETO:
-				mForwardPath.lineTo( el.p1 );
-				break;
-			case Path2d::CUBICTO:
-				mForwardPath.curveTo( el.p1, el.p2, el.p3 );
-				break;
-			default:
-				break;
-		}
-	}
-
-	mResultPath.clear();
-	offsetCubic( c, 0.5 * style.getWidth(), tolerance, mResultPath );
-
-	first = true;
-	for( const auto& el : mResultPath ) {
-		if( first && el.type == Path2d::MOVETO ) {
-			first = false;
-			continue;
-		}
-		switch( el.type ) {
-			case Path2d::LINETO:
-				mBackwardPath.lineTo( el.p1 );
-				break;
-			case Path2d::CUBICTO:
-				mBackwardPath.curveTo( el.p1, el.p2, el.p3 );
-				break;
-			default:
-				break;
-		}
-	}
+	offsetCubicPair( c, 0.5 * style.getWidth(), tolerance, mBackwardPath, mForwardPath );
 
 	mLastPt = c.p3;
 }
@@ -2162,7 +2867,7 @@ BezPathD strokeInternal( const BezPathD& path, const StrokeStyle& style, double 
 		return BezPathD();
 	}
 
-	double		  safeTolerance = std::max( tolerance, 0.0 );
+	double		  safeTolerance = ( tolerance > 0.0 ) ? tolerance : 0.25;
 	StrokeContext ctx;
 	ctx.mJoinThresh = 2.0 * safeTolerance / style.getWidth();
 
@@ -2588,22 +3293,11 @@ void OffsetContext::processElement( const PathEl& el )
 				glm::dvec2 c[4];
 				raiseQuadraticToCubic( q, c );
 				CubicBezD cubic( c[0], c[1], c[2], c[3] );
+				if( isPoint( cubic ) )
+					break;
 
-				// Start tangent
-				glm::dvec2 tan0 = c[1] - c[0];
-				if( glm::length( tan0 ) < 1e-9 ) {
-					tan0 = c[2] - c[0];
-					if( glm::length( tan0 ) < 1e-9 )
-						tan0 = c[3] - c[0];
-				}
-
-				// End tangent
-				glm::dvec2 endTan = c[3] - c[2];
-				if( glm::length( endTan ) < 1e-9 ) {
-					endTan = c[3] - c[1];
-					if( glm::length( endTan ) < 1e-9 )
-						endTan = c[3] - c[0];
-				}
+				glm::dvec2 tan0 = startTangent( cubic );
+				glm::dvec2 endTan = endTangent( cubic );
 
 				if( ! mHaveFirst ) {
 					mOutput.moveTo( offsetPoint( mCurrentPt, tan0 ) );
@@ -2629,24 +3323,11 @@ void OffsetContext::processElement( const PathEl& el )
 				if( ! isFinite( mCurrentPt ) || ! isFinite( el.p1 ) || ! isFinite( el.p2 ) || ! isFinite( el.p3 ) )
 					break;
 				CubicBezD cubic( mCurrentPt, el.p1, el.p2, el.p3 );
+				if( isPoint( cubic ) )
+					break;
 
-				// Start tangent
-				glm::dvec2 tan0 = el.p1 - mCurrentPt;
-				if( glm::length( tan0 ) < 1e-9 ) {
-					tan0 = el.p2 - mCurrentPt;
-					if( glm::length( tan0 ) < 1e-9 ) {
-						tan0 = el.p3 - mCurrentPt;
-					}
-				}
-
-				// End tangent
-				glm::dvec2 endTan = el.p3 - el.p2;
-				if( glm::length( endTan ) < 1e-9 ) {
-					endTan = el.p3 - el.p1;
-					if( glm::length( endTan ) < 1e-9 ) {
-						endTan = el.p3 - mCurrentPt;
-					}
-				}
+				glm::dvec2 tan0 = startTangent( cubic );
+				glm::dvec2 endTan = endTangent( cubic );
 
 				if( ! mHaveFirst ) {
 					mOutput.moveTo( offsetPoint( mCurrentPt, tan0 ) );
