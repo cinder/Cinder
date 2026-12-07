@@ -125,12 +125,86 @@ TEST_CASE( "CinderMath" )
 	SECTION( "solveQuadraticStable: Small but valid coefficients" )
 	{
 		// 1e-10*x² - 1e-10 = 0  =>  x² = 1  =>  x = ±1
-		// Coefficients must be > epsilon (1e-12) to be treated as non-zero
 		double result[2];
 		int numRoots = solveQuadraticStable( -1e-10, 0.0, 1e-10, result );
 		REQUIRE( numRoots == 2 );
 		REQUIRE( std::abs( result[0] - ( -1.0 ) ) < 1e-8 );
 		REQUIRE( std::abs( result[1] - 1.0 ) < 1e-8 );
+
+		// Scale-invariant below 1e-12: 1e-30*x² - 1e-30 = 0  =>  x = ±1
+		numRoots = solveQuadraticStable( -1e-30, 0.0, 1e-30, result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( std::abs( result[0] - ( -1.0 ) ) < 1e-12 );
+		REQUIRE( std::abs( result[1] - 1.0 ) < 1e-12 );
+
+		// Extreme large scale without discriminant overflow: 1e200*x² - 1e200 = 0  =>  x = ±1
+		numRoots = solveQuadraticStable( -1e200, 0.0, 1e200, result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( std::abs( result[0] - ( -1.0 ) ) < 1e-12 );
+		REQUIRE( std::abs( result[1] - 1.0 ) < 1e-12 );
+
+		// Tiny leading coefficient degenerating to linear root -1
+		numRoots = solveQuadraticStable( 1.0, 1.0, 1e-320, result );
+		REQUIRE( numRoots == 1 );
+		REQUIRE( std::abs( result[0] - ( -1.0 ) ) < 1e-12 );
+
+		// Exact double root (7x - 3)^2 = 49x^2 - 42x + 9 must not lose root to scaling rounding
+		numRoots = solveQuadraticStable( 9.0, -42.0, 49.0, result );
+		REQUIRE( numRoots == 1 );
+		REQUIRE( std::abs( result[0] - ( 3.0 / 7.0 ) ) < 1e-12 );
+
+		// Extreme coefficient ratio 1e200*x^2 - 1e-200 = 0 => x = ±1e-200
+		numRoots = solveQuadraticStable( -1e-200, 0.0, 1e200, result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( std::abs( result[0] - ( -1e-200 ) ) <= 1e-212 );
+		REQUIRE( std::abs( result[1] - 1e-200 ) <= 1e-212 );
+
+		// Underflow-prone uniform tiny scale: 1e-200*x^2 - 1e-200 = 0 => ±1, and +1e-200 => 0 roots
+		numRoots = solveQuadraticStable( -1e-200, 0.0, 1e-200, result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( std::abs( result[0] - ( -1.0 ) ) < 1e-12 );
+		REQUIRE( std::abs( result[1] - 1.0 ) < 1e-12 );
+		REQUIRE( solveQuadraticStable( 1e-200, 0.0, 1e-200, result ) == 0 );
+
+		// Huge leading coefficient where 4*a would overflow before multiplying by c: 1e308*x^2 - 1e-100 = 0 => ±1e-204
+		numRoots = solveQuadraticStable( -1e-100, 0.0, 1e308, result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( std::abs( result[0] - ( -1e-204 ) ) <= 1e-216 );
+		REQUIRE( std::abs( result[1] - 1e-204 ) <= 1e-216 );
+
+		// Mixed small scales where a*c underflows: 1e-150*x^2 - 1e-200 = 0 => ±1e-25
+		numRoots = solveQuadraticStable( -1e-200, 0.0, 1e-150, result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( std::abs( result[0] - ( -1e-25 ) ) <= 1e-37 );
+		REQUIRE( std::abs( result[1] - 1e-25 ) <= 1e-37 );
+
+		// Catastrophic cancellation in rescaled discriminant: exact discriminant < 0 must return 0 roots
+		double ca = std::ldexp( std::nextafter( 1.0, 2.0 ), 600 );
+		double cb = std::ldexp( 2.0, 600 );
+		double cc = std::ldexp( std::nextafter( 1.0, 0.0 ), 600 );
+		REQUIRE( solveQuadraticStable( cc, cb, ca, result ) == 0 );
+
+		// Cancellation underflow when products are normal (~2^-1000) but exact discriminant is 2^-1104
+		double s = std::ldexp( 1.0, -500 );
+		double e = std::ldexp( 1.0, -52 );
+		numRoots = solveQuadraticStable( ( 1.0 - e ) * s, 2.0 * s, ( 1.0 + e ) * s, result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( result[0] == Approx( -1.0 ).margin( 1e-15 ) );
+		REQUIRE( result[1] == Approx( -( 1.0 - e ) / ( 1.0 + e ) ).margin( 1e-15 ) );
+		REQUIRE( result[0] < result[1] );
+
+		// Dominant |a*c| with tiny b and subnormal c must not trigger down-scaling that erases c
+		double expected = std::ldexp( 1.0, -1048 );
+		numRoots = solveQuadraticStable( -std::ldexp( 1.0, -1073 ), std::ldexp( 1.0, -499 ), std::ldexp( 1.0, 1023 ), result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( std::abs( result[0] - ( -expected ) ) <= expected * 1e-12 );
+		REQUIRE( std::abs( result[1] - expected ) <= expected * 1e-12 );
+
+		// Overflow recovery must preserve full precision of the Vieta root without pre-rounding c to subnormal
+		numRoots = solveQuadraticStable( std::ldexp( 3.0, -475 ), std::ldexp( 5.0, 598 ), 1.0, result );
+		REQUIRE( numRoots == 2 );
+		REQUIRE( result[0] == Approx( -std::ldexp( 5.0, 598 ) ).margin( 1.0 ) );
+		REQUIRE( result[1] == -std::ldexp( 1.0, -1074 ) );
 	}
 
 	SECTION( "solveQuadraticStable: c0 = 0 (root at zero)" )

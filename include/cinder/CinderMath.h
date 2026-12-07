@@ -506,10 +506,8 @@ inline int solveQuadraticStable( T c0, T c1, T c2, T result[2] )
 		return 0;
 	}
 
-	constexpr T epsilon = T( 1e-12 );
-
-	if( std::abs( c2 ) < epsilon ) {
-		if( std::abs( c1 ) < epsilon ) {
+	if( c2 == T( 0 ) ) {
+		if( c1 == T( 0 ) ) {
 			return 0;
 		}
 		T root = -c0 / c1;
@@ -520,27 +518,132 @@ inline int solveQuadraticStable( T c0, T c1, T c2, T result[2] )
 		return 1;
 	}
 
-	T disc = c1 * c1 - T( 4 ) * c2 * c0;
-	if( ! std::isfinite( disc ) || disc < T( 0 ) ) {
+	if( c0 == T( 0 ) ) {
+		if( c1 == T( 0 ) ) {
+			result[0] = T( 0 );
+			return 1;
+		}
+		T other = -c1 / c2;
+		if( ! std::isfinite( other ) ) {
+			result[0] = T( 0 );
+			return 1;
+		}
+		result[0] = T( 0 );
+		result[1] = other;
+		if( result[0] > result[1] ) {
+			std::swap( result[0], result[1] );
+		}
+		return 2;
+	}
+
+	// Reduced form: a*x^2 + 2*h*x + c = 0, discriminant = h^2 - a*c.
+	// Using h = 0.5*b avoids multiplying by 4 and preserves exact binary precision.
+	T a = c2;
+	T h = T( 0.5 ) * c1;
+	T c = c0;
+
+	// Kahan's FMA-compensated h*h - a*c (preserves exact sign under catastrophic cancellation).
+	auto compensatedDisc = []( T aVal, T hVal, T cVal, T& acOut ) -> T {
+		acOut = aVal * cVal;
+		T acErr = std::fma( -aVal, cVal, acOut );
+		return std::fma( hVal, hVal, -acOut ) + acErr;
+	};
+
+	T			h2 = h * h;
+	T			ac = T( 0 );
+	T			disc = compensatedDisc( a, h, c, ac );
+	constexpr T eps = std::numeric_limits<T>::epsilon();
+	constexpr T safeProductFloor = std::numeric_limits<T>::min() / ( eps * eps );
+	bool		overflow = ! std::isfinite( disc ) || ! std::isfinite( h2 );
+	bool		underflow = std::max( h2, std::abs( ac ) ) < safeProductFloor;
+
+	int scale = 0;
+	if( overflow || underflow ) {
+		// Exact power-of-2 exponent shift (zero mantissa rounding) centered on max(exp(h), (exp(a)+exp(c))/2).
+		int expA = 0, expC = 0;
+		static_cast<void>( std::frexp( c2, &expA ) );
+		static_cast<void>( std::frexp( c0, &expC ) );
+		scale = ( expA + expC ) / 2;
+		int maxExpVal = std::max( expA, expC );
+		if( c1 != T( 0 ) ) {
+			int expB = 0;
+			static_cast<void>( std::frexp( c1, &expB ) );
+			int expH = expB - 1;
+			if( expH > scale ) {
+				scale = expH;
+			}
+			if( expH > maxExpVal ) {
+				maxExpVal = expH;
+			}
+		}
+		// Never scale up so far that the largest coefficient overflows, and never scale down on underflow.
+		int minScale = maxExpVal - ( std::numeric_limits<T>::max_exponent - 4 );
+		if( scale < minScale ) {
+			scale = minScale;
+		}
+		if( ! overflow && scale > 0 ) {
+			scale = 0;
+		}
+		if( scale != 0 ) {
+			a = std::ldexp( c2, -scale );
+			h = std::ldexp( c1, -scale - 1 );
+			c = std::ldexp( c0, -scale );
+			disc = compensatedDisc( a, h, c, ac );
+		}
+		if( ! std::isfinite( disc ) ) {
+			return 0;
+		}
+	}
+
+	if( disc < T( 0 ) ) {
 		return 0;
 	}
 
 	if( disc == T( 0 ) ) {
-		result[0] = -c1 / ( T( 2 ) * c2 );
+		T root = -h / a;
+		if( ! std::isfinite( root ) ) {
+			return 0;
+		}
+		result[0] = root;
 		return 1;
 	}
 
-	// Citardauq formula: q = -0.5 * (c1 + sign(c1)*sqrt(disc))
-	// Then roots are q/c2 and c0/q (Vieta's formula)
-	T q = T( -0.5 ) * ( c1 + std::copysign( std::sqrt( disc ), c1 ) );
-	result[0] = q / c2;
-	result[1] = c0 / q;
+	// Citardauq formula for a*x^2 + 2*h*x + c = 0:
+	// q = -(h + sign(h)*sqrt(h^2 - a*c)), roots are (q*2^scale)/c2 and c0/(q*2^scale)
+	T q = -( h + std::copysign( std::sqrt( disc ), h ) );
+	T r0, r1;
+	if( scale == 0 ) {
+		r0 = q / a;
+		r1 = c / q;
+	}
+	else {
+		T qFull = std::ldexp( q, scale );
+		if( std::isfinite( qFull ) && std::abs( qFull ) >= std::numeric_limits<T>::min() ) {
+			r0 = qFull / c2;
+			r1 = c0 / qFull;
+		}
+		else {
+			int s1 = scale / 2;
+			int s2 = scale - s1;
+			T	qHalf = std::ldexp( q, s1 );
+			r0 = std::ldexp( qHalf / c2, s2 );
+			r1 = std::ldexp( c0 / qHalf, -s2 );
+		}
+	}
 
-	if( result[0] > result[1] ) {
+	int count = 0;
+	if( std::isfinite( r0 ) ) {
+		result[count++] = r0;
+	}
+	if( std::isfinite( r1 ) ) {
+		result[count++] = r1;
+	}
+
+	if( count == 2 && result[0] > result[1] ) {
 		std::swap( result[0], result[1] );
 	}
 
-	return 2;
+	return count;
 }
 
 //! Solve cubic c0 + c1*x + c2*x² + c3*x³ = 0 using Blinn's method (ported from kurbo::solve_cubic).

@@ -3384,3 +3384,235 @@ TEST_CASE("Output validity - no NaN/Infinity in results")
 		}
 	}
 }
+
+// =============================================================================
+// Kurbo PR #628 Cubic Offset / Paired Stroke Regression Tests
+// =============================================================================
+
+TEST_CASE("Cubic offset accuracy and edge cases (kurbo PR #628)")
+{
+	SECTION("Straight-line cubic offset does not subdivide")
+	{
+		Path2d p;
+		p.moveTo( 0.0f, 0.0f );
+		p.curveTo( 10.0f, 0.0f, 20.0f, 0.0f, 30.0f, 0.0f );
+
+		Path2d offset = p.calcOffset( 5.0f, Join::Miter, 4.0f, 1e-4f, false );
+		REQUIRE( offset.getNumSegments() == 1 );
+		REQUIRE( allPointsFinite( offset ) );
+		for( const auto& pt : offset.getPoints() ) {
+			REQUIRE( pt.y == Approx( 5.0f ).margin( 1e-4f ) );
+		}
+	}
+
+	SECTION("Exact interior cusp and sharp tip remain finite and bounded")
+	{
+		// Exact cusp at t = 0.5 (kurbo #615 style)
+		Path2d cusp;
+		cusp.moveTo( 0.0f, 0.0f );
+		cusp.curveTo( 100.0f, 100.0f, 0.0f, 100.0f, 100.0f, 0.0f );
+
+		for( float d : { 5.0f, -5.0f, 25.0f, -25.0f } ) {
+			Path2d off = cusp.calcOffset( d, Join::Round, 4.0f, 0.1f, false );
+			REQUIRE( ! off.empty() );
+			REQUIRE( allPointsFinite( off ) );
+			REQUIRE( off.getNumSegments() <= 128 );
+		}
+
+		const float halfWidth = 5.0f;
+		const float tol = 0.1f;
+		StrokeStyle style( 2.0f * halfWidth );
+		style.caps( Cap::Round );
+		Shape2d stroked = cusp.calcStroke( style, tol );
+		REQUIRE( ! stroked.empty() );
+		REQUIRE( allPointsFinite( stroked ) );
+
+		// Kurbo #615 accuracy check: every point on the stroked outline stays within halfWidth + tol of the centerline
+		const Path2d& outline = stroked.getContour( 0 );
+		for( int i = 0; i <= 64; ++i ) {
+			vec2  pt = outline.getPosition( static_cast<float>( i ) / 64.0f );
+			float minDist = std::numeric_limits<float>::max();
+			for( int j = 0; j <= 128; ++j ) {
+				vec2  cp = cusp.getPosition( static_cast<float>( j ) / 128.0f );
+				float dist = glm::distance( pt, cp );
+				if( dist < minDist ) {
+					minDist = dist;
+				}
+			}
+			REQUIRE( minDist <= halfWidth + tol + 0.5f );
+		}
+	}
+
+	SECTION("Vanishing endpoint derivatives (stubs) produce finite, accurate offsets")
+	{
+		// Zero-length start handle (p1 == p0)
+		Path2d zeroStart;
+		zeroStart.moveTo( 0.0f, 0.0f );
+		zeroStart.curveTo( 0.0f, 0.0f, 50.0f, 100.0f, 100.0f, 0.0f );
+
+		// Zero-length end handle (p2 == p3)
+		Path2d zeroEnd;
+		zeroEnd.moveTo( 0.0f, 0.0f );
+		zeroEnd.curveTo( 50.0f, 100.0f, 100.0f, 0.0f, 100.0f, 0.0f );
+
+		// Both handles zero
+		Path2d bothZero;
+		bothZero.moveTo( 0.0f, 0.0f );
+		bothZero.curveTo( 0.0f, 0.0f, 100.0f, 0.0f, 100.0f, 0.0f );
+
+		for( const Path2d& path : { zeroStart, zeroEnd, bothZero } ) {
+			for( float d : { 0.5f, -0.5f, 12.0f, -12.0f } ) {
+				Path2d off = path.calcOffset( d, Join::Round, 4.0f, 0.1f, false );
+				REQUIRE( ! off.empty() );
+				REQUIRE( allPointsFinite( off ) );
+			}
+			Shape2d stroked = path.calcStroke( StrokeStyle( 8.0f ), 0.1f );
+			REQUIRE( ! stroked.empty() );
+			REQUIRE( allPointsFinite( stroked ) );
+		}
+
+		// Kurbo #617 style tight tolerance stub accuracy check on zeroEnd
+		const float d = 4.0f;
+		const float tol = 5e-4f;
+		Path2d		tightOff = zeroEnd.calcOffset( d, Join::Round, 4.0f, tol, false );
+		REQUIRE( ! tightOff.empty() );
+		REQUIRE( allPointsFinite( tightOff ) );
+		// Endpoints must be offset by exactly |d| along start/end normals
+		REQUIRE( glm::distance( tightOff.getPoint( 0 ), zeroEnd.getPoint( 0 ) ) == Approx( d ).margin( 1e-3f ) );
+		REQUIRE( glm::distance( tightOff.getCurrentPoint(), zeroEnd.getCurrentPoint() ) == Approx( d ).margin( 1e-3f ) );
+	}
+
+	SECTION("Hairline stroke accepts single segment per side")
+	{
+		Path2d curve;
+		curve.moveTo( 0.0f, 0.0f );
+		curve.curveTo( 20.0f, 80.0f, 80.0f, -60.0f, 100.0f, 20.0f );
+
+		StrokeStyle style( 0.1f ); // half-width = 0.05, 2*|d| = 0.1 <= tol 0.25
+		style.caps( Cap::Butt );
+		Shape2d stroked = curve.calcStroke( style, 0.25f );
+		REQUIRE( stroked.getNumContours() == 1 );
+		REQUIRE( allPointsFinite( stroked ) );
+		// 1 forward cubic + butt cap line + 1 backward cubic + close = 4 segments
+		REQUIRE( stroked.getContour( 0 ).getNumSegments() == 4 );
+	}
+
+	SECTION("Paired stroke cubics match individual calcOffset sides on all control points")
+	{
+		auto checkParity = []( const Path2d& curve, float halfWidth, float tol ) {
+			StrokeStyle style( 2.0f * halfWidth );
+			style.caps( Cap::Butt );
+
+			Shape2d stroked = curve.calcStroke( style, tol );
+			Path2d	negOff = curve.calcOffset( -halfWidth, Join::Round, 4.0f, tol, false );
+			Path2d	posOff = curve.calcOffset( halfWidth, Join::Round, 4.0f, tol, false );
+
+			REQUIRE( stroked.getNumContours() == 1 );
+			const Path2d& contour = stroked.getContour( 0 );
+			// Forward side (negOff) + butt line + reversed backward side (posOff) + close
+			REQUIRE( contour.getNumSegments() == negOff.getNumSegments() + posOff.getNumSegments() + 2 );
+			// Every forward control point matches negOff in order
+			for( size_t i = 0; i < negOff.getNumPoints(); ++i ) {
+				REQUIRE( glm::distance( contour.getPoint( i ), negOff.getPoint( i ) ) < 1e-4f );
+			}
+			// Every backward control point matches posOff in reverse order
+			size_t backStart = negOff.getNumPoints();
+			REQUIRE( contour.getNumPoints() == negOff.getNumPoints() + posOff.getNumPoints() );
+			for( size_t i = 0; i < posOff.getNumPoints(); ++i ) {
+				vec2 strokePt = contour.getPoint( backStart + i );
+				vec2 posPt = posOff.getPoint( posOff.getNumPoints() - 1 - i );
+				REQUIRE( glm::distance( strokePt, posPt ) < 1e-4f );
+			}
+		};
+
+		// Inflection cubic
+		Path2d curve;
+		curve.moveTo( 0.0f, 0.0f );
+		curve.curveTo( 30.0f, 90.0f, 70.0f, -50.0f, 120.0f, 20.0f );
+		checkParity( curve, 6.0f, 0.05f );
+
+		// Short-handle (5e-7) curved cubic: OffsetContext and StrokeContext must agree on endpoint tangent policy
+		Path2d shortHandle;
+		shortHandle.moveTo( 0.0f, 0.0f );
+		shortHandle.curveTo( 0.0f, 5e-7f, 50.0f, 40.0f, 100.0f, 0.0f );
+		checkParity( shortHandle, 5.0f, 0.1f );
+	}
+
+	SECTION("Zero, negative, and NaN stroke tolerances stay bounded and finite")
+	{
+		Path2d straight;
+		straight.moveTo( 0.0f, 0.0f );
+		straight.curveTo( 1.0f, 3.0f, 2.0f, 6.0f, 3.0f, 9.0f );
+
+		StrokeStyle style( 2.0f );
+		style.caps( Cap::Butt );
+
+		for( float badTol : { 0.0f, -0.5f } ) {
+			Shape2d stroked = straight.calcStroke( style, badTol );
+			REQUIRE( stroked.getNumContours() == 1 );
+			REQUIRE( allPointsFinite( stroked ) );
+			// Must NOT exhaust MAX_DEPTH (4096 leaves per side) on a straight line
+			REQUIRE( stroked.getContour( 0 ).getNumSegments() <= 8 );
+		}
+
+		float	nan = std::numeric_limits<float>::quiet_NaN();
+		Shape2d strokedNan = straight.calcStroke( style, nan );
+		REQUIRE( strokedNan.empty() );
+	}
+
+	SECTION("Point cubic and tiny-scale sharp turn remain finite")
+	{
+		Path2d pointCubic;
+		pointCubic.moveTo( 10.0f, 20.0f );
+		pointCubic.curveTo( 10.0f, 20.0f, 10.0f, 20.0f, 10.0f, 20.0f );
+		Path2d pointOff = pointCubic.calcOffset( 5.0f, Join::Round, 4.0f, 0.25f, false );
+		REQUIRE( allPointsFinite( pointOff ) );
+		REQUIRE( pointOff.empty() );
+
+		// Tiny-scale curve (a = 2^-24, b = a/64) exercising scale-invariant slow-point root solving
+		const float a = 1.0f / 16777216.0f;
+		const float b = a / 64.0f;
+		Path2d		tiny;
+		tiny.moveTo( 0.0f, 0.0f );
+		tiny.curveTo( a, b, 0.0f, 2.0f * b, -3.0f * a, 3.0f * b );
+		Path2d tinyOff = tiny.calcOffset( a * 0.25f, Join::Round, 4.0f, a * 0.01f, false );
+		REQUIRE( ! tinyOff.empty() );
+		REQUIRE( allPointsFinite( tinyOff ) );
+	}
+
+	SECTION("Pathological and collinear reversing cubics from kurbo")
+	{
+		Path2d pathological;
+		pathological.moveTo( -1236.3746f, 152.1798f );
+		pathological.curveTo( -1175.1866f, 108.0472f, -1152.1429f, 105.7626f, -1151.8426f, 105.7304f );
+
+		Path2d off1 = pathological.calcOffset( 3603.7268f, Join::Miter, 4.0f, 0.1f, false );
+		REQUIRE( ! off1.empty() );
+		REQUIRE( allPointsFinite( off1 ) );
+
+		Path2d collinearReversing;
+		collinearReversing.moveTo( 1096.2963f, 593.9024f );
+		collinearReversing.curveTo( 1043.6214f, 593.9024f, 1030.4527f, 593.9024f, 1056.7901f, 593.9024f );
+
+		Path2d off2 = collinearReversing.calcOffset( -0.5f, Join::Round, 4.0f, 0.1f, false );
+		REQUIRE( ! off2.empty() );
+		REQUIRE( allPointsFinite( off2 ) );
+
+		Shape2d stroked2 = collinearReversing.calcStroke( StrokeStyle( 1.0f ), 0.1f );
+		REQUIRE( ! stroked2.empty() );
+		REQUIRE( allPointsFinite( stroked2 ) );
+	}
+
+	SECTION("Zero-distance offset preserves cubic")
+	{
+		Path2d curve;
+		curve.moveTo( 0.0f, 0.0f );
+		curve.curveTo( 25.0f, 75.0f, 75.0f, -25.0f, 100.0f, 50.0f );
+
+		Path2d off = curve.calcOffset( 0.0f, Join::Round, 4.0f, 0.25f, false );
+		REQUIRE( off.getNumSegments() == 1 );
+		REQUIRE( allPointsFinite( off ) );
+		REQUIRE( glm::distance( off.getPoint( 0 ), curve.getPoint( 0 ) ) < 1e-4f );
+		REQUIRE( glm::distance( off.getPoint( 3 ), curve.getPoint( 3 ) ) < 1e-4f );
+	}
+}
