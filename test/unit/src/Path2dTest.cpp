@@ -1687,21 +1687,170 @@ TEST_CASE("calcStroke robustness")
 	}
 }
 
-// DISABLED: This test causes unbounded memory allocation (43GB+)
-// TEST_CASE("calcOffset robustness")
-// {
-// 	SECTION("Path with NaN coordinates")
-// 	{
-// 		Path2d curve;
-// 		float nan = std::numeric_limits<float>::quiet_NaN();
-// 		curve.moveTo( 0, 0 );
-// 		curve.curveTo( nan, 50, 50, nan, 100, 0 );
-//
-// 		// Should handle gracefully (no crash or infinite loop)
-// 		Shape2d offsetResult = curve.calcOffset( 10.0f, Join::Round, 4.0f );
-// 		// Just verify it returns without hanging
-// 	}
-// }
+TEST_CASE("calcOffset robustness")
+{
+	SECTION("Path with NaN coordinates")
+	{
+		Path2d curve;
+		float nan = std::numeric_limits<float>::quiet_NaN();
+		curve.moveTo( 0, 0 );
+		curve.curveTo( nan, 50, 50, nan, 100, 0 );
+
+		// Should handle gracefully without NaN output, hang, or unbounded allocation
+		Path2d offsetResult = curve.calcOffset( 10.0f, Join::Round, 4.0f );
+		REQUIRE( allPointsFinite( offsetResult ) );
+	}
+
+	SECTION("Path with NaN coordinates and removeSelfIntersections")
+	{
+		Path2d curve;
+		float nan = std::numeric_limits<float>::quiet_NaN();
+		curve.moveTo( 0, 0 );
+		curve.curveTo( nan, 50, 50, nan, 100, 0 );
+
+		Path2d offsetResult = curve.calcOffset( 10.0f, Join::Round, 4.0f, 0.25f, true );
+		REQUIRE( allPointsFinite( offsetResult ) );
+
+		// Direct self-intersection query on NaN curve must not explode
+		auto selfIsects = curve.findSelfIntersections();
+		REQUIRE( selfIsects.empty() );
+	}
+
+	SECTION("Path with Infinity coordinates")
+	{
+		Path2d curve;
+		float inf = std::numeric_limits<float>::infinity();
+		curve.moveTo( 0, 0 );
+		curve.curveTo( inf, 50, 50, inf, 100, 0 );
+
+		Path2d offsetResult = curve.calcOffset( 10.0f, Join::Round, 4.0f, 0.25f, true );
+		REQUIRE( allPointsFinite( offsetResult ) );
+	}
+
+	SECTION("Valid path with NaN or Infinity offset distance")
+	{
+		Path2d p;
+		p.moveTo( 0, 0 );
+		p.lineTo( 100, 0 );
+		p.lineTo( 100, 100 );
+		p.lineTo( 0, 100 );
+		p.close();
+
+		float nan = std::numeric_limits<float>::quiet_NaN();
+		float inf = std::numeric_limits<float>::infinity();
+
+		Path2d resNan = p.calcOffset( nan, Join::Round, 4.0f );
+		REQUIRE( allPointsFinite( resNan ) );
+
+		Path2d resInf = p.calcOffset( inf, Join::Round, 4.0f );
+		REQUIRE( allPointsFinite( resInf ) );
+
+		Path2d resNegInf = p.calcOffset( -inf, Join::Miter, 4.0f );
+		REQUIRE( allPointsFinite( resNegInf ) );
+	}
+
+	SECTION("Valid path with NaN or non-positive tolerance")
+	{
+		Path2d curve;
+		curve.moveTo( 0, 0 );
+		curve.curveTo( 30, 80, 70, 80, 100, 0 );
+
+		float nan = std::numeric_limits<float>::quiet_NaN();
+
+		Path2d resNanTol = curve.calcOffset( 10.0f, Join::Round, 4.0f, nan );
+		REQUIRE( ! resNanTol.empty() );
+		REQUIRE( allPointsFinite( resNanTol ) );
+
+		Path2d resZeroTol = curve.calcOffset( 10.0f, Join::Round, 4.0f, 0.0f );
+		REQUIRE( ! resZeroTol.empty() );
+		REQUIRE( allPointsFinite( resZeroTol ) );
+
+		Path2d resNegTol = curve.calcOffset( 10.0f, Join::Round, 4.0f, -1.0f );
+		REQUIRE( ! resNegTol.empty() );
+		REQUIRE( allPointsFinite( resNegTol ) );
+	}
+
+	SECTION("Huge finite offset overflowing float narrowing")
+	{
+		Path2d line;
+		float big = std::numeric_limits<float>::max();
+		line.moveTo( 0, big );
+		line.lineTo( 100, big );
+
+		Path2d result = line.calcOffset( big, Join::Miter, 4.0f, 0.25f, true );
+		REQUIRE( allPointsFinite( result ) );
+	}
+
+	SECTION("Direct cubic intersection with non-finite control points or invalid tolerance")
+	{
+		double nan = std::numeric_limits<double>::quiet_NaN();
+		double inf = std::numeric_limits<double>::infinity();
+		dvec2 cNan[4] = { { 0.0, 0.0 }, { nan, 50.0 }, { 50.0, nan }, { 100.0, 0.0 } };
+		dvec2 cInf[4] = { { 0.0, 0.0 }, { inf, 50.0 }, { 50.0, inf }, { 100.0, 0.0 } };
+		dvec2 cValid[4] = { { 0.0, 50.0 }, { 30.0, 0.0 }, { 70.0, 0.0 }, { 100.0, 50.0 } };
+
+		REQUIRE( intersectCubicCubic( cNan, cValid ).empty() );
+		REQUIRE( intersectCubicCubic( cNan, cNan ).empty() );
+		REQUIRE( intersectCubicCubic( cInf, cValid ).empty() );
+		REQUIRE( selfIntersectCubic( cNan ).empty() );
+		REQUIRE( selfIntersectCubic( cInf ).empty() );
+		REQUIRE( intersectCubicCubic( cValid, cValid, 0.0 ).empty() );
+		REQUIRE( intersectCubicCubic( cValid, cValid, -1.0 ).empty() );
+		REQUIRE( intersectCubicCubic( cValid, cValid, nan ).empty() );
+
+		// Large finite float curves whose span squared overflows float (> 1e19f) must still find crossings
+		vec2 bigA[4] = { { 0.0f, 0.0f }, { 0.33e20f, 0.33e20f }, { 0.66e20f, 0.66e20f }, { 1.0e20f, 1.0e20f } };
+		vec2 bigB[4] = { { 0.0f, 1.0e20f }, { 0.33e20f, 0.66e20f }, { 0.66e20f, 0.33e20f }, { 1.0e20f, 0.0f } };
+		auto bigIsects = intersectCubicCubic( bigA, bigB, 1.0e14f );
+		REQUIRE( bigIsects.size() == 1 );
+		REQUIRE( bigIsects[0].t1 == Approx( 0.5f ).margin( 0.01f ) );
+		REQUIRE( bigIsects[0].t2 == Approx( 0.5f ).margin( 0.01f ) );
+	}
+
+	SECTION("calcStroke with zero tolerance preserves round joins and cubic curves")
+	{
+		// Use Cap::Butt + Join::Round so cubics can only come from the round join
+		Path2d corner;
+		corner.moveTo( 0, 0 );
+		corner.lineTo( 100, 0 );
+		corner.lineTo( 100, 100 );
+
+		StrokeStyle joinStyle( 10.0f );
+		joinStyle.caps( Cap::Butt );
+		joinStyle.join( Join::Round );
+
+		Shape2d strokedCorner = corner.calcStroke( joinStyle, 0.0f );
+		REQUIRE( ! strokedCorner.empty() );
+		REQUIRE( allPointsFinite( strokedCorner ) );
+		bool hasJoinCubic = false;
+		for( size_t i = 0; i < strokedCorner.getContour( 0 ).getNumSegments(); ++i ) {
+			if( strokedCorner.getContour( 0 ).getSegmentType( i ) == Path2d::CUBICTO ) {
+				hasJoinCubic = true;
+				break;
+			}
+		}
+		REQUIRE( hasJoinCubic );
+
+		// Use Cap::Butt on a cubic so cubics can only come from the offset curve sides
+		Path2d curve;
+		curve.moveTo( 0, 0 );
+		curve.curveTo( 30, 80, 70, 80, 100, 0 );
+
+		StrokeStyle curveStyle( 10.0f );
+		curveStyle.caps( Cap::Butt );
+		Shape2d strokedCurve = curve.calcStroke( curveStyle, 0.0f );
+		REQUIRE( ! strokedCurve.empty() );
+		REQUIRE( allPointsFinite( strokedCurve ) );
+		bool hasCurveCubic = false;
+		for( size_t i = 0; i < strokedCurve.getContour( 0 ).getNumSegments(); ++i ) {
+			if( strokedCurve.getContour( 0 ).getSegmentType( i ) == Path2d::CUBICTO ) {
+				hasCurveCubic = true;
+				break;
+			}
+		}
+		REQUIRE( hasCurveCubic );
+	}
+}
 
 // =============================================================================
 // calcOffset Edge Cases & Correctness Tests
@@ -1757,10 +1906,6 @@ TEST_CASE("calcOffset edge cases")
 		// All points should be finite
 		REQUIRE( allPointsFinite( result ) );
 	}
-
-	// Note: NaN/Infinity offset distances are NOT tested here because
-	// they trigger unbounded memory allocation in the current implementation.
-	// The calcOffset robustness test already covers NaN in path coordinates.
 }
 
 // =============================================================================

@@ -1119,20 +1119,32 @@ inline void cubicBoundingBox( const glm::tvec2<T> c[4],
 	maxPt = glm::max( glm::max( c[0], c[1] ), glm::max( c[2], c[3] ) );
 }
 
+//! Check if all control points of a cubic Bezier curve are finite
+template<typename T>
+inline bool isFiniteCubic( const glm::tvec2<T> c[4] )
+{
+	for( int i = 0; i < 4; ++i ) {
+		if( ! std::isfinite( c[i].x ) || ! std::isfinite( c[i].y ) )
+			return false;
+	}
+	return true;
+}
+
 //! Check if two axis-aligned bounding boxes overlap
 template<typename T>
 inline bool boxesOverlap( const glm::tvec2<T>& min1, const glm::tvec2<T>& max1,
                            const glm::tvec2<T>& min2, const glm::tvec2<T>& max2 )
 {
-	return !( max1.x < min2.x || min1.x > max2.x ||
-	          max1.y < min2.y || min1.y > max2.y );
+	return ( max1.x >= min2.x && min1.x <= max2.x &&
+	         max1.y >= min2.y && min1.y <= max2.y );
 }
 
 //! Compute the diagonal length of a bounding box (for convergence test)
 template<typename T>
 inline T boxDiagonal( const glm::tvec2<T>& minPt, const glm::tvec2<T>& maxPt )
 {
-	return glm::length( maxPt - minPt );
+	glm::tvec2<T> diff = maxPt - minPt;
+	return std::hypot( diff.x, diff.y );
 }
 
 //! Recursive helper for cubic-cubic intersection
@@ -1160,6 +1172,10 @@ void intersectCubicCubicRecursive(
 	// Check convergence: both curves are small enough
 	T diag1 = boxDiagonal( min1, max1 );
 	T diag2 = boxDiagonal( min2, max2 );
+
+	if( ! std::isfinite( diag1 ) || ! std::isfinite( diag2 ) ) {
+		return;
+	}
 
 	if( ( diag1 < tolerance && diag2 < tolerance ) || depth >= MAX_DEPTH ) {
 		// Found intersection - report midpoint of parameter ranges
@@ -1224,6 +1240,9 @@ inline std::vector<CurveIntersection<T>> intersectCubicCubic(
 	T tolerance = T( 1e-6 ) )
 {
 	std::vector<CurveIntersection<T>> rawResults;
+	if( ! detail::isFiniteCubic( c1 ) || ! detail::isFiniteCubic( c2 ) || ! std::isfinite( tolerance ) || tolerance <= T( 0 ) ) {
+		return rawResults;
+	}
 	detail::intersectCubicCubicRecursive( c1, T( 0 ), T( 1 ), c2, T( 0 ), T( 1 ), tolerance, rawResults, 0 );
 
 	// Deduplicate: merge results that are very close together
@@ -1259,6 +1278,10 @@ namespace detail {
 template<typename T>
 bool cubicNeedsSelfIntersectionCheck( const glm::tvec2<T> c[4], T tolerance )
 {
+	if( ! isFiniteCubic( c ) || ! std::isfinite( tolerance ) || tolerance <= T( 0 ) ) {
+		return false;
+	}
+
 	// Compute the chord vector and its squared length
 	glm::tvec2<T> chord = c[3] - c[0];
 	T chordLenSq = glm::dot( chord, chord );
