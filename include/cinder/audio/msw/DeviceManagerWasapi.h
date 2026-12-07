@@ -24,24 +24,35 @@
 #pragma once
 
 #include "cinder/Cinder.h"
-
 #include "cinder/audio/Device.h"
 
-#include <map>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
 
 struct IMMDevice;
+struct IMMNotificationClient;
 
 namespace cinder { namespace audio { namespace msw {
 
-class DeviceManagerWasapi : public DeviceManager {
+struct DeviceManagerWasapiTestAccess;
+
+class CI_API DeviceManagerWasapi : public DeviceManager {
   public:
-	  DeviceManagerWasapi();
-	~DeviceManagerWasapi();
+	DeviceManagerWasapi();
+	~DeviceManagerWasapi() override;
 
 	DeviceRef getDefaultOutput() override;
 	DeviceRef getDefaultInput() override;
 
+	//! Returns the currently active devices. Returned snapshot references remain valid and immutable for the lifetime of this manager.
 	const std::vector<DeviceRef>& getDevices() override;
+
+	DeviceRef findDeviceByName( const std::string &name, bool supportsOutput, bool supportsInput ) override;
+	DeviceRef findDeviceByKey( const std::string &key ) override;
 
 	std::string getName( const DeviceRef &device ) override;
 	size_t getNumInputChannels( const DeviceRef &device ) override;
@@ -52,28 +63,94 @@ class DeviceManagerWasapi : public DeviceManager {
 	void setSampleRate( const DeviceRef &device, size_t sampleRate ) override;
 	void setFramesPerBlock( const DeviceRef &device, size_t framesPerBlock ) override;
 
+	void pollNotifications() override;
+
+	//! Returns the active IMMDevice for \a device, or nullptr if \a device is null, unknown, or not currently active.
 	std::shared_ptr<::IMMDevice> getIMMDevice( const DeviceRef &device );
+	//! Returns true if \a device is currently active and available on the system.
+	bool isDeviceActive( const DeviceRef &device );
+
+  protected:
+	void onSignalAccessed() override;
 
   private:
-	  // TODO: fix formatting
-	  struct DeviceInfo {
-		  std::string mKey;						//! mKey used by Device to get more info from manager
-		  std::string mName;						//! friendly mName
-		  enum Usage { INPUT, OUTPUT } mUsage;
-		  std::wstring			mEndpointId;		//! id used by Wasapi / MMDevice
-		  unsigned long			mState;
-		  size_t mNumChannels, mSampleRate, mFramesPerBlock;
-	  };
+	struct DeviceInfo {
+		enum Usage { INPUT, OUTPUT };
 
-	  DeviceInfo& getDeviceInfo( const DeviceRef &device );
-	  void rebuildDeviceInfoSet();
-	  void parseDevices( DeviceInfo::Usage usage );
-	  std::vector<std::wstring> parseDeviceIds( DeviceInfo::Usage usage );
+		std::string		mKey;						//! UTF-8 endpoint key used by Device
+		std::string		mName;						//! friendly device name
+		Usage			mUsage = OUTPUT;
+		std::wstring	mEndpointId;				//! wide endpoint id used by WASAPI / MMDevice
+		unsigned long	mState = 0;
+		size_t			mNumChannels = 0;
+		size_t			mSampleRate = 0;
+		size_t			mFramesPerBlock = 0;
+		size_t			mHardwareSampleRate = 0;
+		size_t			mHardwareFramesPerBlock = 0;
+		uint16_t		mHardwareBitsPerSample = 0;
+		uint16_t		mHardwareValidBitsPerSample = 0;
+		uint32_t		mHardwareChannelMask = 0;
+		bool			mHasUserSampleRate = false;
+		bool			mHasUserFramesPerBlock = false;
+		bool			mActive = false;
+	};
 
-	  std::map<DeviceRef, DeviceInfo> mDeviceInfoSet;
+	struct HardwareFormat {
+		size_t		mNumChannels = 0;
+		size_t		mSampleRate = 0;
+		size_t		mFramesPerBlock = 0;
+		uint16_t	mBitsPerSample = 0;
+		uint16_t	mValidBitsPerSample = 0;
+		uint32_t	mChannelMask = 0;
 
-	  struct Impl;
-	  std::unique_ptr<Impl> mImpl;
+		bool operator==( const HardwareFormat &rhs ) const
+		{
+			return mNumChannels == rhs.mNumChannels
+				&& mSampleRate == rhs.mSampleRate
+				&& mFramesPerBlock == rhs.mFramesPerBlock
+				&& mBitsPerSample == rhs.mBitsPerSample
+				&& mValidBitsPerSample == rhs.mValidBitsPerSample
+				&& mChannelMask == rhs.mChannelMask;
+		}
+		bool operator!=( const HardwareFormat &rhs ) const { return ! ( *this == rhs ); }
+	};
+
+	struct ScanResult {
+		bool					mSucceeded = false;
+		std::vector<DeviceInfo>	mScannedDevices;
+		std::string				mDefaultOutputKey;
+		std::string				mDefaultInputKey;
+	};
+
+	struct PendingBatch;
+	struct PendingDispatch;
+	struct DispatcherState;
+	class NotificationClient;
+	struct Impl;
+
+	using ScanFunc = std::function<ScanResult()>;
+
+	DeviceManagerWasapi( ScanFunc scanOverride, bool registerComCallback,
+		std::chrono::milliseconds debounceQuiet, std::chrono::milliseconds debounceMax );
+
+	void tryAttachToApp();
+	void ensureDevicesPopulated();
+	void commitPendingHeadlessScanIfReady();
+	void refreshDevices();
+	static void flushPendingDispatch( std::shared_ptr<DispatcherState> state, bool fromAppDispatch );
+	static ::IMMNotificationClient* createNotificationClient( const std::shared_ptr<DispatcherState> &state );
+	::IMMNotificationClient* createTestNotificationClient() const;
+	bool hasPendingDispatch() const;
+	uint64_t pendingDispatchEpoch() const;
+	bool copyDeviceInfo( const DeviceRef &device, DeviceInfo *outInfo );
+	ScanResult runScan() const;
+	ScanResult scanSystemDevices() const;
+	void mergeScanLocked( uint64_t scanEpoch, const ScanResult &scan, bool updateExistingFormats );
+	static HardwareFormat makeHardwareFormat( const DeviceInfo &info );
+
+	std::unique_ptr<Impl> mImpl;
+
+	friend struct DeviceManagerWasapiTestAccess;
 };
 
 } } } // namespace cinder::audio::msw
