@@ -1,4 +1,6 @@
 #include "cinder/app/App.h"
+#include "cinder/BSpline.h"
+#include "cinder/GeomIo.h"
 #include "cinder/PolyLine.h"
 #include "cinder/Triangulate.h"
 
@@ -236,6 +238,127 @@ TEST_CASE("Triangulator")
 		TriMeshRef meshRef = tri.createMesh();
 		REQUIRE( meshRef->getNumVertices() == 0 );
 		REQUIRE( meshRef->getNumTriangles() == 0 );
+	}
+}
+
+TEST_CASE("geom::ExtrudeSpline")
+{
+	// Closed square made of straight segments (same tangent at both endpoints of each edge)
+	Shape2d square;
+	square.moveTo( -1.0f, -1.0f );
+	square.lineTo( 1.0f, -1.0f );
+	square.lineTo( 1.0f, 1.0f );
+	square.lineTo( -1.0f, 1.0f );
+	square.close();
+
+	std::vector<vec3> splinePts = {
+		vec3( 0.0f, 0.0f, 0.0f ),
+		vec3( 0.0f, 0.0f, 5.0f ),
+		vec3( 0.0f, 1.0f, 10.0f ),
+		vec3( 0.0f, 1.0f, 15.0f )
+	};
+	BSpline3f spline( splinePts, 3, false, true );
+
+	SECTION("Straight-segment shape extrudes cleanly without OOB tangent read")
+	{
+		TriMesh mesh( geom::ExtrudeSpline( square, spline, 4 ) );
+		REQUIRE( mesh.getNumVertices() > 0 );
+		REQUIRE( mesh.getNumTriangles() > 0 );
+
+		// Every index must be in-bounds and every position/normal must be finite
+		const auto& indices = mesh.getIndices();
+		for( uint32_t idx : indices ) {
+			REQUIRE( idx < mesh.getNumVertices() );
+		}
+		const vec3* positions = mesh.getPositions<3>();
+		const auto& normals = mesh.getNormals();
+		REQUIRE( normals.size() == mesh.getNumVertices() );
+		for( size_t i = 0; i < mesh.getNumVertices(); ++i ) {
+			REQUIRE( std::isfinite( positions[i].x ) );
+			REQUIRE( std::isfinite( positions[i].y ) );
+			REQUIRE( std::isfinite( positions[i].z ) );
+			REQUIRE( std::isfinite( normals[i].x ) );
+			REQUIRE( std::isfinite( normals[i].y ) );
+			REQUIRE( std::isfinite( normals[i].z ) );
+		}
+	}
+
+	SECTION("backCap without frontCap references back-cap vertices, not extrusion vertices")
+	{
+		// Extrude (linear) with frontCap(false), backCap(true)
+		TriMesh linearMesh( geom::Extrude( square, 10.0f ).frontCap( false ).backCap( true ) );
+		REQUIRE( linearMesh.getNumVertices() > 0 );
+		REQUIRE( linearMesh.getNumTriangles() >= 2 );
+		const vec3* linearPos = linearMesh.getPositions<3>();
+		const auto& linearIdx = linearMesh.getIndices();
+		// First two triangles are the back cap, whose vertices all lie at z = -5.0f
+		for( size_t i = 0; i < 6; ++i ) {
+			REQUIRE( linearIdx[i] < linearMesh.getNumVertices() );
+			REQUIRE( linearPos[linearIdx[i]].z == Approx( -5.0f ).margin( 1e-4f ) );
+		}
+
+		// ExtrudeSpline with frontCap(false), backCap(true)
+		TriMesh splineMesh( geom::ExtrudeSpline( square, spline, 4 ).frontCap( false ).backCap( true ) );
+		REQUIRE( splineMesh.getNumVertices() > 0 );
+		REQUIRE( splineMesh.getNumTriangles() >= 2 );
+		const vec3* splinePos = splineMesh.getPositions<3>();
+		const auto& splineIdx = splineMesh.getIndices();
+		const auto& splineNorms = splineMesh.getNormals();
+		// Back cap vertices are at the start of the vertex buffer (indices < 4) with consistent back-cap normal
+		vec3 expectedBackNormal = splineNorms[0];
+		for( size_t i = 0; i < 6; ++i ) {
+			REQUIRE( splineIdx[i] < 4 );
+			REQUIRE( glm::length( splineNorms[splineIdx[i]] - expectedBackNormal ) < 1e-4f );
+			REQUIRE( std::isfinite( splinePos[splineIdx[i]].z ) );
+		}
+	}
+
+	SECTION("Changing subdivisions after construction rebuilds spline frames")
+	{
+		// Increasing subdivisions past initial count must not overrun mSplineFrames
+		TriMesh increased( geom::ExtrudeSpline( square, spline, 4 ).subdivisions( 8 ) );
+		REQUIRE( increased.getNumVertices() > 0 );
+		REQUIRE( increased.getNumTriangles() > 0 );
+		for( uint32_t idx : increased.getIndices() ) {
+			REQUIRE( idx < increased.getNumVertices() );
+		}
+
+		// Decreasing subdivisions must still span the full spline up to spline.getPosition(1.0f)
+		TriMesh decreased( geom::ExtrudeSpline( square, spline, 6 ).caps( false ).subdivisions( 2 ) );
+		REQUIRE( decreased.getNumVertices() > 0 );
+		const vec3* pos = decreased.getPositions<3>();
+		float		maxZ = pos[0].z;
+		for( size_t i = 1; i < decreased.getNumVertices(); ++i ) {
+			maxZ = std::max( maxZ, pos[i].z );
+		}
+		REQUIRE( maxZ == Approx( spline.getPosition( 1.0f ).z ).margin( 1.5f ) );
+	}
+
+	SECTION("Empty shape and empty contour produce finite geometry")
+	{
+		Shape2d emptyContourShape;
+		emptyContourShape.appendContour( Path2d() );
+
+		TriMesh linearEmpty( geom::Extrude( emptyContourShape, 10.0f ) );
+		REQUIRE( linearEmpty.getNumVertices() == 0 );
+		REQUIRE( linearEmpty.getNumTriangles() == 0 );
+
+		TriMesh splineEmpty( geom::ExtrudeSpline( emptyContourShape, spline, 4 ) );
+		REQUIRE( splineEmpty.getNumVertices() == 0 );
+		REQUIRE( splineEmpty.getNumTriangles() == 0 );
+
+		// Mixing an empty contour with a valid square contour keeps cap UVs finite
+		Shape2d mixedShape;
+		mixedShape.appendContour( Path2d() );
+		mixedShape.appendContour( square.getContour( 0 ) );
+		TriMesh splineMixed( geom::ExtrudeSpline( mixedShape, spline, 4 ) );
+		REQUIRE( splineMixed.getNumVertices() > 0 );
+		const vec3* uvs = splineMixed.getTexCoords0<3>();
+		for( size_t i = 0; i < splineMixed.getNumVertices(); ++i ) {
+			REQUIRE( std::isfinite( uvs[i].x ) );
+			REQUIRE( std::isfinite( uvs[i].y ) );
+			REQUIRE( std::isfinite( uvs[i].z ) );
+		}
 	}
 }
 
