@@ -1832,6 +1832,11 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 	glm::dvec2				  startPt( 0.0 );
 	bool					  needMoveTo = true;
 	bool					  subpathHasDrawing = false;
+	bool					  subpathHasNonzeroSegment = false;
+	bool					  subpathStartedActive = true;
+	bool					  subpathHadGap = false;
+	bool					  subpathClosed = false;
+	size_t					  subpathResultStart = 0;
 
 	size_t dashIdx = 0;
 	double dashRemaining = sanitizedPattern[0];
@@ -1908,6 +1913,8 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 			return;
 		}
 
+		subpathHasNonzeroSegment = true;
+
 		// Guard against pathological tiny dash patterns (e.g. 1e-18 where segRemaining -= dashRemaining
 		// is a floating-point no-op, or millions of sub-resolution dashes per segment).
 		// Emit the sub-resolution segment solid (standard graphics fallback) and advance dash phase.
@@ -1920,6 +1927,7 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 			emitFullElement( segEl );
 			advanceDashPhase( segLen );
 			needMoveTo = ! isActive;
+			subpathHadGap = true;
 			return;
 		}
 
@@ -1940,6 +1948,7 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 				}
 				advanceDashPhase( segRemaining );
 				needMoveTo = ! ( emittedTail && isActive );
+				subpathHadGap = true;
 				break;
 			}
 
@@ -1953,6 +1962,7 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 						result.push_back( StrokePathEl::degenerate( prevPt, elementStartTangent( remainingEl, prevPt ) ) );
 						needMoveTo = true;
 					}
+					subpathHadGap = true;
 					dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
 					dashRemaining = sanitizedPattern[dashIdx];
 					isActive = ! isActive;
@@ -1980,6 +1990,9 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 						}
 						emitFullElement( remainingEl );
 					}
+					else {
+						subpathHadGap = true;
+					}
 					if( std::isfinite( actualLen ) && actualLen < dashRemaining - 1e-12 ) {
 						dashRemaining -= actualLen;
 					}
@@ -2003,6 +2016,7 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 					}
 					splitElementLeft( remainingEl, prevPt, t, result );
 				}
+				subpathHadGap = true;
 
 				glm::dvec2 splitPt;
 				switch( remainingEl.type ) {
@@ -2053,6 +2067,9 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 					}
 					emitFullElement( remainingEl );
 				}
+				else {
+					subpathHadGap = true;
+				}
 				dashRemaining -= segRemaining;
 				if( wasActive && dashRemaining <= 0.0 ) {
 					dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
@@ -2065,29 +2082,72 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 		}
 	};
 
-	resetDashState();
+	auto beginSubpath = [&]() {
+		resetDashState();
+		needMoveTo = true;
+		subpathHasDrawing = false;
+		subpathHasNonzeroSegment = false;
+		subpathStartedActive = isActive;
+		subpathHadGap = ! isActive;
+		subpathResultStart = result.size();
+	};
+
+	beginSubpath();
 
 	for( const auto& el : path ) {
 		if( el.type == Path2d::MOVETO ) {
-			resetDashState();
 			currentPt = el.p1;
 			startPt = el.p1;
-			needMoveTo = true;
-			subpathHasDrawing = false;
+			subpathClosed = false;
+			beginSubpath();
 			continue;
 		}
 
 		if( el.type == Path2d::CLOSE ) {
+			if( subpathClosed ) {
+				continue;
+			}
 			if( currentPt != startPt || ! subpathHasDrawing ) {
 				PathEl lineEl = PathEl::lineTo( startPt );
 				dashSegment( lineEl );
 				subpathHasDrawing = true;
 			}
+			if( subpathHasNonzeroSegment && subpathStartedActive && result.size() > subpathResultStart ) {
+				if( ! subpathHadGap ) {
+					// Entire closed subpath stayed in one unbroken active dash: emit ClosePath for proper join
+					result.push_back( StrokePathEl::path( PathEl::close() ) );
+				}
+				else if( isActive && ! needMoveTo ) {
+					// Closing dash ended active at startPt: join seamlessly with first dash unless first dash is degenerate
+					size_t firstDashEnd = subpathResultStart + 1;
+					bool   firstDashHasGeometry = false;
+					while( firstDashEnd < result.size() && result[firstDashEnd].el.type != Path2d::MOVETO ) {
+						if( ! result[firstDashEnd].isDegenerate ) {
+							firstDashHasGeometry = true;
+						}
+						++firstDashEnd;
+					}
+					if( firstDashHasGeometry && firstDashEnd < result.size() ) {
+						size_t segCount = firstDashEnd - ( subpathResultStart + 1 );
+						result.reserve( result.size() + segCount );
+						for( size_t i = 0; i < segCount; ++i ) {
+							const auto& dashEl = result[subpathResultStart + 1 + i];
+							if( ! dashEl.isDegenerate ) {
+								result.push_back( dashEl );
+							}
+						}
+						result.erase( result.begin() + static_cast<std::ptrdiff_t>( subpathResultStart ),
+									  result.begin() + static_cast<std::ptrdiff_t>( firstDashEnd ) );
+					}
+				}
+			}
 			currentPt = startPt;
-			needMoveTo = true;
+			subpathClosed = true;
+			beginSubpath();
 			continue;
 		}
 
+		subpathClosed = false;
 		dashSegment( el );
 		subpathHasDrawing = true;
 		currentPt = elementEndPoint( el );

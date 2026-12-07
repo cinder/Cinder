@@ -2924,6 +2924,90 @@ TEST_CASE("calcDashed closed path")
 		REQUIRE( glm::distance( result.getContour( 3 ).getPoint( 0 ), vec2( 0.0f, 100.0f ) ) < 0.1f );
 		REQUIRE( glm::distance( result.getContour( 3 ).getCurrentPoint(), vec2( 0.0f, 50.0f ) ) < 0.1f );
 	}
+
+	SECTION("Closed path shorter than first dash stays closed with proper corner join")
+	{
+		Path2d sq;
+		sq.moveTo( 0, 0 );
+		sq.lineTo( 4, 0 );
+		sq.lineTo( 4, 4 );
+		sq.lineTo( 0, 4 );
+		sq.close();
+
+		Shape2d dashed = sq.calcDashed( 0.0f, { 20.0f, 5.0f } );
+		REQUIRE( dashed.getNumContours() == 1 );
+		REQUIRE( dashed.getContour( 0 ).isClosed() );
+
+		StrokeStyle style( 2.0f );
+		style.join( Join::Miter ).caps( Cap::Butt ).dashes( 0.0f, { 20.0f, 5.0f } );
+		Shape2d stroked = sq.calcStroke( style );
+		REQUIRE( ! stroked.empty() );
+		// Miter join at (0, 0) fills the outer corner (-0.9, -0.9); butt caps would leave a missing wedge
+		REQUIRE( stroked.contains( vec2( -0.9f, -0.9f ) ) );
+
+		// Redundant second close() must not emit an extra zero-length dot at the seam
+		sq.close();
+		Shape2d doubleClosedDashed = sq.calcDashed( 0.0f, { 20.0f, 5.0f } );
+		REQUIRE( doubleClosedDashed.getNumContours() == 1 );
+		StrokeStyle roundStyle( 2.0f );
+		roundStyle.caps( Cap::Round ).dashes( 0.0f, { 20.0f, 5.0f } );
+		Shape2d doubleClosedStroked = sq.calcStroke( roundStyle );
+		// Closed square stroke has 2 contours (outer + inner), not 3 with an extra seam dot
+		REQUIRE( doubleClosedStroked.getNumContours() == 2 );
+	}
+
+	SECTION("Closed path joins active closing dash seamlessly with first dash (kurbo)")
+	{
+		// 4x4 square (perimeter 16) with {5, 1}:
+		// [0,5] ON, [5,6] OFF, [6,11] ON, [11,12] OFF, [12,16] ON -> merges [12,16] + [0,5] across (0,0)
+		Path2d sq;
+		sq.moveTo( 0, 0 );
+		sq.lineTo( 4, 0 );
+		sq.lineTo( 4, 4 );
+		sq.lineTo( 0, 4 );
+		sq.close();
+
+		Shape2d dashed = sq.calcDashed( 0.0f, { 5.0f, 1.0f } );
+		REQUIRE( dashed.getNumContours() == 2 );
+
+		// First contour: (4,2) -> (4,4) -> (1,4), length 5
+		REQUIRE( dashed.getContour( 0 ).calcLength() == Approx( 5.0f ).margin( 1e-2f ) );
+		REQUIRE( glm::distance( dashed.getContour( 0 ).getPoint( 0 ), vec2( 4.0f, 2.0f ) ) < 1e-2f );
+		REQUIRE( glm::distance( dashed.getContour( 0 ).getCurrentPoint(), vec2( 1.0f, 4.0f ) ) < 1e-2f );
+
+		// Second (seam-joined) contour: (0,4) -> (0,0) -> (4,0) -> (4,1), length 9
+		REQUIRE( dashed.getContour( 1 ).calcLength() == Approx( 9.0f ).margin( 1e-2f ) );
+		REQUIRE( glm::distance( dashed.getContour( 1 ).getPoint( 0 ), vec2( 0.0f, 4.0f ) ) < 1e-2f );
+		REQUIRE( glm::distance( dashed.getContour( 1 ).getCurrentPoint(), vec2( 4.0f, 1.0f ) ) < 1e-2f );
+
+		// Stroking with Miter + Butt must produce a continuous miter join at (0, 0)
+		StrokeStyle style( 2.0f );
+		style.join( Join::Miter ).caps( Cap::Butt ).dashes( 0.0f, { 5.0f, 1.0f } );
+		Shape2d stroked = sq.calcStroke( style );
+		REQUIRE( stroked.getNumContours() == 2 );
+		REQUIRE( stroked.contains( vec2( -0.9f, -0.9f ) ) );
+	}
+
+	SECTION("Zero-length first dash at closed seam keeps its caps without merging")
+	{
+		// kurbo::zero_length_first_dash_at_closed_seam: M 0 0 H 10 V 10 H 0 Z with {0, 30, 20, 5}
+		Path2d sq;
+		sq.moveTo( 0, 0 );
+		sq.lineTo( 10, 0 );
+		sq.lineTo( 10, 10 );
+		sq.lineTo( 0, 10 );
+		sq.close();
+
+		Shape2d dashed = sq.calcDashed( 0.0f, { 0.0f, 30.0f, 20.0f, 5.0f } );
+		REQUIRE( dashed.getNumContours() == 2 );
+
+		StrokeStyle style( 4.0f );
+		style.startCap( Cap::Round ).endCap( Cap::Butt ).dashes( 0.0f, { 0.0f, 30.0f, 20.0f, 5.0f } );
+		Shape2d stroked = sq.calcStroke( style );
+		REQUIRE( stroked.getNumContours() == 2 );
+		// The dot's round start cap covers (-1, -1); the closing dash's butt end cap does not
+		REQUIRE( stroked.contains( vec2( -1.0f, -1.0f ) ) );
+	}
 }
 
 // =============================================================================
