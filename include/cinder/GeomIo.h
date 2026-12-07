@@ -823,7 +823,7 @@ class CI_API ExtrudeSpline : public Source {
 	//! Enables or disables back cap. Enabled by default.
 	ExtrudeSpline&		backCap( bool cap ) { mBackCap = cap; return *this; }
 	//! Sets the number of subdivisions along the axis of extrusion
-	ExtrudeSpline&		subdivisions( int sub ) { mSubdivisions = std::max<int>( 1, sub ); updatePathSubdivision(); return *this; }
+	ExtrudeSpline&		subdivisions( int sub ) { mSubdivisions = std::max<int>( 1, sub ); updateSplineFrames(); return *this; }
 	//! Sets the function used to calculate the width of the Shape2d at each subdivision
 	ExtrudeSpline&		thickness( const std::function<float(float)> &fn ) { mThicknessFn = fn; return *this; }
 
@@ -836,9 +836,11 @@ class CI_API ExtrudeSpline : public Source {
 	ExtrudeSpline*	clone() const override { return new ExtrudeSpline( *this ); }
 	
   protected:
+	void updateSplineFrames();
 	void updatePathSubdivision();
 	void calculate( std::vector<vec3> *positions, std::vector<vec3> *normals, std::vector<vec3> *texCoords, std::vector<uint32_t> *indices ) const;
 	
+	std::shared_ptr<const ci::BSpline<3,float>>	mSpline;
 	std::vector<Path2d>				mPaths;
 	std::vector<mat4>				mSplineFrames;
 	std::vector<float>				mSplineTimes;

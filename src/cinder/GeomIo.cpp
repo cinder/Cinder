@@ -3291,12 +3291,15 @@ void Extrude::updatePathSubdivision()
 {
 	mPathSubdivisionPositions.clear();
 	mPathSubdivisionTangents.clear();
+	mCapBounds = Rectf( 0, 0, 0, 0 );
 
 	// necessary for texcoord calculation
 	bool capBoundsEmpty = true;
 
 	// iterate all the paths of the shape and subdivide, calculating both positions and tangents
 	for( const auto &path : mPaths ) {
+		if( path.empty() )
+			continue;
 		if( capBoundsEmpty ) {
 			mCapBounds = path.calcPreciseBoundingBox();
 			capBoundsEmpty = false;
@@ -3307,8 +3310,11 @@ void Extrude::updatePathSubdivision()
 		mPathSubdivisionTangents.emplace_back( vector<vec2>() );
 		path.subdivide( &mPathSubdivisionPositions.back(), &mPathSubdivisionTangents.back(), mApproximationScale );
 		// normalize the tangents
-		for( auto &tan : mPathSubdivisionTangents.back() )
-			tan = normalize( tan );
+		for( auto &tan : mPathSubdivisionTangents.back() ) {
+			float len2 = glm::length2( tan );
+			if( len2 > 0.0f )
+				tan /= std::sqrt( len2 );
+		}
 	}
 
 	// Each of the subdivided paths' positions constitute a new contour on our triangulation
@@ -3324,13 +3330,15 @@ void Extrude::calculate( vector<vec3> *positions, vector<vec3> *normals, vector<
 	// CAPS VERTICES
 	uint32_t numCapVertices = (uint32_t)mCap->getNumVertices();
 	const vec2* capPositions = mCap->getPositions<2>();
+	float invCapWidth = ( mCapBounds.getWidth() > 0.0f ) ? ( 1.0f / mCapBounds.getWidth() ) : 0.0f;
+	float invCapHeight = ( mCapBounds.getHeight() > 0.0f ) ? ( 1.0f / mCapBounds.getHeight() ) : 0.0f;
 	// front cap
 	if( mFrontCap )
 		for( size_t v = 0; v < numCapVertices; ++v ) {
 			positions->emplace_back( vec3( capPositions[v], mDistance * 0.5f ) );
 			normals->emplace_back( vec3( 0, 0, 1 ) );
-			texCoords->emplace_back( vec3( ( positions->back().x - mCapBounds.x1 ) / mCapBounds.getWidth(),
-											1.0f - ( positions->back().y - mCapBounds.y1 ) / mCapBounds.getHeight(),
+			texCoords->emplace_back( vec3( ( positions->back().x - mCapBounds.x1 ) * invCapWidth,
+											1.0f - ( positions->back().y - mCapBounds.y1 ) * invCapHeight,
 											0 ) );
 		}
 	// back cap
@@ -3338,8 +3346,8 @@ void Extrude::calculate( vector<vec3> *positions, vector<vec3> *normals, vector<
 		for( size_t v = 0; v < numCapVertices; ++v ) {
 			positions->emplace_back( vec3( capPositions[v], -mDistance * 0.5f ) );
 			normals->emplace_back( vec3( 0, 0, -1 ) );
-			texCoords->emplace_back( vec3( ( positions->back().x - mCapBounds.x1 ) / mCapBounds.getWidth(),
-											1.0f - ( positions->back().y - mCapBounds.y1 ) / mCapBounds.getHeight(),
+			texCoords->emplace_back( vec3( ( positions->back().x - mCapBounds.x1 ) * invCapWidth,
+											1.0f - ( positions->back().y - mCapBounds.y1 ) * invCapHeight,
 											1 ) );
 		}
 
@@ -3351,10 +3359,11 @@ void Extrude::calculate( vector<vec3> *positions, vector<vec3> *normals, vector<
 			indices->push_back( capIndices[i] );
 	// back cap
 	if( mBackCap ) {
+		uint32_t backCapOffset = mFrontCap ? numCapVertices : 0;
 		for( size_t i = 0; i < capIndices.size(); i += 3 ) { // we need to reverse the winding order for the back cap
-			indices->push_back( capIndices[i+2] + numCapVertices );
-			indices->push_back( capIndices[i+1] + numCapVertices );
-			indices->push_back( capIndices[i+0] + numCapVertices );
+			indices->push_back( capIndices[i+2] + backCapOffset );
+			indices->push_back( capIndices[i+1] + backCapOffset );
+			indices->push_back( capIndices[i+0] + backCapOffset );
 		}
 	}
 	
@@ -3459,11 +3468,24 @@ void Extrude::loadInto( Target *target, const AttribSet &requestedAttribs ) cons
 ///////////////////////////////////////////////////////////////////////////////////////
 // Extrude
 ExtrudeSpline::ExtrudeSpline( const Shape2d &shape, const ci::BSpline<3,float> &spline, int splineSubdivisions, float approximationScale )
-	: mApproximationScale( approximationScale ), mFrontCap( true ), mBackCap( true ), mSubdivisions( splineSubdivisions ), mThicknessFn( []( float ) { return 1.0f; } )
+	: mSpline( make_shared<ci::BSpline<3,float>>( spline ) ), mApproximationScale( approximationScale ), mFrontCap( true ), mBackCap( true ), mSubdivisions( std::max<int>( 1, splineSubdivisions ) ), mThicknessFn( []( float ) { return 1.0f; } )
 {
 	for( const auto &contour : shape.getContours() )
 		mPaths.push_back( contour );
 	
+	updateSplineFrames();
+	updatePathSubdivision();
+}
+
+void ExtrudeSpline::updateSplineFrames()
+{
+	mSplineFrames.clear();
+	mSplineTimes.clear();
+
+	// Evaluate on a local copy so shared mSpline stays immutable across ExtrudeSpline clones
+	// (BSpline::getPosition/getDerivative mutate internal basis scratch buffers).
+	ci::BSpline<3,float> spline( *mSpline );
+
 	const vec3 firstFrameEps = vec3( 0.0000001f );
 	mSplineLength = spline.getLength( 0, 1 );
 	vec3 prevPos = spline.getPosition( 0 );
@@ -3473,22 +3495,30 @@ ExtrudeSpline::ExtrudeSpline( const Shape2d &shape, const ci::BSpline<3,float> &
 	for( int sub = 1; sub <= mSubdivisions; ++sub ) {
 		const float t = spline.getTime( sub / (float)mSubdivisions * mSplineLength );
 		const vec3 curPos = spline.getPosition( t );
-		const vec3 curTangent = normalize( spline.getDerivative( t ) );
+		vec3 curTangent = spline.getDerivative( t );
+		float len2 = glm::length2( curTangent );
+		if( len2 > 0.0f )
+			curTangent /= std::sqrt( len2 );
 		mSplineFrames.emplace_back( nextFrame( mSplineFrames.back(), prevPos, curPos, prevTangent, curTangent ) );
 		mSplineTimes.push_back( t );
 		prevPos = curPos;
 		prevTangent = curTangent;
 	}
-	
-	updatePathSubdivision();
 }
 
 void ExtrudeSpline::updatePathSubdivision()
 {
+	mPathSubdivisionPositions.clear();
+	mPathSubdivisionTangents.clear();
+	mPathSubdivisionLengths.clear();
+	mCapBounds = Rectf( 0, 0, 0, 0 );
+
 	bool capBoundsEmpty = true;
 	
 	// iterate all the paths of the shape and subdivide, calculating both positions and tangents
 	for( const auto &path : mPaths ) {
+		if( path.empty() )
+			continue;
 		if( capBoundsEmpty ) {
 			mCapBounds = path.calcPreciseBoundingBox();
 			capBoundsEmpty = false;
@@ -3499,18 +3529,38 @@ void ExtrudeSpline::updatePathSubdivision()
 		mPathSubdivisionTangents.emplace_back( vector<vec2>() );
 		path.subdivide( &mPathSubdivisionPositions.back(), &mPathSubdivisionTangents.back(), mApproximationScale );
 		
-		// Path2d::subdivide might returns duplicates
-		mPathSubdivisionPositions.back().erase( std::unique( mPathSubdivisionPositions.back().begin(), mPathSubdivisionPositions.back().end() ), mPathSubdivisionPositions.back().end() );	
-		mPathSubdivisionTangents.back().erase( std::unique( mPathSubdivisionTangents.back().begin(), mPathSubdivisionTangents.back().end() ), mPathSubdivisionTangents.back().end() );	
+		// normalize the tangents before lockstep deduplication so smooth joins with identical
+		// directions and differing speeds collapse cleanly
+		auto &positions = mPathSubdivisionPositions.back();
+		auto &tangents = mPathSubdivisionTangents.back();
+		for( auto& tan : tangents ) {
+			float len2 = glm::length2( tan );
+			if( len2 > 0.0f )
+				tan /= std::sqrt( len2 );
+		}
 
-		// normalize the tangents
-		for( auto& tan : mPathSubdivisionTangents.back() )
-			tan = normalize( tan );
+		// Path2d::subdivide may emit consecutive duplicate (position, tangent) pairs;
+		// deduplicate both vectors in lockstep so positions and tangents stay 1:1.
+		size_t count = std::min( positions.size(), tangents.size() );
+		if( count > 0 ) {
+			size_t writeIdx = 1;
+			for( size_t i = 1; i < count; ++i ) {
+				bool samePos = ( positions[i] == positions[writeIdx - 1] );
+				bool sameTan = ( glm::distance2( tangents[i], tangents[writeIdx - 1] ) <= 1e-6f );
+				if( ! samePos || ! sameTan ) {
+					positions[writeIdx] = positions[i];
+					tangents[writeIdx] = tangents[i];
+					++writeIdx;
+				}
+			}
+			positions.resize( writeIdx );
+			tangents.resize( writeIdx );
+		}
 
 		// calculate path length
 		float pathLength = 0.0f;
-		for( size_t i = 1; i < mPathSubdivisionPositions.back().size(); ++i ) {
-			pathLength += glm::length( mPathSubdivisionPositions.back()[i-1] - mPathSubdivisionPositions.back()[i] );
+		for( size_t i = 1; i < positions.size(); ++i ) {
+			pathLength += glm::length( positions[i-1] - positions[i] );
 		}
 		mPathSubdivisionLengths.emplace_back( pathLength );
 	}
@@ -3529,14 +3579,16 @@ void ExtrudeSpline::calculate( vector<vec3> *positions, vector<vec3> *normals, v
 	
 	// CAP VERTICES
 	const vec2* capPositions = mCap->getPositions<2>();
+	float invCapWidth = ( mCapBounds.getWidth() > 0.0f ) ? ( 1.0f / mCapBounds.getWidth() ) : 0.0f;
+	float invCapHeight = ( mCapBounds.getHeight() > 0.0f ) ? ( 1.0f / mCapBounds.getHeight() ) : 0.0f;
 	// front cap
 	if( mFrontCap ) {
 		const vec3 frontNormal = vec3( mSplineFrames.front() * vec4( 0, 0, -1, 0 ) );
 		for( size_t v = 0; v < mCap->getNumVertices(); ++v ) {
 			positions->emplace_back( mSplineFrames.front() * vec4( capPositions[v] * mThicknessFn( 0.0f ), 0, 1 ) );
 			normals->emplace_back( frontNormal );
-			texCoords->emplace_back( vec3( ( capPositions[v].x - mCapBounds.x1 ) / mCapBounds.getWidth(),
-											1.0f - ( capPositions[v].y - mCapBounds.y1 ) / mCapBounds.getHeight(),
+			texCoords->emplace_back( vec3( ( capPositions[v].x - mCapBounds.x1 ) * invCapWidth,
+											1.0f - ( capPositions[v].y - mCapBounds.y1 ) * invCapHeight,
 											0 ) ); // the uv z-component allows to differentiate caps and extrusion
 		}
 	}
@@ -3546,8 +3598,8 @@ void ExtrudeSpline::calculate( vector<vec3> *positions, vector<vec3> *normals, v
 		for( size_t v = 0; v < mCap->getNumVertices(); ++v ) {
 			positions->emplace_back( mSplineFrames.back() * vec4( capPositions[v] * mThicknessFn( 1.0f ), 0, 1 ) );
 			normals->emplace_back( backNormal );
-			texCoords->emplace_back( vec3( ( capPositions[v].x - mCapBounds.x1 ) / mCapBounds.getWidth(),
-											1.0f - ( capPositions[v].y - mCapBounds.y1 ) / mCapBounds.getHeight(),
+			texCoords->emplace_back( vec3( ( capPositions[v].x - mCapBounds.x1 ) * invCapWidth,
+											1.0f - ( capPositions[v].y - mCapBounds.y1 ) * invCapHeight,
 											0 ) ); // the uv z-component allows to differentiate caps and extrusion
 		}
 	}
@@ -3560,15 +3612,17 @@ void ExtrudeSpline::calculate( vector<vec3> *positions, vector<vec3> *normals, v
 			indices->push_back( capIndices[i] );
 	// back cap
 	if( mBackCap ) {
+		uint32_t backCapOffset = mFrontCap ? (uint32_t)capNumVertices : 0;
 		for( size_t i = 0; i < capIndices.size(); i += 3 ) { // we need to reverse the winding order for the back cap
-			indices->push_back( capIndices[i+2] + (uint32_t)capNumVertices );
-			indices->push_back( capIndices[i+1] + (uint32_t)capNumVertices );
-			indices->push_back( capIndices[i+0] + (uint32_t)capNumVertices );
+			indices->push_back( capIndices[i+2] + backCapOffset );
+			indices->push_back( capIndices[i+1] + backCapOffset );
+			indices->push_back( capIndices[i+0] + backCapOffset );
 		}
 	}
 
 	// EXTRUSION
 	for( size_t p = 0; p < mPathSubdivisionPositions.size(); ++p ) {
+		float invPathLength = ( mPathSubdivisionLengths[p] > 0.0f ) ? ( 1.0f / mPathSubdivisionLengths[p] ) : 0.0f;
 		for( int sub = 0; sub <= mSubdivisions; ++sub ) {
 			const mat4 &transform = mSplineFrames[sub] * glm::scale( vec3( mThicknessFn( static_cast<float>( sub ) / static_cast<float>( mSubdivisions ) ) ) );
 			const auto &pathPositions = mPathSubdivisionPositions[p];
@@ -3579,7 +3633,7 @@ void ExtrudeSpline::calculate( vector<vec3> *positions, vector<vec3> *normals, v
 				positions->emplace_back( vec3( transform * vec4( pathPositions[v], 0, 1 ) ) );
 				normals->emplace_back( transform * vec4( vec2( pathTangents[v].y, -pathTangents[v].x ), 0, 0 ) );
 				texCoords->emplace_back( (float) v / (float) ( pathPositions.size() ),
-										mSplineTimes[sub] * mSplineLength / mPathSubdivisionLengths[p],
+										mSplineTimes[sub] * mSplineLength * invPathLength,
 										1 ); // the uv z-component allows to differentiate caps and extrusion
 			}
 			// add the indices
