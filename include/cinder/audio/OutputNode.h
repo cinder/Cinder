@@ -90,7 +90,9 @@ class CI_API OutputDeviceNode : public OutputNode {
 	virtual void deviceParamsDidChange();
 
 	DeviceRef					mDevice;
-	bool						mWasEnabledBeforeParamsChange;
+	bool						mWasEnabledBeforeParamsChange = false;
+	bool						mHandledParamsWillChange = false;
+	uint64_t					mParamsChangeOutputGen = 0;
 	signals::ScopedConnection	mWillChangeConn, mDidChangeConn, mInterruptionBeganConn, mInterruptionEndedConn;
 };
 

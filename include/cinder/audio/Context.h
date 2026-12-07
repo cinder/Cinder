@@ -166,8 +166,8 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	void	uninitRecursive( const NodeRef &node, std::set<NodeRef> &traversedNodes  );
 	void	processAutoPulledNodes();
 	void	preProcessScheduledEvents();
-	void	postProcessScheduledEvents();
-	void	incrementFrameCount();
+	void	postProcessScheduledEvents( size_t framesPerBlock );
+	bool	isActiveOutput( const OutputNode *output ) const;
 	void	drainPendingDisable();
 
 	static void registerClearStatics();
@@ -176,6 +176,7 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	std::atomic<uint64_t>		mPendingDisableEpoch{ 0 };
 	std::atomic<bool>			mEnabling{ false };
 	std::atomic<uint64_t>		mEnableEpoch{ 0 };
+	std::atomic<uint64_t>		mOutputGeneration{ 0 };
 	std::atomic<uint64_t>		mNumProcessedFrames;
 	OutputNodeRef				mOutput;
 	std::weak_ptr<OutputNode>	mEnabledOutput;
@@ -186,8 +187,13 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	// other nodes that don't have any outputs and need to be explicitly pulled
 	std::set<NodeRef>		mAutoPulledNodes;
 	std::vector<Node *>		mAutoPullCache;
-	bool					mAutoPullRequired, mAutoPullCacheDirty;
+	std::vector<NodeRef>	mAutoPullTraversal;
+	bool					mAutoPullRequired, mAutoPullCacheDirty, mAutoPullTraversing;
+	std::atomic<bool>		mAutoPullNeedsReinit{ false };
 	BufferDynamic			mAutoPullBuffer;
+
+	friend class Node;
+	friend class OutputDeviceNode;
 
 	mutable std::mutex				mMutex;
 	mutable std::recursive_mutex	mEnableMutex;

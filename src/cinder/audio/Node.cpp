@@ -25,6 +25,7 @@
 #include "cinder/audio/Node.h"
 #include "cinder/audio/DelayNode.h"
 #include "cinder/audio/Context.h"
+#include "cinder/audio/OutputNode.h"
 #include "cinder/audio/dsp/Dsp.h"
 #include "cinder/audio/dsp/Converter.h"
 #include "cinder/CinderAssert.h"
@@ -110,10 +111,20 @@ void Node::disconnectAllInputs()
 {
 	NodeRef thisRef = shared_from_this();
 
-	for( auto &input : mInputs )
+	set<NodeRef> inputs;
+	if( auto ctx = getContext() ) {
+		unique_lock<mutex> lock( ctx->getMutex(), std::defer_lock );
+		if( ! ctx->isAudioThread() )
+			lock.lock();
+		inputs.swap( mInputs );
+	}
+	else {
+		inputs.swap( mInputs );
+	}
+
+	for( auto &input : inputs )
 		input->disconnectOutput( thisRef );
 
-	mInputs.clear();
 	notifyConnectionsDidChange();
 }
 
@@ -175,6 +186,11 @@ vector<NodeRef> Node::getOutputs() const
 
 void Node::enable()
 {
+	if( auto ctx = getContext() ) {
+		if( ctx->mAutoPullNeedsReinit.load() && ! ctx->isAudioThread() && ( ctx->mOutput ? ( this == ctx->mOutput.get() ) : ( dynamic_cast<OutputNode *>( this ) != nullptr ) ) )
+			ctx->initializeAllNodes();
+	}
+
 	if( ! mInitialized )
 		initializeImpl();
 
@@ -571,22 +587,37 @@ void NodeAutoPullable::disconnectAllOutputs()
 	Node::disconnectAllOutputs();
 
 	// no need to query getOutputs() as we know it is empty now, so just remove from auto pull list if needed
-	if( mIsPulledByContext ) {
+	if( auto ctx = getContext() ) {
+		unique_lock<mutex> lock( ctx->getMutex(), std::defer_lock );
+		if( ! ctx->isAudioThread() )
+			lock.lock();
+		if( mIsPulledByContext ) {
+			mIsPulledByContext = false;
+			ctx->removeAutoPulledNode( shared_from_this() );
+		}
+	}
+	else {
 		mIsPulledByContext = false;
-		getContext()->removeAutoPulledNode( shared_from_this() );
 	}
 }
 
 void NodeAutoPullable::updatePullMethod()
 {
+	auto ctx = getContext();
+	if( ! ctx )
+		return;
+
+	unique_lock<mutex> lock( ctx->getMutex(), std::defer_lock );
+	if( ! ctx->isAudioThread() )
+		lock.lock();
 	bool hasOutputs = ! getOutputs().empty();
 	if( ! hasOutputs && ! mIsPulledByContext ) {
 		mIsPulledByContext = true;
-		getContext()->addAutoPulledNode( shared_from_this() );
+		ctx->addAutoPulledNode( shared_from_this() );
 	}
 	else if( hasOutputs && mIsPulledByContext ) {
 		mIsPulledByContext = false;
-		getContext()->removeAutoPulledNode( shared_from_this() );
+		ctx->removeAutoPulledNode( shared_from_this() );
 	}
 }
 
