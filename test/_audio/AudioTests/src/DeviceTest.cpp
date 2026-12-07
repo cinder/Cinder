@@ -19,11 +19,13 @@
 
 #if defined( CINDER_MSW )
 	#include "cinder/audio/msw/ContextWasapi.h"
+	#include "cinder/audio/msw/DeviceManagerWasapi.h"
 	#include <Windows.h>
 #endif
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
 
@@ -77,6 +79,33 @@ DeviceTest::DeviceTest()
 
 	auto ctx = audio::master();
 
+	if( auto *devMgr = audio::Context::deviceManager() ) {
+#if defined( CINDER_MSW )
+		mSysDefaultOutput = devMgr->getDefaultOutput();
+		mSysDefaultInput = devMgr->getDefaultInput();
+#endif
+		mDevicesChangedConn = devMgr->getSignalDevicesChanged().connect( [this]() {
+			const auto &devs = audio::Device::getDevices();
+#if defined( CINDER_MSW )
+			mSysDefaultOutput = audio::Device::getDefaultOutput();
+			mSysDefaultInput = audio::Device::getDefaultInput();
+#endif
+			logDeviceEvent( "DevicesChanged (" + to_string( devs.size() ) + " active)" );
+		} );
+		mDefaultOutputChangedConn = devMgr->getSignalDefaultOutputChanged().connect( [this]( const audio::DeviceRef &dev ) {
+#if defined( CINDER_MSW )
+			mSysDefaultOutput = dev;
+#endif
+			logDeviceEvent( "DefaultOutputChanged -> " + ( dev ? dev->getName() : string( "(none)" ) ) );
+		} );
+		mDefaultInputChangedConn = devMgr->getSignalDefaultInputChanged().connect( [this]( const audio::DeviceRef &dev ) {
+#if defined( CINDER_MSW )
+			mSysDefaultInput = dev;
+#endif
+			logDeviceEvent( "DefaultInputChanged -> " + ( dev ? dev->getName() : string( "(none)" ) ) );
+		} );
+	}
+
 	mMonitor = ctx->makeNode( new audio::MonitorNode( audio::MonitorNode::Format().windowSize( 480 ) ) );
 	mGain = ctx->makeNode( new audio::GainNode() );
 	//mGain = ctx->makeNode( new audio::GainNode( audio::Node::Format().channels( 1 ) ) ); // force mix down to mono
@@ -128,13 +157,21 @@ void DeviceTest::setOutputDevice( const audio::DeviceRef &device, size_t numChan
 
 	mOutputDeviceNode = ctx->createOutputDeviceNode( dev, format );
 
+	mParamsWillChangeConn = mOutputDeviceNode->getDevice()->getSignalParamsWillChange().connect( -1,
+							[this] {
+								if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
+									auto d = mOutputDeviceNode->getDevice();
+									logDeviceEvent( "ParamsWillChange: " + d->getName() + " (" + to_string( d->getSampleRate() ) + " Hz, " + to_string( d->getFramesPerBlock() ) + " fpb)" );
+								}
+							} );
 	mParamsDidChangeConn = mOutputDeviceNode->getDevice()->getSignalParamsDidChange().connect( -1,
 							[this] {
 								CI_LOG_I( "OutputDeviceNode params changed:" );
-								if( mOutputDeviceNode && mOutputDeviceNode->getDevice() )
-									printDeviceDetails( mOutputDeviceNode->getDevice() );
-								//updateUIParams();
-								//PRINT_GRAPH( audio::master() );
+								if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
+									auto d = mOutputDeviceNode->getDevice();
+									printDeviceDetails( d );
+									logDeviceEvent( "ParamsDidChange:  " + d->getName() + " (" + to_string( d->getSampleRate() ) + " Hz, " + to_string( d->getFramesPerBlock() ) + " fpb)" );
+								}
 							} );
 
 
@@ -916,6 +953,16 @@ void DeviceTest::finishLoopbackCheck()
 	CI_LOG_I( mStatusMessage );
 }
 
+void DeviceTest::logDeviceEvent( const string &event )
+{
+	stringstream ss;
+	ss << "[" << fixed << setprecision( 1 ) << app::getElapsedSeconds() << "s] " << event;
+	mEventLog.push_back( ss.str() );
+	while( mEventLog.size() > 16 )
+		mEventLog.pop_front();
+	CI_LOG_I( "[DeviceEvent] " << event );
+}
+
 // -----------------------------------------------------------------------
 // UI
 // -----------------------------------------------------------------------
@@ -923,13 +970,21 @@ void DeviceTest::finishLoopbackCheck()
 void DeviceTest::updateUI()
 {
 	auto ctx = audio::master();
+#if defined( CINDER_MSW )
+	auto *wasapiMgr = dynamic_cast<audio::msw::DeviceManagerWasapi *>( audio::Context::deviceManager() );
+#endif
 
 	if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
 		auto dev = mOutputDeviceNode->getDevice();
-		im::Text( "Output: %s (%zuch, %zu Hz, %zu fpb, %s)",
+		const char *activeTag = "";
+#if defined( CINDER_MSW )
+		if( wasapiMgr )
+			activeTag = wasapiMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
+#endif
+		im::Text( "Output: %s (%zuch, %zu Hz, %zu fpb, %s%s)",
 			dev->getName().c_str(), mOutputDeviceNode->getNumChannels(),
 			dev->getSampleRate(), dev->getFramesPerBlock(),
-			mOutputDeviceNode->isEnabled() ? "enabled" : "disabled" );
+			mOutputDeviceNode->isEnabled() ? "enabled" : "disabled", activeTag );
 	}
 	else {
 		im::Text( "Output: (none)" );
@@ -937,15 +992,25 @@ void DeviceTest::updateUI()
 
 	if( mInputDeviceNode && mInputDeviceNode->getDevice() ) {
 		auto dev = mInputDeviceNode->getDevice();
-		im::Text( "Input:  %s (%zuch, %zu Hz, %s, xruns: %llu/%llu)",
+		const char *activeTag = "";
+#if defined( CINDER_MSW )
+		if( wasapiMgr )
+			activeTag = wasapiMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
+#endif
+		im::Text( "Input:  %s (%zuch, %zu Hz, %s%s, xruns: %llu/%llu)",
 			dev->getName().c_str(), mInputDeviceNode->getNumChannels(),
 			dev->getSampleRate(),
-			mInputDeviceNode->isEnabled() ? "enabled" : "disabled",
+			mInputDeviceNode->isEnabled() ? "enabled" : "disabled", activeTag,
 			(unsigned long long)mUnderrunCount, (unsigned long long)mOverrunCount );
 	}
 	else {
 		im::Text( "Input:  (none)" );
 	}
+
+#if defined( CINDER_MSW )
+	im::Text( "Sys Default Out: %s", mSysDefaultOutput ? mSysDefaultOutput->getName().c_str() : "(none)" );
+	im::Text( "Sys Default In:  %s", mSysDefaultInput ? mSysDefaultInput->getName().c_str() : "(none)" );
+#endif
 
 	if( ! mStatusMessage.empty() ) {
 		im::TextWrapped( "Status: %s", mStatusMessage.c_str() );
@@ -1036,7 +1101,12 @@ void DeviceTest::updateUI()
 	int currentInputIndex = -1;
 	vector<string> inputNames;
 	for( int i = 0; i < (int)inputDevices.size(); i++ ) {
-		inputNames.push_back( inputDevices[i]->getName() );
+		string label = inputDevices[i]->getName();
+#if defined( CINDER_MSW )
+		if( mSysDefaultInput && mSysDefaultInput->getKey() == inputDevices[i]->getKey() )
+			label += " [default]";
+#endif
+		inputNames.push_back( label );
 		if( mInputDeviceNode && mInputDeviceNode->getDevice() && mInputDeviceNode->getDevice()->getKey() == inputDevices[i]->getKey() ) {
 			currentInputIndex = i;
 		}
@@ -1059,7 +1129,12 @@ void DeviceTest::updateUI()
 	int currentOutputIndex = -1;
 	vector<string> outputNames;
 	for( int i = 0; i < (int)outputDevices.size(); i++ ) {
-		outputNames.push_back( outputDevices[i]->getName() );
+		string label = outputDevices[i]->getName();
+#if defined( CINDER_MSW )
+		if( mSysDefaultOutput && mSysDefaultOutput->getKey() == outputDevices[i]->getKey() )
+			label += " [default]";
+#endif
+		outputNames.push_back( label );
 		if( mOutputDeviceNode && mOutputDeviceNode->getDevice() && mOutputDeviceNode->getDevice()->getKey() == outputDevices[i]->getKey() ) {
 			currentOutputIndex = i;
 		}
@@ -1084,6 +1159,21 @@ void DeviceTest::updateUI()
 	im::Separator();
 	if( im::ListBox( "sub-tests", &mCurrentSubTest, mSubTests, (int)mSubTests.size() ) ) {
 		setupSubTest( mSubTests[mCurrentSubTest] );
+	}
+
+	im::Separator();
+	im::Text( "Device Events (%zu):", mEventLog.size() );
+	im::SameLine();
+	if( im::SmallButton( "Clear" ) ) {
+		mEventLog.clear();
+	}
+	if( mEventLog.empty() ) {
+		im::TextDisabled( "(no hot-plug / format events yet)" );
+	}
+	else {
+		for( const auto &entry : mEventLog ) {
+			im::TextWrapped( "%s", entry.c_str() );
+		}
 	}
 }
 

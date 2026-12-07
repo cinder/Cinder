@@ -12,6 +12,7 @@
 #include "cinder/audio/SampleRecorderNode.h"
 
 #include <atomic>
+#include <deque>
 #include <string>
 
 class DeviceTest : public AudioTest {
@@ -46,6 +47,7 @@ class DeviceTest : public AudioTest {
 	void triggerRenderException();
 	void startLoopbackCheck();
 	void finishLoopbackCheck();
+	void logDeviceEvent( const std::string &event );
 
 	ci::audio::InputDeviceNodeRef		mInputDeviceNode;
 	ci::audio::OutputDeviceNodeRef		mOutputDeviceNode;
@@ -55,7 +57,6 @@ class DeviceTest : public AudioTest {
 	ci::audio::GainNodeRef				mGain;
 	ci::audio::GenNodeRef				mGen;
 	ci::audio::NodeRef					mThrowingNode;
-	ci::signals::ScopedConnection		mParamsDidChangeConn;
 
 	int mSendChannel = 2;
 	uint64_t mUnderrunCount = 0;
@@ -63,8 +64,19 @@ class DeviceTest : public AudioTest {
 	bool mLoopbackCheckActive = false;
 	double mLoopbackCheckEndTime = 0.0;
 	std::string mStatusMessage;
+	std::deque<std::string> mEventLog;
+#if defined( CINDER_MSW )
+	ci::audio::DeviceRef mSysDefaultOutput;
+	ci::audio::DeviceRef mSysDefaultInput;
+#endif
 
 	ci::Anim<float> mInputDeviceNodeUnderrunFade, mInputDeviceNodeOverrunFade, mOutputDeviceNodeClipFade;
 	ci::Anim<float> mViewYOffset; // for iOS keyboard
 	ci::Rectf mUnderrunRect, mOverrunRect, mClipRect;
+
+	ci::signals::ScopedConnection		mParamsWillChangeConn;
+	ci::signals::ScopedConnection		mParamsDidChangeConn;
+	ci::signals::ScopedConnection		mDevicesChangedConn;
+	ci::signals::ScopedConnection		mDefaultOutputChangedConn;
+	ci::signals::ScopedConnection		mDefaultInputChangedConn;
 };
