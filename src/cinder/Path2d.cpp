@@ -2838,6 +2838,7 @@ std::vector<Path2d::Intersection> Path2d::findIntersections( const Path2d& other
 				Intersection ix;
 				ix.segment1 = i;
 				ix.segment2 = j;
+				ix.contour2 = 0;
 				ix.t1 = float( i ) + float( isect.t1 );
 				ix.t2 = float( j ) + float( isect.t2 );
 
@@ -2882,12 +2883,20 @@ std::pair<Path2d, Path2d> Path2d::splitAt( float t ) const
 {
 	Path2d first, second;
 
-	if( mSegments.empty() || mPoints.empty() )
+	if( mSegments.empty() || mPoints.empty() || std::isnan( t ) )
 		return { first, second };
 
 	// Clamp t to valid range
 	float maxT = static_cast<float>( mSegments.size() );
-	t = std::max( 0.0f, std::min( t, maxT ) );
+	if( t <= 0.0f ) {
+		first.moveTo( mPoints[0] );
+		return { first, *this };
+	}
+	if( t >= maxT ) {
+		vec2 endPt = isClosed() ? mPoints[0] : mPoints.back();
+		second.moveTo( endPt );
+		return { *this, second };
+	}
 
 	// Find segment and relative t
 	size_t segment = static_cast<size_t>( t );
@@ -3059,7 +3068,7 @@ std::pair<Path2d, Path2d> Path2d::splitAt( float t ) const
 	// Add remaining segments to second path
 	size_t startSeg = ( relT > 0.0f ) ? segment + 1 : segment;
 	size_t startPtIdx = 1;
-	vec2   secondSubPathStart = splitPoint; // Track subpath start for second path
+	vec2   secondSubPathStart = subPathStart; // Preserve original subpath start for closing edge
 	for( size_t s = 0; s < startSeg; ++s ) {
 		startPtIdx += sSegmentTypePointCounts[mSegments[s]];
 	}
@@ -3079,7 +3088,7 @@ std::pair<Path2d, Path2d> Path2d::splitAt( float t ) const
 				startPtIdx += 3;
 				break;
 			case CLOSE:
-				// Add a line to the second path's subpath start (not original subPathStart)
+				// Add a line back to the original subpath start
 				second.lineTo( secondSubPathStart );
 				break;
 			case MOVETO:
@@ -3098,46 +3107,75 @@ std::vector<Path2d> Path2d::splitAtMultiple( const std::vector<float>& tValues )
 {
 	std::vector<Path2d> results;
 
-	if( tValues.empty() ) {
+	if( tValues.empty() || mSegments.empty() || mPoints.empty() ) {
 		results.push_back( *this );
 		return results;
 	}
 
-	// Sort and filter t values to valid range
-	std::vector<float> sortedT = tValues;
-	std::sort( sortedT.begin(), sortedT.end() );
-
-	float maxT = static_cast<float>( mSegments.size() );
-	sortedT.erase( std::remove_if( sortedT.begin(), sortedT.end(), [maxT]( float t ) { return t <= 0.0f || t >= maxT; } ), sortedT.end() );
+	// Filter non-finite / out-of-range values before sorting to avoid NaN UB in std::sort
+	float			   maxT = static_cast<float>( mSegments.size() );
+	std::vector<float> sortedT;
+	sortedT.reserve( tValues.size() );
+	for( float t : tValues ) {
+		if( std::isfinite( t ) && t > 0.0f && t < maxT ) {
+			sortedT.push_back( t );
+		}
+	}
 
 	if( sortedT.empty() ) {
 		results.push_back( *this );
 		return results;
 	}
 
-	// Split iteratively, tracking the range of the remaining path
+	std::sort( sortedT.begin(), sortedT.end() );
+
+	// Split iteratively, mapping each original (segment, u) exactly into remaining's segment coordinates.
+	// After splitting at (prevSeg, prevU):
+	//   - If prevU > 0, remaining[0] is the [prevU, 1] suffix of original[prevSeg], and remaining[k] (k >= 1) is original[prevSeg + k].
+	//   - If prevU == 0, remaining[k] (k >= 0) is original[prevSeg + k].
+	// In both cases, original[seg] (for seg > prevSeg) lives at remaining index (seg - prevSeg).
 	Path2d remaining = *this;
-	float  rangeStart = 0.0f; // Start of current remaining's range in original coordinates
-	float  rangeEnd = maxT;	  // End of current remaining's range in original coordinates
+	size_t prevSeg = 0;
+	double prevU = 0.0;
+	float  prevT = 0.0f;
 
 	for( float t : sortedT ) {
-		if( t <= rangeStart || t >= rangeEnd )
+		if( t <= prevT ) {
 			continue;
+		}
 
-		// Convert original t to the remaining path's local coordinates [0, numSegments]
-		float remainingMaxT = static_cast<float>( remaining.getNumSegments() );
-		float adjustedT = ( t - rangeStart ) / ( rangeEnd - rangeStart ) * remainingMaxT;
-
-		if( adjustedT <= 0.0f || adjustedT >= remainingMaxT )
+		size_t seg = static_cast<size_t>( t );
+		if( seg >= mSegments.size() ) {
 			continue;
+		}
+		double u = static_cast<double>( t ) - static_cast<double>( seg );
 
-		auto [first, second] = remaining.splitAt( adjustedT );
+		double remainingMaxT = static_cast<double>( remaining.getNumSegments() );
+		double adjustedT = 0.0;
+		if( seg == prevSeg ) {
+			double denom = 1.0 - prevU;
+			if( denom <= 0.0 ) {
+				continue;
+			}
+			adjustedT = ( u - prevU ) / denom;
+		}
+		else {
+			adjustedT = static_cast<double>( seg - prevSeg ) + u;
+		}
+
+		float adjustedTf = static_cast<float>( adjustedT );
+		if( ! std::isfinite( adjustedTf ) || adjustedTf <= 0.0f || adjustedTf >= static_cast<float>( remainingMaxT ) ) {
+			continue;
+		}
+
+		auto [first, second] = remaining.splitAt( adjustedTf );
 		if( ! first.empty() ) {
 			results.push_back( std::move( first ) );
 		}
 		remaining = std::move( second );
-		rangeStart = t; // Update the start of the remaining range
-						// rangeEnd stays the same (we're always splitting towards the end)
+		prevSeg = seg;
+		prevU = u;
+		prevT = t;
 	}
 
 	// Add final segment

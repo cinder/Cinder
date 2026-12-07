@@ -1040,6 +1040,10 @@ TEST_CASE("Path2d::findIntersections")
 
 		// Should have exactly 2 intersections (entering through left, exiting through right)
 		REQUIRE( results.size() == 2 );
+		// contour2 must be initialized to 0 for Path2d-to-Path2d intersections
+		for( const auto& isect : results ) {
+			REQUIRE( isect.contour2 == 0 );
+		}
 
 		// Check that one intersection is on the CLOSE segment (segment2 == 3)
 		// and one is on the right edge (segment2 == 1)
@@ -1242,6 +1246,54 @@ TEST_CASE("Path2d::splitAt")
 		REQUIRE( first.getNumSegments() >= 1 );
 		REQUIRE( second.getNumSegments() >= 1 );
 	}
+
+	SECTION("Split closed shape before CLOSE preserves closing edge to original subpath start")
+	{
+		// Closed square: (0,0) -> (100,0) -> (100,100) -> (0,100) -> CLOSE back to (0,0)
+		Path2d square;
+		square.moveTo( 0, 0 );
+		square.lineTo( 100, 0 );
+		square.lineTo( 100, 100 );
+		square.lineTo( 0, 100 );
+		square.close();
+
+		// Split at t = 0.5 (midpoint of bottom edge: (50, 0))
+		auto [first, second] = square.splitAt( 0.5f );
+
+		REQUIRE( first.getPoint( 0 ).x == Approx( 0.0f ).margin( 1e-3f ) );
+		REQUIRE( first.getPoint( 0 ).y == Approx( 0.0f ).margin( 1e-3f ) );
+		REQUIRE( first.getCurrentPoint().x == Approx( 50.0f ).margin( 1e-3f ) );
+		REQUIRE( first.getCurrentPoint().y == Approx( 0.0f ).margin( 1e-3f ) );
+
+		// Second half starts at splitPoint (50, 0) and its CLOSE edge must return to original (0, 0),
+		// NOT cut diagonally back to (50, 0).
+		REQUIRE( second.getPoint( 0 ).x == Approx( 50.0f ).margin( 1e-3f ) );
+		REQUIRE( second.getPoint( 0 ).y == Approx( 0.0f ).margin( 1e-3f ) );
+		REQUIRE( second.getCurrentPoint().x == Approx( 0.0f ).margin( 1e-3f ) );
+		REQUIRE( second.getCurrentPoint().y == Approx( 0.0f ).margin( 1e-3f ) );
+
+		// Endpoint splits on a closed path preserve isClosed() on the full piece
+		auto [atStartFirst, atStartSecond] = square.splitAt( 0.0f );
+		REQUIRE( atStartFirst.getNumSegments() == 0 );
+		REQUIRE( atStartSecond.isClosed() );
+		REQUIRE( atStartSecond.getNumSegments() == square.getNumSegments() );
+
+		auto [atEndFirst, atEndSecond] = square.splitAt( static_cast<float>( square.getNumSegments() ) );
+		REQUIRE( atEndFirst.isClosed() );
+		REQUIRE( atEndFirst.getNumSegments() == square.getNumSegments() );
+		REQUIRE( atEndSecond.getNumSegments() == 0 );
+
+		// Infinities clamp to endpoints; NaN returns empty paths
+		auto [negInfFirst, negInfSecond] = square.splitAt( -std::numeric_limits<float>::infinity() );
+		REQUIRE( negInfFirst.getNumSegments() == 0 );
+		REQUIRE( negInfSecond.isClosed() );
+		auto [posInfFirst, posInfSecond] = square.splitAt( std::numeric_limits<float>::infinity() );
+		REQUIRE( posInfFirst.isClosed() );
+		REQUIRE( posInfSecond.getNumSegments() == 0 );
+		auto [nanFirst, nanSecond] = square.splitAt( std::numeric_limits<float>::quiet_NaN() );
+		REQUIRE( nanFirst.empty() );
+		REQUIRE( nanSecond.empty() );
+	}
 }
 
 TEST_CASE("Path2d::splitAtMultiple")
@@ -1305,6 +1357,61 @@ TEST_CASE("Path2d::splitAtMultiple")
 		vec2 start2 = results[2].getPosition( 0.0f );
 		REQUIRE( end1.x == Approx( start2.x ).margin( 0.1f ) );
 		REQUIRE( end1.y == Approx( start2.y ).margin( 0.1f ) );
+	}
+
+	SECTION("Mid-segment splits across multiple segments land at exact original t positions")
+	{
+		// 2-segment L-shape: seg 0 = (0,0)->(100,0), seg 1 = (100,0)->(100,100)
+		Path2d lShape;
+		lShape.moveTo( 0, 0 );
+		lShape.lineTo( 100, 0 );
+		lShape.lineTo( 100, 100 );
+
+		auto results = lShape.splitAtMultiple( { 0.5f, 1.5f } );
+		REQUIRE( results.size() == 3 );
+
+		// Piece 0: (0,0) -> (50,0)
+		REQUIRE( results[0].getCurrentPoint().x == Approx( 50.0f ).margin( 1e-3f ) );
+		REQUIRE( results[0].getCurrentPoint().y == Approx( 0.0f ).margin( 1e-3f ) );
+		// Piece 1: (50,0) -> (100,0) -> (100,50)
+		REQUIRE( results[1].getPoint( 0 ).x == Approx( 50.0f ).margin( 1e-3f ) );
+		REQUIRE( results[1].getCurrentPoint().x == Approx( 100.0f ).margin( 1e-3f ) );
+		REQUIRE( results[1].getCurrentPoint().y == Approx( 50.0f ).margin( 1e-3f ) );
+		// Piece 2: (100,50) -> (100,100)
+		REQUIRE( results[2].getPoint( 0 ).y == Approx( 50.0f ).margin( 1e-3f ) );
+		REQUIRE( results[2].getCurrentPoint().y == Approx( 100.0f ).margin( 1e-3f ) );
+
+		// Two splits inside the same segment on a 3-segment path: seg 0 split at 0.5 and 0.75
+		Path2d uShape;
+		uShape.moveTo( 0, 0 );
+		uShape.lineTo( 100, 0 );
+		uShape.lineTo( 100, 100 );
+		uShape.lineTo( 0, 100 );
+
+		auto sameSegResults = uShape.splitAtMultiple( { 0.5f, 0.75f } );
+		REQUIRE( sameSegResults.size() == 3 );
+		REQUIRE( sameSegResults[0].getCurrentPoint().x == Approx( 50.0f ).margin( 1e-3f ) );
+		REQUIRE( sameSegResults[1].getPoint( 0 ).x == Approx( 50.0f ).margin( 1e-3f ) );
+		REQUIRE( sameSegResults[1].getCurrentPoint().x == Approx( 75.0f ).margin( 1e-3f ) );
+		REQUIRE( sameSegResults[2].getPoint( 0 ).x == Approx( 75.0f ).margin( 1e-3f ) );
+		REQUIRE( sameSegResults[2].getCurrentPoint().x == Approx( 0.0f ).margin( 1e-3f ) );
+
+		// Cubic Bezier split at {0.25, 0.5, 0.75} matches original curve points
+		Path2d cubic;
+		cubic.moveTo( 0, 0 );
+		cubic.curveTo( 30, 100, 70, 100, 100, 0 );
+		std::vector<float> ts = { 0.25f, 0.5f, 0.75f };
+		auto cubicParts = cubic.splitAtMultiple( ts );
+		REQUIRE( cubicParts.size() == 4 );
+		for( size_t i = 0; i < ts.size(); ++i ) {
+			vec2 expected = cubic.getPosition( ts[i] );
+			vec2 actualEnd = cubicParts[i].getCurrentPoint();
+			vec2 actualNextStart = cubicParts[i + 1].getPoint( 0 );
+			REQUIRE( actualEnd.x == Approx( expected.x ).margin( 1e-2f ) );
+			REQUIRE( actualEnd.y == Approx( expected.y ).margin( 1e-2f ) );
+			REQUIRE( actualNextStart.x == Approx( expected.x ).margin( 1e-2f ) );
+			REQUIRE( actualNextStart.y == Approx( expected.y ).margin( 1e-2f ) );
+		}
 	}
 }
 
@@ -2129,6 +2236,51 @@ TEST_CASE("calcOffset edge cases")
 		// All points should be finite
 		REQUIRE( allPointsFinite( result ) );
 	}
+
+	SECTION("Zero distance offset on cubic curve and exact cusp cubic stay finite")
+	{
+		// Zero-distance cubic offset must not divide by zero in refineLeastSquares
+		Path2d curve;
+		curve.moveTo( 0, 0 );
+		curve.curveTo( 30, 80, 70, 80, 100, 0 );
+		Path2d zeroCurveOffset = curve.calcOffset( 0.0f, Join::Miter, 4.0f );
+		REQUIRE( ! zeroCurveOffset.empty() );
+		REQUIRE( allPointsFinite( zeroCurveOffset ) );
+
+		// Cubic with exact stationary cusp Q(0.5) = (0, 0): cuspSign must not divide by 0
+		// Also test with tolerance = 0.0f (disabling cusp regularization) so Q(0.5) == (0,0) is hit directly
+		Path2d cuspCurve;
+		cuspCurve.moveTo( 0, 0 );
+		cuspCurve.curveTo( 100, 50, 0, 50, 100, 0 );
+		Path2d cuspOffset = cuspCurve.calcOffset( 5.0f, Join::Round, 4.0f );
+		REQUIRE( ! cuspOffset.empty() );
+		REQUIRE( allPointsFinite( cuspOffset ) );
+
+		StrokeStyle cuspStrokeStyle( 10.0f );
+		Shape2d		unregularizedCuspStroke = cuspCurve.calcStroke( cuspStrokeStyle, 0.0f );
+		REQUIRE( ! unregularizedCuspStroke.empty() );
+		REQUIRE( allPointsFinite( unregularizedCuspStroke ) );
+	}
+
+	SECTION("Tiny nonzero miter offset preserves miter tip")
+	{
+		Path2d corner;
+		corner.moveTo( -1e-6f, 0.0f );
+		corner.lineTo( 0.0f, 0.0f );
+		corner.lineTo( 0.0f, -1e-6f );
+
+		const float d = 5e-13f;
+		Path2d		offset = corner.calcOffset( d, Join::Miter, 4.0f );
+		REQUIRE( allPointsFinite( offset ) );
+		bool foundMiterTip = false;
+		for( const auto& pt : offset.getPoints() ) {
+			if( std::abs( pt.x - d ) < 1e-14f && std::abs( pt.y - d ) < 1e-14f ) {
+				foundMiterTip = true;
+				break;
+			}
+		}
+		REQUIRE( foundMiterTip );
+	}
 }
 
 // =============================================================================
@@ -2234,6 +2386,28 @@ TEST_CASE("calcStroke cap styles")
 		// Round caps: x should extend by radius (5) on each end
 		REQUIRE( bounds.x1 <= -4.0f );
 		REQUIRE( bounds.x2 >= 104.0f );
+		// Round-capped stroke contours must be properly closed like Butt and Square
+		REQUIRE( result.getNumContours() == 1 );
+		REQUIRE( result.getContour( 0 ).isClosed() );
+	}
+
+	SECTION("Degenerate foldback cubic in doLinear produces finite stroke without div-by-zero")
+	{
+		// Tiny foldback cubic where solveQuadraticStable returns 0 roots in doLinear and c.p3 == mLastPt
+		Path2d foldback;
+		foldback.moveTo( 0, 0 );
+		foldback.curveTo( 1e-7f, 0, 0, 0, 0, 0 );
+		StrokeStyle style( 10.0f );
+		Shape2d stroked = foldback.calcStroke( style );
+		REQUIRE( allPointsFinite( stroked ) );
+
+		// Cubic with exact interior cusp Q(0.5) == (0,0) stroked cleanly
+		Path2d cuspCurve;
+		cuspCurve.moveTo( 0, 0 );
+		cuspCurve.curveTo( 100, 50, 0, 50, 100, 0 );
+		Shape2d strokedCusp = cuspCurve.calcStroke( style );
+		REQUIRE( ! strokedCusp.empty() );
+		REQUIRE( allPointsFinite( strokedCusp ) );
 	}
 
 	SECTION("Asymmetric caps")
