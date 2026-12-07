@@ -2427,6 +2427,219 @@ TEST_CASE("calcStroke cap styles")
 		REQUIRE( bounds.x1 >= -0.1f );
 		REQUIRE( bounds.x2 >= 104.0f );
 	}
+
+	SECTION("Zero-length subpaths draw caps matching SVG/kurbo")
+	{
+		std::vector<Path2d> zeroPaths;
+		{
+			Path2d p;
+			p.moveTo( 10, 20 );
+			p.lineTo( 10, 20 );
+			zeroPaths.push_back( p );
+		}
+		{
+			Path2d p;
+			p.moveTo( 10, 20 );
+			p.close();
+			zeroPaths.push_back( p );
+		}
+		{
+			Path2d p;
+			p.moveTo( 10, 20 );
+			p.quadTo( 10, 20, 10, 20 );
+			zeroPaths.push_back( p );
+		}
+		{
+			Path2d p;
+			p.moveTo( 10, 20 );
+			p.curveTo( 10, 20, 10, 20, 10, 20 );
+			zeroPaths.push_back( p );
+		}
+
+		for( const auto& p : zeroPaths ) {
+			// Round/Round and Square/Square both fill [7, 17]..[13, 23]
+			for( Cap cap : { Cap::Round, Cap::Square } ) {
+				StrokeStyle style( 6.0f );
+				style.caps( cap );
+				Shape2d stroked = p.calcStroke( style );
+				REQUIRE( ! stroked.empty() );
+				REQUIRE( allPointsFinite( stroked ) );
+				Rectf bounds = stroked.calcPreciseBoundingBox();
+				REQUIRE( bounds.x1 == Approx( 7.0f ).margin( 1e-2f ) );
+				REQUIRE( bounds.y1 == Approx( 17.0f ).margin( 1e-2f ) );
+				REQUIRE( bounds.x2 == Approx( 13.0f ).margin( 1e-2f ) );
+				REQUIRE( bounds.y2 == Approx( 23.0f ).margin( 1e-2f ) );
+				REQUIRE( stroked.contains( vec2( 10.0f, 20.0f ) ) );
+			}
+
+			// Asymmetric Butt/Round (end cap points along +x) -> [10, 17]..[13, 23]
+			{
+				StrokeStyle style( 6.0f );
+				style.startCap( Cap::Butt ).endCap( Cap::Round );
+				Shape2d stroked = p.calcStroke( style );
+				REQUIRE( ! stroked.empty() );
+				Rectf bounds = stroked.calcPreciseBoundingBox();
+				REQUIRE( bounds.x1 == Approx( 10.0f ).margin( 1e-2f ) );
+				REQUIRE( bounds.y1 == Approx( 17.0f ).margin( 1e-2f ) );
+				REQUIRE( bounds.x2 == Approx( 13.0f ).margin( 1e-2f ) );
+				REQUIRE( bounds.y2 == Approx( 23.0f ).margin( 1e-2f ) );
+			}
+
+			// Butt/Butt -> empty
+			{
+				StrokeStyle style( 6.0f );
+				style.caps( Cap::Butt );
+				Shape2d stroked = p.calcStroke( style );
+				REQUIRE( stroked.empty() );
+			}
+		}
+
+		// Bare moveTo without any drawing command produces no stroke even with Round caps
+		Path2d moveOnly;
+		moveOnly.moveTo( 10, 20 );
+		StrokeStyle roundStyle( 6.0f );
+		roundStyle.caps( Cap::Round );
+		REQUIRE( moveOnly.calcStroke( roundStyle ).empty() );
+	}
+
+	SECTION("Zero-length dashes and dashed zero-length subpaths")
+	{
+		// Dotted line {0, 10} with Round caps on length 21 draws 3 dots at x = 0, 10, 20 (gaps at 5, 15)
+		{
+			Path2d line21;
+			line21.moveTo( 0, 0 );
+			line21.lineTo( 21, 0 );
+			StrokeStyle style( 4.0f );
+			style.caps( Cap::Round ).dashes( 0.0f, { 0.0f, 10.0f } );
+			Shape2d stroked = line21.calcStroke( style );
+			REQUIRE( stroked.getNumContours() == 3 );
+			REQUIRE( stroked.contains( vec2( 0.0f, 0.0f ) ) );
+			REQUIRE( stroked.contains( vec2( 10.0f, 0.0f ) ) );
+			REQUIRE( stroked.contains( vec2( 20.0f, 0.0f ) ) );
+			REQUIRE_FALSE( stroked.contains( vec2( 5.0f, 0.0f ) ) );
+			REQUIRE_FALSE( stroked.contains( vec2( 15.0f, 0.0f ) ) );
+		}
+
+		// Open path of exact length 20 with {0, 10} draws dots at x = 0, 10 (not at endpoint x = 20)
+		{
+			Path2d line20;
+			line20.moveTo( 0, 0 );
+			line20.lineTo( 20, 0 );
+			StrokeStyle style( 4.0f );
+			style.caps( Cap::Round ).dashes( 0.0f, { 0.0f, 10.0f } );
+			Shape2d stroked = line20.calcStroke( style );
+			REQUIRE( stroked.getNumContours() == 2 );
+			REQUIRE( stroked.contains( vec2( 0.0f, 0.0f ) ) );
+			REQUIRE( stroked.contains( vec2( 10.0f, 0.0f ) ) );
+			REQUIRE_FALSE( stroked.contains( vec2( 20.0f, 0.0f ) ) );
+		}
+
+		// Square caps on zero-length dashes follow path tangent (including leading zero-length segment)
+		{
+			const float e = 2.0f * std::sqrt( 2.0f );
+			Path2d		diag;
+			diag.moveTo( 0, 0 );
+			diag.lineTo( 0, 0 );
+			diag.lineTo( 20, 20 );
+			StrokeStyle style( 4.0f );
+			style.caps( Cap::Square ).dashes( 0.0f, { 0.0f, 100.0f } );
+			Shape2d stroked = diag.calcStroke( style );
+			REQUIRE( stroked.getNumContours() == 1 );
+			Rectf bounds = stroked.calcPreciseBoundingBox();
+			REQUIRE( bounds.x1 == Approx( -e ).margin( 1e-2f ) );
+			REQUIRE( bounds.y1 == Approx( -e ).margin( 1e-2f ) );
+			REQUIRE( bounds.x2 == Approx( e ).margin( 1e-2f ) );
+			REQUIRE( bounds.y2 == Approx( e ).margin( 1e-2f ) );
+		}
+
+		// Dashed zero-length closed subpath draws one dot when active, empty when in gap
+		{
+			Path2d zOnly;
+			zOnly.moveTo( 10, 20 );
+			zOnly.close();
+
+			StrokeStyle activeStyle( 6.0f );
+			activeStyle.caps( Cap::Round ).dashes( 0.0f, { 1.0f, 1.0f } );
+			Shape2d activeStroked = zOnly.calcStroke( activeStyle );
+			REQUIRE( ! activeStroked.empty() );
+			REQUIRE( activeStroked.contains( vec2( 10.0f, 20.0f ) ) );
+
+			StrokeStyle gapStyle( 6.0f );
+			gapStyle.caps( Cap::Round ).dashes( 1.5f, { 1.0f, 1.0f } );
+			Shape2d gapStroked = zOnly.calcStroke( gapStyle );
+			REQUIRE( gapStroked.empty() );
+		}
+
+		// Direct calcDashed() output represents zero-length dashes as MoveTo(p)/LineTo(p)
+		{
+			Path2d line21;
+			line21.moveTo( 0, 0 );
+			line21.lineTo( 21, 0 );
+			Shape2d dashed = line21.calcDashed( 0.0f, { 0.0f, 10.0f } );
+			REQUIRE( dashed.getNumContours() == 3 );
+			const float expectedX[3] = { 0.0f, 10.0f, 20.0f };
+			for( size_t i = 0; i < 3; ++i ) {
+				const Path2d& dot = dashed.getContour( i );
+				REQUIRE( dot.getNumSegments() == 1 );
+				REQUIRE( dot.getSegmentType( 0 ) == Path2d::LINETO );
+				REQUIRE( dot.getPoint( 0 ).x == Approx( expectedX[i] ).margin( 1e-3f ) );
+				REQUIRE( dot.getPoint( 0 ).y == Approx( 0.0f ).margin( 1e-3f ) );
+				REQUIRE( dot.getCurrentPoint().x == Approx( expectedX[i] ).margin( 1e-3f ) );
+				REQUIRE( dot.getCurrentPoint().y == Approx( 0.0f ).margin( 1e-3f ) );
+			}
+		}
+
+		// Tiny positive-length segment (e.g. 1e-13) consumes the zero-length dash with its own tangent
+		// and does not let a following diagonal segment overwrite its cap orientation or add a second LineTo
+		{
+			Path2d tinyThenDiag;
+			tinyThenDiag.moveTo( 0.0f, 0.0f );
+			tinyThenDiag.lineTo( 1e-13f, 0.0f );
+			tinyThenDiag.lineTo( 10.0f, 10.0f );
+
+			Shape2d dashed = tinyThenDiag.calcDashed( 0.0f, { 0.0f, 100.0f } );
+			REQUIRE( dashed.getNumContours() == 1 );
+			REQUIRE( dashed.getContour( 0 ).getNumSegments() == 1 );
+			REQUIRE( dashed.getContour( 0 ).getSegmentType( 0 ) == Path2d::LINETO );
+
+			StrokeStyle style( 4.0f );
+			style.caps( Cap::Square ).dashes( 0.0f, { 0.0f, 100.0f } );
+			Shape2d stroked = tinyThenDiag.calcStroke( style );
+			REQUIRE( stroked.getNumContours() == 1 );
+			Rectf bounds = stroked.calcPreciseBoundingBox();
+			// Axis-aligned square [-2, 2] x [-2, 2], NOT rotated 45 deg ([-2*sqrt(2), 2*sqrt(2)])
+			REQUIRE( bounds.x1 == Approx( -2.0f ).margin( 1e-2f ) );
+			REQUIRE( bounds.y1 == Approx( -2.0f ).margin( 1e-2f ) );
+			REQUIRE( bounds.x2 == Approx( 2.0f ).margin( 1e-2f ) );
+			REQUIRE( bounds.y2 == Approx( 2.0f ).margin( 1e-2f ) );
+		}
+
+		// Quadratic start tangent applies kurbo's 1e-12 length^2 cutoff directly to (p1 - p0):
+		// 1e-9 falls back to chord (20, 20) (diagonal square), while 1.2e-6 stays axis-aligned (+x)
+		{
+			StrokeStyle style( 4.0f );
+			style.caps( Cap::Square ).dashes( 0.0f, { 0.0f, 100.0f } );
+
+			const float e = 2.0f * std::sqrt( 2.0f );
+			Path2d		quadFallback;
+			quadFallback.moveTo( 0.0f, 0.0f );
+			quadFallback.quadTo( 1e-9f, 0.0f, 20.0f, 20.0f );
+			Rectf fallbackBounds = quadFallback.calcStroke( style ).calcPreciseBoundingBox();
+			REQUIRE( fallbackBounds.x1 == Approx( -e ).margin( 1e-2f ) );
+			REQUIRE( fallbackBounds.y1 == Approx( -e ).margin( 1e-2f ) );
+			REQUIRE( fallbackBounds.x2 == Approx( e ).margin( 1e-2f ) );
+			REQUIRE( fallbackBounds.y2 == Approx( e ).margin( 1e-2f ) );
+
+			Path2d quadAxisAligned;
+			quadAxisAligned.moveTo( 0.0f, 0.0f );
+			quadAxisAligned.quadTo( 1.2e-6f, 0.0f, 20.0f, 20.0f );
+			Rectf alignedBounds = quadAxisAligned.calcStroke( style ).calcPreciseBoundingBox();
+			REQUIRE( alignedBounds.x1 == Approx( -2.0f ).margin( 1e-2f ) );
+			REQUIRE( alignedBounds.y1 == Approx( -2.0f ).margin( 1e-2f ) );
+			REQUIRE( alignedBounds.x2 == Approx( 2.0f ).margin( 1e-2f ) );
+			REQUIRE( alignedBounds.y2 == Approx( 2.0f ).margin( 1e-2f ) );
+		}
+	}
 }
 
 TEST_CASE("calcStroke join styles")
