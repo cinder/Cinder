@@ -1812,6 +1812,83 @@ TEST_CASE("calcDashed robustness")
 		Shape2d dashed = line.calcDashed( 0.0f, { 10.0f, 5.0f } );
 		// Just verify it returns without hanging
 	}
+
+	SECTION("Tiny dash lengths do not infinite-loop or OOM")
+	{
+		Path2d line;
+		line.moveTo( 0, 0 );
+		line.lineTo( 100, 0 );
+
+		// Sub-ULP dash lengths where segRemaining -= dashRemaining is a floating-point no-op
+		Shape2d tiny1 = line.calcDashed( 0.0f, { 1e-18f, 1e-18f } );
+		REQUIRE( ! tiny1.empty() );
+		REQUIRE( allPointsFinite( tiny1 ) );
+
+		// Pathologically dense dashes (would otherwise emit ~1e9 segments)
+		Shape2d tiny2 = line.calcDashed( 0.0f, { 1e-7f, 1e-7f } );
+		REQUIRE( ! tiny2.empty() );
+		REQUIRE( allPointsFinite( tiny2 ) );
+
+		// Mixed tiny + normal dash lengths with offset=5 must preserve offset across the 1e-18 entry:
+		// entry 0 (1e-18 ON) + 5 of entry 1 (10 OFF) leaves 5 OFF, so first normal ON dash spans [5, 15].
+		Shape2d mixedOffset = line.calcDashed( 5.0f, { 1e-18f, 10.0f, 10.0f, 10.0f } );
+		REQUIRE( ! mixedOffset.empty() );
+		REQUIRE( allPointsFinite( mixedOffset ) );
+		REQUIRE( mixedOffset.getContour( 0 ).getPoint( 0 ).x == Approx( 5.0f ).margin( 0.1f ) );
+		REQUIRE( mixedOffset.getContour( 0 ).getCurrentPoint().x == Approx( 15.0f ).margin( 0.1f ) );
+
+		// Closed path with tiny dash lengths (exercises CLOSE segment)
+		Path2d rect;
+		rect.moveTo( 0, 0 );
+		rect.lineTo( 100, 0 );
+		rect.lineTo( 100, 100 );
+		rect.lineTo( 0, 100 );
+		rect.close();
+
+		Shape2d closedTiny = rect.calcDashed( 0.0f, { 1e-18f, 1e-18f } );
+		REQUIRE( ! closedTiny.empty() );
+		REQUIRE( allPointsFinite( closedTiny ) );
+
+		// Dense-pattern fallback ending mid-ON dash must preserve corner join into the next segment:
+		// 2,000,025 mod 20 = 5 (5 units left in ON dash), so the next 20-unit edge continues the contour
+		// for 5 units before the 10-unit gap and a final 5-unit dash.
+		Path2d denseCorner;
+		denseCorner.moveTo( 0, 0 );
+		denseCorner.lineTo( 2000025.0f, 0 );
+		denseCorner.lineTo( 2000025.0f, 20.0f );
+		Shape2d denseJoined = denseCorner.calcDashed( 0.0f, { 10.0f, 10.0f } );
+		REQUIRE( denseJoined.getNumContours() == 2 );
+		REQUIRE( denseJoined.getContour( 0 ).getNumSegments() == 2 );
+		REQUIRE( glm::distance( denseJoined.getContour( 0 ).getCurrentPoint(), vec2( 2000025.0f, 5.0f ) ) < 0.1f );
+		REQUIRE( glm::distance( denseJoined.getContour( 1 ).getPoint( 0 ), vec2( 2000025.0f, 15.0f ) ) < 0.1f );
+		REQUIRE( glm::distance( denseJoined.getContour( 1 ).getCurrentPoint(), vec2( 2000025.0f, 20.0f ) ) < 0.1f );
+
+		// Hard step-cap exit ending mid-ON dash must also preserve corner join into the next segment:
+		// 1,999,999 with {10, 10} and offset 5 bypasses the dense guard, hits the 200,000-step cap with 4 ON units consumed,
+		// then continues joined around the corner for 6 units on the vertical edge.
+		Path2d capCorner;
+		capCorner.moveTo( 0, 0 );
+		capCorner.lineTo( 1999999.0f, 0 );
+		capCorner.lineTo( 1999999.0f, 20.0f );
+		Shape2d capJoined = capCorner.calcDashed( 5.0f, { 10.0f, 10.0f } );
+		REQUIRE( ! capJoined.empty() );
+		REQUIRE( allPointsFinite( capJoined ) );
+		// Last two contours: corner contour (2 segments ending at y=6) and final dash [16, 20]
+		size_t nCap = capJoined.getNumContours();
+		REQUIRE( nCap >= 2 );
+		REQUIRE( capJoined.getContour( nCap - 2 ).getNumSegments() == 2 );
+		REQUIRE( glm::distance( capJoined.getContour( nCap - 2 ).getCurrentPoint(), vec2( 1999999.0f, 6.0f ) ) < 0.1f );
+		REQUIRE( glm::distance( capJoined.getContour( nCap - 1 ).getPoint( 0 ), vec2( 1999999.0f, 16.0f ) ) < 0.1f );
+		REQUIRE( glm::distance( capJoined.getContour( nCap - 1 ).getCurrentPoint(), vec2( 1999999.0f, 20.0f ) ) < 0.1f );
+
+		// Non-finite dashOffset handled gracefully
+		float nan = std::numeric_limits<float>::quiet_NaN();
+		float inf = std::numeric_limits<float>::infinity();
+		Shape2d nanOffset = line.calcDashed( nan, { 10.0f, 10.0f } );
+		Shape2d infOffset = line.calcDashed( inf, { 10.0f, 10.0f } );
+		REQUIRE( nanOffset.getNumContours() == 5 );
+		REQUIRE( infOffset.getNumContours() == 5 );
+	}
 }
 
 TEST_CASE("calcStroke robustness")
@@ -2348,6 +2425,95 @@ TEST_CASE("calcDashed correctness")
 		// Both should produce same number of contours
 		REQUIRE( result25.getNumContours() == result5.getNumContours() );
 	}
+
+	SECTION("Dashing QUADTO and LINETO never spikes to origin at segment end")
+	{
+		// Asymmetric quadratic far from origin (all points in [100, 110] x [146, 273])
+		// Whole-curve 5-pt Gauss-Legendre arc length (~110) slightly exceeds subdivided length (~107.5),
+		// so an OFF dash of 58 after an ON dash of 50 hits t >= 1.0 with segRemaining > 1e-12.
+		Path2d sharpQuad;
+		sharpQuad.moveTo( 100, 200 );
+		sharpQuad.quadTo( 105, 273, 110, 146 );
+
+		Shape2d sharpDashed = sharpQuad.calcDashed( 0.0f, { 50.0f, 58.0f, 50.0f, 50.0f } );
+		REQUIRE( ! sharpDashed.empty() );
+		REQUIRE( allPointsFinite( sharpDashed ) );
+		Rectf sharpBounds = sharpDashed.calcBoundingBox();
+		REQUIRE( sharpBounds.x1 >= 99.0f );
+		REQUIRE( sharpBounds.y1 >= 145.0f );
+
+		// When a following LINETO continues after sharpQuad, the unconsumed (~0.5-1.5) portion of the 58-unit OFF dash
+		// must carry over into the LINETO rather than starting the next ON dash immediately at x = 110.
+		Path2d sharpQuadPlusLine = sharpQuad;
+		sharpQuadPlusLine.lineTo( 160, 146 );
+		Shape2d sharpCont = sharpQuadPlusLine.calcDashed( 0.0f, { 50.0f, 58.0f, 50.0f, 50.0f } );
+		REQUIRE( sharpCont.getNumContours() == 2 );
+		REQUIRE( sharpCont.getContour( 1 ).getPoint( 0 ).x > 110.2f );
+		REQUIRE( sharpCont.getContour( 1 ).getPoint( 0 ).x < 113.0f );
+		REQUIRE( sharpCont.getContour( 1 ).getCurrentPoint().x == Approx( 160.0f ).margin( 0.1f ) );
+
+		// Cubic Bezier far from origin preserves exact dash endpoints and phase continuity across a following segment
+		Path2d cubicPlusLine;
+		cubicPlusLine.moveTo( 100, 100 );
+		cubicPlusLine.curveTo( 133, 200, 167, 200, 200, 100 );
+		cubicPlusLine.lineTo( 300, 100 );
+		dvec2 cPts[4] = { { 100.0, 100.0 }, { 133.0, 200.0 }, { 167.0, 200.0 }, { 200.0, 100.0 } };
+		double cLen = calcCubicBezierArcLength( cPts );
+		Shape2d cubicDashed = cubicPlusLine.calcDashed( 0.0f, { 30.0f, 20.0f } );
+		REQUIRE( allPointsFinite( cubicDashed ) );
+		// First dash starts at cubic start (100, 100); last contour ends at line end (300, 100) or within last dash cycle
+		REQUIRE( glm::distance( cubicDashed.getContour( 0 ).getPoint( 0 ), vec2( 100.0f, 100.0f ) ) < 0.1f );
+		// Verify phase carryover onto the following LINETO at x in [200, 300] matches fmod(cLen, 50)
+		double remInCycle = std::fmod( cLen, 50.0 );
+		double expectedFirstLineDashStart = ( remInCycle < 30.0 ) ? 200.0 : ( 200.0 + ( 50.0 - remInCycle ) );
+		bool foundExpectedLineDash = false;
+		for( size_t i = 0; i < cubicDashed.getNumContours(); ++i ) {
+			const Path2d& c = cubicDashed.getContour( i );
+			if( remInCycle < 30.0 ) {
+				// Active dash wraps across vertex (200, 100) and ends at 200 + (30 - remInCycle)
+				if( std::abs( c.getCurrentPoint().y - 100.0f ) < 0.1f && std::abs( c.getCurrentPoint().x - static_cast<float>( 200.0 + ( 30.0 - remInCycle ) ) ) < 1.0f ) {
+					foundExpectedLineDash = true;
+					break;
+				}
+			}
+			else {
+				// Gap finishes on the line, then next ON dash starts at expectedFirstLineDashStart and spans 30 units
+				if( std::abs( c.getPoint( 0 ).x - static_cast<float>( expectedFirstLineDashStart ) ) < 1.0f &&
+				    std::abs( c.getCurrentPoint().x - static_cast<float>( expectedFirstLineDashStart + 30.0 ) ) < 1.0f ) {
+					foundExpectedLineDash = true;
+					break;
+				}
+			}
+		}
+		REQUIRE( foundExpectedLineDash );
+
+		// Also test quadratic with near-zero end tangent (Newton step clamps t to 1.0)
+		Path2d slowEndQuad;
+		slowEndQuad.moveTo( 100, 100 );
+		slowEndQuad.quadTo( 200, 100, 200, 100 );
+		Shape2d slowDashed = slowEndQuad.calcDashed( 50.0f, { 50.0f, 99.0f, 50.0f, 50.0f } );
+		REQUIRE( ! slowDashed.empty() );
+		REQUIRE( allPointsFinite( slowDashed ) );
+		Rectf slowBounds = slowDashed.calcBoundingBox();
+		REQUIRE( slowBounds.x1 >= 99.0f );
+		REQUIRE( slowBounds.y1 >= 99.0f );
+
+		// LINETO far from origin with off-dash landing right at segment end (residual > 1e-12 after t == 1.0)
+		Path2d line;
+		line.moveTo( 100, 100 );
+		line.lineTo( 200, 200 );
+		float lineLen = static_cast<float>( glm::length( dvec2( 100.0, 100.0 ) ) );
+		// Construct off-dash then on-dash where accumulated length hits the end of the line
+		for( int n : { 3, 7, 11 } ) {
+			float step = lineLen / static_cast<float>( n );
+			Shape2d dashed = line.calcDashed( step, { step, step } );
+			REQUIRE( ! dashed.empty() );
+			REQUIRE( allPointsFinite( dashed ) );
+			Rectf bounds = dashed.calcBoundingBox();
+			REQUIRE( bounds.x1 >= 99.0f );
+			REQUIRE( bounds.y1 >= 99.0f );
+		}
+	}
 }
 
 TEST_CASE("calcDashed closed path")
@@ -2367,6 +2533,9 @@ TEST_CASE("calcDashed closed path")
 		Shape2d result = p.calcDashed( 0.0f, { 50.0f, 50.0f } );
 
 		REQUIRE( result.getNumContours() == 4 );
+		// Closing edge runs from (0, 100) to (0, 0); 4th dash should span (0, 100) -> (0, 50)
+		REQUIRE( glm::distance( result.getContour( 3 ).getPoint( 0 ), vec2( 0.0f, 100.0f ) ) < 0.1f );
+		REQUIRE( glm::distance( result.getContour( 3 ).getCurrentPoint(), vec2( 0.0f, 50.0f ) ) < 0.1f );
 	}
 }
 
