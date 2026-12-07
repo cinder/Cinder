@@ -300,6 +300,10 @@ class SignalProto<R ( Args... ), Collector> : private CollectorInvocation<Collec
 		for( auto &lp : mLinks ) {
 			SignalLink *link = lp.second;
 			link->incrRef();
+			struct LinkRefGuard {
+				SignalLink *&mLink;
+				~LinkRefGuard() { if( mLink ) mLink->decrRef(); }
+			} linkGuard{ link };
 			do {
 				if( link->mCallbackFn && link->isEnabled() ) {
 					continueEmission = this->invoke( collector, link->mCallbackFn, args... );
@@ -315,8 +319,6 @@ class SignalProto<R ( Args... ), Collector> : private CollectorInvocation<Collec
 				old->decrRef();
 			}
 			while( link != lp.second );
-			
-			link->decrRef();
 
 			if( ! continueEmission )
 				break;
