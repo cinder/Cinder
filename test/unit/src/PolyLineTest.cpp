@@ -1,5 +1,6 @@
 #include "cinder/app/App.h"
 #include "cinder/PolyLine.h"
+#include "cinder/Triangulate.h"
 
 #include "catch.hpp"
 
@@ -177,6 +178,64 @@ TEST_CASE("PolyLine2f")
 		PolyLine2f poly( { vec2( 0, 0 ), vec2( 0, 1 ), vec2( 1, 1 ), vec2( 1, 0 ) } );
 
 		CHECK( poly.calcCentroid() == vec2( 0.5, 0.5 ) );
+	}
+}
+
+TEST_CASE("Triangulator")
+{
+	SECTION("addPolyLine raw pointer triangulates square accurately")
+	{
+		const vec2 square[4] = {
+			vec2( 0.0f, 0.0f ),
+			vec2( 10.0f, 0.0f ),
+			vec2( 10.0f, 10.0f ),
+			vec2( 0.0f, 10.0f )
+		};
+
+		Triangulator tri;
+		tri.addPolyLine( square, 4 );
+		TriMesh mesh = tri.calcMesh();
+
+		REQUIRE( mesh.getNumVertices() == 4 );
+		REQUIRE( mesh.getNumTriangles() == 2 );
+
+		const vec2* verts = mesh.getPositions<2>();
+		const auto& indices = mesh.getIndices();
+		float		totalArea = 0.0f;
+		for( size_t i = 0; i < indices.size(); i += 3 ) {
+			const vec2& a = verts[indices[i]];
+			const vec2& b = verts[indices[i + 1]];
+			const vec2& c = verts[indices[i + 2]];
+			totalArea += 0.5f * std::abs( ( b.x - a.x ) * ( c.y - a.y ) - ( c.x - a.x ) * ( b.y - a.y ) );
+		}
+		REQUIRE( totalArea == Approx( 100.0f ).margin( 1e-3f ) );
+
+		// Bounding box must match [0, 10] x [0, 10]
+		vec2 minPt = verts[0];
+		vec2 maxPt = verts[0];
+		for( size_t i = 1; i < mesh.getNumVertices(); ++i ) {
+			minPt = glm::min( minPt, verts[i] );
+			maxPt = glm::max( maxPt, verts[i] );
+		}
+		REQUIRE( minPt.x == Approx( 0.0f ).margin( 1e-4f ) );
+		REQUIRE( minPt.y == Approx( 0.0f ).margin( 1e-4f ) );
+		REQUIRE( maxPt.x == Approx( 10.0f ).margin( 1e-4f ) );
+		REQUIRE( maxPt.y == Approx( 10.0f ).margin( 1e-4f ) );
+	}
+
+	SECTION("Empty and null inputs do not crash")
+	{
+		Triangulator tri;
+		tri.addPolyLine( static_cast<const vec2*>( nullptr ), 4 );
+		tri.addPolyLine( static_cast<const vec2*>( nullptr ), 0 );
+		tri.addPath( Path2d() );
+		TriMesh mesh = tri.calcMesh();
+		REQUIRE( mesh.getNumVertices() == 0 );
+		REQUIRE( mesh.getNumTriangles() == 0 );
+
+		TriMeshRef meshRef = tri.createMesh();
+		REQUIRE( meshRef->getNumVertices() == 0 );
+		REQUIRE( meshRef->getNumTriangles() == 0 );
 	}
 }
 
