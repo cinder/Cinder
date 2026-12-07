@@ -116,6 +116,10 @@ TEST_CASE( "CinderMath" )
 		REQUIRE( numRoots == 2 );
 		REQUIRE( std::abs( result[0] - ( -1.0 ) ) < 1e-10 );
 		REQUIRE( std::abs( result[1] - 1.0 ) < 1e-10 );
+
+		// Non-finite coefficients return 0 roots cleanly
+		double nan = std::numeric_limits<double>::quiet_NaN();
+		REQUIRE( solveQuadraticStable( nan, 0.0, 1.0, result ) == 0 );
 	}
 
 	SECTION( "solveQuadraticStable: Small but valid coefficients" )
@@ -255,6 +259,79 @@ TEST_CASE( "CinderMath" )
 		verifyCubicRoots( -5.0, -1.0, 0.0, 1.0, result, numRoots );
 	}
 
+	SECTION( "solveCubicStable: Nearly-quadratic cubic (intermediate discriminant overflow)" )
+	{
+		// 1e-160 * x³ + x² - 4 = 0  =>  intermediate Blinn coefficients overflow; falls back cleanly to quadratic (±2) without NaNs
+		double result[3];
+		int numRoots = solveCubicStable( -4.0, 0.0, 1.0, 1e-160, result );
+		REQUIRE( numRoots == 2 );
+		for( int i = 0; i < numRoots; ++i ) {
+			REQUIRE( std::isfinite( result[i] ) );
+		}
+		REQUIRE( result[0] == Approx( -2.0 ).margin( 1e-10 ) );
+		REQUIRE( result[1] == Approx( 2.0 ).margin( 1e-10 ) );
+
+		// 1e-100 * x³ + x² - 4 = 0  =>  falls back cleanly to quadratic (±2) without NaNs
+		int numRoots2 = solveCubicStable( -4.0, 0.0, 1.0, 1e-100, result );
+		REQUIRE( numRoots2 == 2 );
+		for( int i = 0; i < numRoots2; ++i ) {
+			REQUIRE( std::isfinite( result[i] ) );
+		}
+		REQUIRE( result[0] == Approx( -2.0 ).margin( 1e-10 ) );
+		REQUIRE( result[1] == Approx( 2.0 ).margin( 1e-10 ) );
+
+		// Float precision nearly-quadratic overflow: 1e-15f * x³ + x² - 4 = 0
+		float fResult[3];
+		int fNumRoots = solveCubicStable( -4.0f, 0.0f, 1.0f, 1e-15f, fResult );
+		REQUIRE( fNumRoots == 2 );
+		for( int i = 0; i < fNumRoots; ++i ) {
+			REQUIRE( std::isfinite( fResult[i] ) );
+		}
+		REQUIRE( fResult[0] == Approx( -2.0f ).margin( 1e-5f ) );
+		REQUIRE( fResult[1] == Approx( 2.0f ).margin( 1e-5f ) );
+
+		// x³ - 3e110*x + c0 = 0 (c0 = 0, 1, 1e150)  =>  only d overflows to +Inf while |cos(3*th)| < 1;
+		// three-root branch computes th via acos(cos3Th) and preserves ±sqrt(3e110) and ~0 as HEAD did
+		for( double c0Sym : { 0.0, 1.0, 1e150 } ) {
+			int numRootsLargeSym = solveCubicStable( c0Sym, -3e110, 0.0, 1.0, result );
+			REQUIRE( numRootsLargeSym == 3 );
+			REQUIRE( result[0] == Approx( -std::sqrt( 3e110 ) ).epsilon( 1e-12 ) );
+			REQUIRE( std::abs( result[1] ) < 1e-12 * std::sqrt( 3e110 ) );
+			REQUIRE( result[2] == Approx( std::sqrt( 3e110 ) ).epsilon( 1e-12 ) );
+		}
+
+		// Near-endpoint cosine with d == +Inf: x³ - 1.0666119479619872e103*x + 1.3407807929942582e154 = 0
+		int numRootsNearEnd = solveCubicStable( 1.3407807929942582e154, -1.0666119479619872e103, 0.0, 1.0, result );
+		REQUIRE( numRootsNearEnd == 3 );
+		for( int i = 0; i < numRootsNearEnd; ++i ) {
+			REQUIRE( std::isfinite( result[i] ) );
+		}
+
+		// d2 and d both overflow while d0 < 0 and de == 0: x³ - 3e155*x = 0  =>  ±sqrt(3e155), ~0
+		int numRootsD2Overflow = solveCubicStable( 0.0, -3e155, 0.0, 1.0, result );
+		REQUIRE( numRootsD2Overflow == 3 );
+		REQUIRE( result[0] == Approx( -std::sqrt( 3e155 ) ).epsilon( 1e-12 ) );
+		REQUIRE( std::abs( result[1] ) < 1e-12 * std::sqrt( 3e155 ) );
+		REQUIRE( result[2] == Approx( std::sqrt( 3e155 ) ).epsilon( 1e-12 ) );
+
+		// Non-finite coefficients return 0 roots cleanly
+		double nan = std::numeric_limits<double>::quiet_NaN();
+		REQUIRE( solveCubicStable( nan, 0.0, 1.0, 1.0, result ) == 0 );
+	}
+
+	SECTION( "solveCubicStable: Near-triple-root with slightly positive d0 returns 1 finite real root" )
+	{
+		// Exact power-of-2 perturbation of (x - 1)³:
+		// d0 = +2^-50 > 0 while d = 4*d0*d2 - d1² rounds to 0.0.
+		// Because d0 > 0, the depressed cubic is strictly increasing and has exactly 1 real root (x = 1).
+		double eps = std::ldexp( 1.0, -50 );
+		double result[3];
+		int numRoots = solveCubicStable( -( 1.0 + 3.0 * eps ), 3.0 * ( 1.0 + eps ), -3.0, 1.0, result );
+		REQUIRE( numRoots == 1 );
+		REQUIRE( std::isfinite( result[0] ) );
+		REQUIRE( result[0] == Approx( 1.0 ).margin( 1e-4 ) );
+	}
+
 	SECTION( "solveItp: Simple cubic" )
 	{
 		// Find root of x³ - x - 2 = 0 in [1, 2]
@@ -347,6 +424,78 @@ TEST_CASE( "CinderMath" )
 		auto f = []( double x ) { return x; };
 		double root = solveItp( f, -1.0, 1.0, 1e-15, 0, 0.2, f( -1.0 ), f( 1.0 ) );
 		REQUIRE( std::abs( root ) < 1e-14 );
+	}
+
+	SECTION( "solveItp: Large nmax (>= 64) and unattainable epsilon do not UB or hang" )
+	{
+		// Regression from kurbo PR #609: epsilon far below double ULP previously caused
+		// 1ull << nmax shift UB and an infinite loop.
+		int calls = 0;
+		auto fCubic = [&]( double x ) {
+			++calls;
+			return x * x * x - x - 2.0;
+		};
+		double root1 = solveItp( fCubic, 1.0, 2.0, 1e-30, 1, 0.2, fCubic( 1.0 ), fCubic( 2.0 ) );
+		REQUIRE( std::isfinite( root1 ) );
+		REQUIRE( std::abs( root1 * root1 * root1 - root1 - 2.0 ) < 1e-12 );
+		REQUIRE( calls < 100 );
+
+		// Explicit nmax >= 64 via n0 = 20 (n1_2 ~ 49 => nmax = 69 >= 64)
+		calls = 0;
+		double root2 = solveItp( fCubic, 1.0, 2.0, 1e-15, 20, 0.2, fCubic( 1.0 ), fCubic( 2.0 ) );
+		REQUIRE( std::isfinite( root2 ) );
+		REQUIRE( std::abs( root2 * root2 * root2 - root2 - 2.0 ) < 1e-12 );
+		REQUIRE( calls < 100 );
+
+		// Zero, negative, and NaN epsilon values clamped safely (kurbo test_solve_itp_tiny_epsilon)
+		for( double eps : { 1e-24, 0.0, -1.0, std::numeric_limits<double>::quiet_NaN() } ) {
+			calls = 0;
+			double root = solveItp( fCubic, 1.0, 2.0, eps, 1, 0.2, fCubic( 1.0 ), fCubic( 2.0 ) );
+			REQUIRE( std::isfinite( root ) );
+			REQUIRE( std::abs( root * root * root - root - 2.0 ) < 1e-12 );
+			REQUIRE( calls < 100 );
+		}
+
+		// Subnormal bracket (kurbo test_solve_itp_subnormal): epsilon floor must allow subnormal precision
+		{
+			double bSub = 1e-308;
+			double epsSub = 1e-320;
+			auto fSub = [&]( double x ) { return x / bSub - 0.25; };
+			double rootSub = solveItp( fSub, 0.0, bSub, epsSub, 1, 0.2 / bSub, fSub( 0.0 ), fSub( bSub ) );
+			REQUIRE( std::abs( rootSub - 0.25 * bSub ) <= epsSub );
+		}
+
+		// Odd subnormal multiples: midpoint must sum before halving when finite so [5q, 9q] hits 7q within 2q of 8.5q
+		{
+			const double q = std::numeric_limits<double>::denorm_min();
+			auto fSubOdd = [&]( double x ) { return x / q - 8.5; };
+			double rootSubOdd = solveItp( fSubOdd, 5.0 * q, 9.0 * q, 2.0 * q, 1, 0.2, fSubOdd( 5.0 * q ), fSubOdd( 9.0 * q ) );
+			REQUIRE( std::abs( rootSubOdd - 8.5 * q ) <= 2.0 * q );
+		}
+
+		// Large magnitude bracket where epsilon < ULP(a) (1e-12 < ULP(1e6) ~ 1.16e-10)
+		calls = 0;
+		auto fLarge = [&]( double x ) {
+			++calls;
+			return ( x - 1e6 ) - 0.5;
+		};
+		double root4 = solveItp( fLarge, 1e6, 1e6 + 1.0, 1e-12, 1, 0.2, fLarge( 1e6 ), fLarge( 1e6 + 1.0 ) );
+		REQUIRE( std::isfinite( root4 ) );
+		REQUIRE( std::abs( root4 - ( 1e6 + 0.5 ) ) < 1e-8 );
+		REQUIRE( calls < 100 );
+
+		// Extreme [-DBL_MAX, DBL_MAX] bracket where scaledEpsilon overflows to +Inf:
+		// must fall back to bisection and converge within the O(log2(1/eps)) callback bound.
+		calls = 0;
+		const double big = std::numeric_limits<double>::max();
+		const double scale = std::ldexp( 1.0, 52 );
+		auto fExtreme = [&]( double x ) {
+			++calls;
+			return ( std::max( x, 0.0 ) / big ) * scale - 1.0;
+		};
+		double root5 = solveItp( fExtreme, -big, big, 0.0, 1, 0.2, fExtreme( -big ), fExtreme( big ) );
+		REQUIRE( std::isfinite( root5 ) );
+		REQUIRE( calls < 100 );
 	}
 
 	// Note: solveItp requires ya < 0 and yb > 0 as a precondition.

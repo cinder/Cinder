@@ -502,22 +502,30 @@ inline glm::tvec2<T> perp( const glm::tvec2<T>& v )
 template<typename T>
 inline int solveQuadraticStable( T c0, T c1, T c2, T result[2] )
 {
+	if( ! std::isfinite( c0 ) || ! std::isfinite( c1 ) || ! std::isfinite( c2 ) ) {
+		return 0;
+	}
+
 	constexpr T epsilon = T( 1e-12 );
 
 	if( std::abs( c2 ) < epsilon ) {
 		if( std::abs( c1 ) < epsilon ) {
 			return 0;
 		}
-		result[0] = -c0 / c1;
+		T root = -c0 / c1;
+		if( ! std::isfinite( root ) ) {
+			return 0;
+		}
+		result[0] = root;
 		return 1;
 	}
 
 	T disc = c1 * c1 - T( 4 ) * c2 * c0;
-	if( disc < 0 ) {
+	if( ! std::isfinite( disc ) || disc < T( 0 ) ) {
 		return 0;
 	}
 
-	if( disc == 0 ) {
+	if( disc == T( 0 ) ) {
 		result[0] = -c1 / ( T( 2 ) * c2 );
 		return 1;
 	}
@@ -535,14 +543,19 @@ inline int solveQuadraticStable( T c0, T c1, T c2, T result[2] )
 	return 2;
 }
 
-//! Solve cubic c0 + c1*x + c2*x² + c3*x³ = 0 using Blinn's method.
+//! Solve cubic c0 + c1*x + c2*x² + c3*x³ = 0 using Blinn's method (ported from kurbo::solve_cubic).
 //! More numerically stable than Cardano's formula, especially for three real roots.
-//! Returns number of real roots (1, 2, or 3). Results sorted in ascending order.
+//! Returns number of real roots (0, 1, 2, or 3). Results sorted in ascending order.
+//! Guards against non-finite inputs, intermediate discriminant overflows, and near-triple-root NaNs.
 //! Based on Jim Blinn's "How to Solve a Cubic Equation" (IEEE CG&A 2006-2007).
 //! @see solveCubic() for the classic Cardano formula
 template<typename T>
 inline int solveCubicStable( T c0, T c1, T c2, T c3, T result[3] )
 {
+	if( ! std::isfinite( c0 ) || ! std::isfinite( c1 ) || ! std::isfinite( c2 ) || ! std::isfinite( c3 ) ) {
+		return 0;
+	}
+
 	constexpr T ONETHIRD = T( 1.0 / 3.0 );
 
 	T c3_recip = T( 1.0 ) / c3;
@@ -550,75 +563,140 @@ inline int solveCubicStable( T c0, T c1, T c2, T c3, T result[3] )
 	T scaled_c1 = c1 * ( ONETHIRD * c3_recip );
 	T scaled_c0 = c0 * c3_recip;
 
-	if( !std::isfinite( scaled_c0 ) || !std::isfinite( scaled_c1 ) || !std::isfinite( scaled_c2 ) ) {
+	if( ! std::isfinite( scaled_c0 ) || ! std::isfinite( scaled_c1 ) || ! std::isfinite( scaled_c2 ) ) {
 		return solveQuadraticStable( c0, c1, c2, result );
 	}
 
-	// Blinn's d-form coefficients
-	T d0 = -scaled_c2 * scaled_c2 + scaled_c1;
-	T d1 = -scaled_c1 * scaled_c2 + scaled_c0;
+	// Blinn's d-form coefficients (using FMA as in kurbo::solve_cubic)
+	T d0 = std::fma( -scaled_c2, scaled_c2, scaled_c1 );
+	T d1 = std::fma( -scaled_c1, scaled_c2, scaled_c0 );
 	T d2 = scaled_c2 * scaled_c0 - scaled_c1 * scaled_c1;
 
 	T d = T( 4.0 ) * d0 * d2 - d1 * d1;  // Discriminant
-	T de = T( -2.0 ) * scaled_c2 * d0 + d1;
+	T de = std::fma( T( -2.0 ) * scaled_c2, d0, d1 );
 
-	if( d < 0 ) {
+	// Guard against intermediate overflow (e.g. nearly-quadratic cubics with tiny c3 like 1e-160).
+	// When d0 < 0 and de are finite (and not nearly-quadratic), cos(3*th) = -de / (2*(-d0)^(3/2))
+	// avoids overflowing d2 or d and stays exact in the three-root branch whenever |cos(3*th)| < 1.
+	T cos3Th = T( 0 );
+	bool useAcos = false;
+	if( ! std::isfinite( d0 ) || ! std::isfinite( d1 ) || ! std::isfinite( d2 ) || ! std::isfinite( de ) || ! std::isfinite( d ) ) {
+		if( std::isfinite( d0 ) && d0 < T( 0 ) && std::isfinite( de ) && d0 != -scaled_c2 * scaled_c2 ) {
+			cos3Th = ( -de / ( -d0 ) ) / ( T( 2.0 ) * std::sqrt( -d0 ) );
+			useAcos = ( std::isfinite( cos3Th ) && std::abs( cos3Th ) < T( 1.0 ) );
+		}
+		if( ! useAcos ) {
+			return solveQuadraticStable( c0, c1, c2, result );
+		}
+	}
+
+	// When d0 > 0, the depressed cubic t³ + 3*d0*t + de is strictly increasing and has a single real root;
+	// routing it here also avoids std::sqrt(-d0) NaNs when d rounds to >= 0 near a triple root.
+	if( ! useAcos && ( d < T( 0 ) || d0 > T( 0 ) ) ) {
 		// One real root - use Cardano-like formula
-		T sq = std::sqrt( T( -0.25 ) * d );
+		T sq = std::sqrt( std::max( T( 0 ), T( -0.25 ) * d ) );
 		T r = T( -0.5 ) * de;
 		T t1 = std::cbrt( r + sq ) + std::cbrt( r - sq );
 		result[0] = t1 - scaled_c2;
 		return 1;
 	}
-	else if( d == 0 ) {
+	else if( ! useAcos && d == T( 0 ) ) {
 		// Two real roots (one repeated)
-		T t1 = std::copysign( std::sqrt( -d0 ), de );
+		T t1 = std::copysign( std::sqrt( std::max( T( 0 ), -d0 ) ), de );
 		result[0] = t1 - scaled_c2;
 		result[1] = T( -2.0 ) * t1 - scaled_c2;
-		if( result[0] > result[1] ) std::swap( result[0], result[1] );
+		if( result[0] > result[1] ) {
+			std::swap( result[0], result[1] );
+		}
 		return 2;
 	}
 	else {
 		// Three real roots - use trigonometric method to avoid complex arithmetic
-		T th = std::atan2( std::sqrt( d ), -de ) * ONETHIRD;
+		T th = ( useAcos ? std::acos( cos3Th ) : std::atan2( std::sqrt( d ), -de ) ) * ONETHIRD;
 		T th_cos = std::cos( th );
 		T th_sin = std::sin( th );
 		T ss3 = th_sin * std::sqrt( T( 3.0 ) );
-		T t = T( 2.0 ) * std::sqrt( -d0 );
+		T t = T( 2.0 ) * std::sqrt( std::max( T( 0 ), -d0 ) );
 
-		result[0] = t * th_cos - scaled_c2;
-		result[1] = t * T( 0.5 ) * ( -th_cos + ss3 ) - scaled_c2;
-		result[2] = t * T( 0.5 ) * ( -th_cos - ss3 ) - scaled_c2;
+		result[0] = std::fma( t, th_cos, -scaled_c2 );
+		result[1] = std::fma( t, T( 0.5 ) * ( -th_cos + ss3 ), -scaled_c2 );
+		result[2] = std::fma( t, T( 0.5 ) * ( -th_cos - ss3 ), -scaled_c2 );
 
-		if( result[0] > result[1] ) std::swap( result[0], result[1] );
-		if( result[1] > result[2] ) std::swap( result[1], result[2] );
-		if( result[0] > result[1] ) std::swap( result[0], result[1] );
+		if( result[0] > result[1] ) {
+			std::swap( result[0], result[1] );
+		}
+		if( result[1] > result[2] ) {
+			std::swap( result[1], result[2] );
+		}
+		if( result[0] > result[1] ) {
+			std::swap( result[0], result[1] );
+		}
 		return 3;
 	}
 }
 
 //! ITP (Interpolate-Truncate-Project) root finding. Finds x in [\a a, \a b] where f(x) = 0.
 //! Hybrid bisection/regula-falsi with guaranteed worst-case convergence. Requires \a ya = f(a) < 0 and \a yb = f(b) > 0.
-//! Ported from kurbo. Reference: https://en.wikipedia.org/wiki/ITP_Method
+//! Ported from kurbo (including PR #609 epsilon robustness). Reference: https://en.wikipedia.org/wiki/ITP_Method
 template<typename T, typename F>
 inline T solveItp( F&& f, T a, T b, T epsilon, int n0, T k1, T ya, T yb )
 {
-	T n1_2 = std::max( T( 0 ), std::ceil( std::log2( ( b - a ) / epsilon ) ) - T( 1 ) );
-	int nmax = n0 + static_cast<int>( n1_2 );
-	T scaledEpsilon = epsilon * static_cast<T>( 1ull << nmax );
+	auto midpoint = []( T lo, T hi ) -> T {
+		T sum = lo + hi;
+		return std::isfinite( sum ) ? ( T( 0.5 ) * sum ) : ( T( 0.5 ) * lo + T( 0.5 ) * hi );
+	};
+	auto halfSpan = []( T lo, T hi ) -> T {
+		T diff = hi - lo;
+		return std::isfinite( diff ) ? ( T( 0.5 ) * diff ) : ( T( 0.5 ) * hi - T( 0.5 ) * lo );
+	};
 
-	while( b - a > T( 2 ) * epsilon ) {
-		T x1_2 = T( 0.5 ) * ( a + b );
-		T r = scaledEpsilon - T( 0.5 ) * ( b - a );
-		T xf = ( yb * a - ya * b ) / ( yb - ya );
-		T sigma = x1_2 - xf;
-		T delta = k1 * ( b - a ) * ( b - a );
-		T xt = ( delta <= std::abs( x1_2 - xf ) )
-			? xf + std::copysign( delta, sigma )
-			: x1_2;
-		T xitp = ( std::abs( xt - x1_2 ) <= r )
-			? xt
-			: x1_2 - std::copysign( r, sigma );
+	if( ! std::isfinite( a ) || ! std::isfinite( b ) || a >= b ) {
+		return midpoint( a, b );
+	}
+
+	// Protect against unreasonably small (unattainable) epsilon values (kurbo PR #609)
+	T magnitude = std::max( std::abs( a ), std::abs( b ) );
+	T minEps = std::max( std::numeric_limits<T>::epsilon() * magnitude, std::numeric_limits<T>::denorm_min() );
+	if( ! std::isfinite( epsilon ) || epsilon < minEps ) {
+		epsilon = minEps;
+	}
+
+	int safeN0 = std::clamp( n0, 0, 64 );
+	T halfWidth = halfSpan( a, b );
+	T ratio = halfWidth / epsilon;
+	int n1_2 = ( std::isfinite( ratio ) && ratio > T( 1 ) ) ? static_cast<int>( std::ceil( std::log2( ratio ) ) ) : 0;
+	int expShift = safeN0 + std::max( 0, n1_2 );
+	T scaledEpsilon = std::ldexp( epsilon, expShift );
+
+	while( halfWidth > epsilon ) {
+		T x1_2 = midpoint( a, b );
+		T xitp;
+		if( ! std::isfinite( scaledEpsilon ) ) {
+			// If the initial projection schedule overflowed on an extreme bracket (e.g. [-DBL_MAX, DBL_MAX]),
+			// bisect cleanly until expShift brings scaledEpsilon back into finite range.
+			xitp = x1_2;
+		}
+		else {
+			// Clamp r >= 0 against floating-point precision issues (kurbo PR #609)
+			T r = std::max( scaledEpsilon - halfWidth, T( 0 ) );
+			T denom = yb - ya;
+			T xf = ( std::isfinite( denom ) && denom != T( 0 ) ) ? ( a + T( 2 ) * ( ( -ya / denom ) * halfWidth ) ) : x1_2;
+			if( ! std::isfinite( xf ) || xf < a || xf > b ) {
+				xf = x1_2;
+			}
+			T sigma = x1_2 - xf;
+			T width = b - a;
+			T delta = ( std::isfinite( width ) && std::isfinite( k1 ) ) ? ( k1 * width * width ) : T( 0 );
+			T xt = ( std::isfinite( delta ) && delta <= std::abs( sigma ) ) ? ( xf + std::copysign( delta, sigma ) ) : x1_2;
+			xitp = ( std::abs( xt - x1_2 ) <= r ) ? xt : ( x1_2 - std::copysign( r, sigma ) );
+		}
+
+		if( ! std::isfinite( xitp ) || xitp <= a || xitp >= b ) {
+			xitp = x1_2;
+			if( xitp <= a || xitp >= b ) {
+				break;
+			}
+		}
 		T yitp = f( xitp );
 		if( yitp > 0 ) {
 			b = xitp;
@@ -631,9 +709,16 @@ inline T solveItp( F&& f, T a, T b, T epsilon, int n0, T k1, T ya, T yb )
 		else {
 			return xitp;
 		}
-		scaledEpsilon *= T( 0.5 );
+		--expShift;
+		if( std::isfinite( scaledEpsilon ) ) {
+			scaledEpsilon *= T( 0.5 );
+		}
+		else {
+			scaledEpsilon = std::ldexp( epsilon, expShift );
+		}
+		halfWidth = halfSpan( a, b );
 	}
-	return T( 0.5 ) * ( a + b );
+	return midpoint( a, b );
 }
 
 //! Evaluate quadratic Bezier at parameter t using de Casteljau's algorithm
