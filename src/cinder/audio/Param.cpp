@@ -78,8 +78,6 @@ void Param::setValue( float value )
 
 EventRef Param::applyRamp( float valueEnd, double rampSeconds, const Options &options )
 {
-	initInternalBuffer();
-
 	auto ctx = getContext();
 	double timeBegin = ( options.getBeginTime() >= 0 ? options.getBeginTime() : ctx->getNumProcessedSeconds() + options.getDelay() );
 	double timeEnd = timeBegin + rampSeconds;
@@ -91,6 +89,7 @@ EventRef Param::applyRamp( float valueEnd, double rampSeconds, const Options &op
 
 	lock_guard<mutex> lock( ctx->getMutex() );
 
+	initInternalBuffer();
 	removeEventsAt( timeBegin );
 	if( mProcessor )
 		mProcessor.reset();
@@ -101,8 +100,6 @@ EventRef Param::applyRamp( float valueEnd, double rampSeconds, const Options &op
 
 EventRef Param::applyRamp( float valueBegin, float valueEnd, double rampSeconds, const Options &options )
 {
-	initInternalBuffer();
-
 	auto ctx = getContext();
 	double timeBegin = ( options.getBeginTime() >= 0 ? options.getBeginTime() : ctx->getNumProcessedSeconds() + options.getDelay() );
 	double timeEnd = timeBegin + rampSeconds;
@@ -114,6 +111,7 @@ EventRef Param::applyRamp( float valueBegin, float valueEnd, double rampSeconds,
 
 	lock_guard<mutex> lock( ctx->getMutex() );
 
+	initInternalBuffer();
 	removeEventsAt( timeBegin );
 	if( mProcessor )
 		mProcessor.reset();
@@ -124,8 +122,6 @@ EventRef Param::applyRamp( float valueBegin, float valueEnd, double rampSeconds,
 
 EventRef Param::appendRamp( float valueEnd, double rampSeconds, const Options &options )
 {
-	initInternalBuffer();
-
 	auto ctx = getContext();
 	auto endTimeAndValue = findEndTimeAndValue();
 	double timeBegin = ( options.getBeginTime() >= 0 ? options.getBeginTime() : endTimeAndValue.first + options.getDelay() );
@@ -137,14 +133,13 @@ EventRef Param::appendRamp( float valueEnd, double rampSeconds, const Options &o
 		event->mLabel = options.getLabel();
 
 	lock_guard<mutex> lock( ctx->getMutex() );
+	initInternalBuffer();
 	mEvents.push_back( event );
 	return event;
 }
 
 EventRef Param::appendRamp( float valueBegin, float valueEnd, double rampSeconds, const Options &options )
 {
-	initInternalBuffer();
-
 	auto ctx = getContext();
 	auto endTimeAndValue = findEndTimeAndValue();
 	double timeBegin = ( options.getBeginTime() >= 0 ? options.getBeginTime() : endTimeAndValue.first + options.getDelay() );
@@ -156,6 +151,7 @@ EventRef Param::appendRamp( float valueBegin, float valueEnd, double rampSeconds
 		event->mLabel = options.getLabel();
 
 	lock_guard<mutex> lock( ctx->getMutex() );
+	initInternalBuffer();
 	mEvents.push_back( event );
 	return event;
 }
@@ -165,10 +161,9 @@ void Param::setProcessor( const NodeRef &node )
 	if( ! node )
 		return;
 
-	initInternalBuffer();
-
 	lock_guard<mutex> lock( getContext()->getMutex() );
 
+	initInternalBuffer();
 	resetImpl();
 
 	// force node to be mono and initialize it
@@ -231,12 +226,15 @@ const float* Param::getValueArray()
 bool Param::eval()
 {
 	if( mProcessor ) {
+		initInternalBuffer();
 		mProcessor->pullInputs( &mInternalBuffer );
 		mValue = mInternalBuffer[mInternalBuffer.getNumFrames() - 1];
 		return true;
 	}
 	else {
 		auto ctx = getContext();
+		if( ! mEvents.empty() )
+			initInternalBuffer();
 		mIsVaryingThisBlock = eval( ctx->getNumProcessedSeconds(), mInternalBuffer.getData(), mInternalBuffer.getSize(), ctx->getSampleRate() );
 		return mIsVaryingThisBlock;
 	}
@@ -372,8 +370,13 @@ void Param::removeEventsAt( double time )
 
 void Param::initInternalBuffer()
 {
-	if( mInternalBuffer.isEmpty() )
-		mInternalBuffer.setNumFrames( getContext()->getFramesPerBlock() );
+	auto ctx = getContext();
+	if( ! ctx )
+		return;
+
+	size_t framesPerBlock = ctx->getFramesPerBlock();
+	if( framesPerBlock > 0 && mInternalBuffer.getNumFrames() != framesPerBlock )
+		mInternalBuffer.setNumFrames( framesPerBlock );
 }
 
 ContextRef Param::getContext() const

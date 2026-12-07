@@ -27,6 +27,7 @@
 #include "cinder/audio/dsp/Converter.h"
 
 #include "cinder/Cinder.h"
+#include "cinder/Log.h"
 #include "cinder/app/AppBase.h"
 
 #include <sstream>
@@ -126,7 +127,7 @@ void Context::setMaster( Context *masterContext, DeviceManager *deviceManager )
 }
 
 Context::Context()
-	: mEnabled( false ), mAutoPullRequired( false ), mAutoPullCacheDirty( false ), mNumProcessedFrames( 0 ), mTimeDuringLastProcessLoop( -1.0 )
+	: mEnabled( false ), mAutoPullRequired( false ), mAutoPullCacheDirty( false ), mAutoPullTraversing( false ), mNumProcessedFrames( 0 ), mTimeDuringLastProcessLoop( -1.0 )
 {
 	if( ! sIsRegisteredForCleanup )
 		registerClearStatics();
@@ -199,6 +200,9 @@ void Context::enable()
 		output = getOutput();
 		if( ! output )
 			return;
+
+		if( mAutoPullNeedsReinit.load() )
+			initializeAllNodes();
 
 		// output may not yet be initialized if no Node's are connected to it.
 		if( ! output->isInitialized() )
@@ -318,11 +322,22 @@ void Context::connectionsDidChange( const NodeRef & /*node*/ )
 
 void Context::initializeAllNodes()
 {
+	// Note: callers must invoke this while the Context is disabled / graph-synchronized.
+	if( ! mAutoPulledNodes.empty() ) {
+		if( const auto &output = getOutput() ) {
+			size_t framesPerBlock = output->getOutputFramesPerBlock();
+			if( framesPerBlock > 0 && mAutoPullBuffer.getNumFrames() != framesPerBlock )
+				mAutoPullBuffer.setSize( framesPerBlock, std::max<size_t>( mAutoPullBuffer.getNumChannels(), 2 ) );
+		}
+	}
+
 	set<NodeRef> traversedNodes;
 	initRecursisve( mOutput, traversedNodes );
 
 	for( const auto& node : mAutoPulledNodes )
 		initRecursisve( node, traversedNodes );
+
+	mAutoPullNeedsReinit.store( false );
 }
 
 void Context::uninitializeAllNodes()
@@ -345,8 +360,31 @@ void Context::disconnectAllNodes()
 
 void Context::setOutput( const OutputNodeRef &output )
 {
+	unique_lock<recursive_mutex> enableLock( mEnableMutex, std::defer_lock );
+	if( ! isAudioThread() ) {
+		enableLock.lock();
+	}
+	else if( ! enableLock.try_lock() ) {
+		// A control thread is currently inside enable()/disable(); defer disable and avoid racing teardown.
+		CI_LOG_W( "Context::setOutput() called on the audio thread while an enable/disable transition is in progress; skipping." );
+		if( ! output )
+			disable();
+		return;
+	}
+
+	OutputNodeRef prevEnabled;
+	if( ! output ) {
+		prevEnabled = mEnabledOutput.lock();
+		if( isEnabled() || mEnabling )
+			disable();
+		if( mOutput && mOutput->isEnabled() )
+			mOutput->disable();
+	}
+
 	if( mOutput ) {
-		if( output && mOutput->getOutputFramesPerBlock() != output->getOutputFramesPerBlock() || mOutput->getOutputSampleRate() != output->getOutputSampleRate() ) {
+		if( ! output || mOutput->getOutputFramesPerBlock() != output->getOutputFramesPerBlock() || mOutput->getOutputSampleRate() != output->getOutputSampleRate() ) {
+			// Uninitialize the output first so any backend render thread is stopped/joined before upstream teardown.
+			uninitializeNode( mOutput );
 			// params changed used in sizing buffers, uninit all connected nodes so they can reconfigure
 			uninitializeAllNodes();
 		}
@@ -355,11 +393,35 @@ void Context::setOutput( const OutputNodeRef &output )
 			uninitializeNode( mOutput );
 		}
 	}
+	else if( ! output ) {
+		if( prevEnabled ) {
+			uninitializeNode( prevEnabled );
+			set<NodeRef> traversedNodes;
+			uninitRecursive( prevEnabled, traversedNodes );
+		}
+		if( ! mAutoPulledNodes.empty() )
+			uninitializeAllNodes();
+	}
 
 	mOutput = output;
+	mOutputGeneration.fetch_add( 1 );
 
 	if( mOutput )
 		initializeAllNodes();
+	else {
+		if( ! isAudioThread() )
+			mAudioThreadId.store( std::thread::id() );
+		if( ! mAutoPulledNodes.empty() )
+			mAutoPullNeedsReinit.store( true );
+	}
+}
+
+bool Context::isActiveOutput( const OutputNode *output ) const
+{
+	lock_guard<recursive_mutex> lock( mEnableMutex );
+	if( mOutput )
+		return mOutput.get() == output;
+	return mEnabledOutput.lock().get() == output;
 }
 
 const OutputNodeRef& Context::getOutput()
@@ -434,9 +496,10 @@ void Context::preProcess()
 
 void Context::postProcess()
 {
+	const size_t framesPerBlock = mOutput ? mOutput->getOutputFramesPerBlock() : getFramesPerBlock();
 	processAutoPulledNodes();
-	postProcessScheduledEvents();
-	incrementFrameCount();
+	postProcessScheduledEvents( framesPerBlock );
+	mNumProcessedFrames += framesPerBlock;
 
 	mProcessTimer.stop();
 	mTimeDuringLastProcessLoop = mProcessTimer.getSeconds();
@@ -473,11 +536,6 @@ void Context::abortProcess()
 	mProcessTimer.stop();
 }
 
-void Context::incrementFrameCount()
-{
-	mNumProcessedFrames += getFramesPerBlock();
-}
-
 // ----------------------------------------------------------------------------------------------------
 // NodeAutoPullable Handling
 // ----------------------------------------------------------------------------------------------------
@@ -487,11 +545,13 @@ void Context::addAutoPulledNode( const NodeRef &node )
 	mAutoPulledNodes.insert( node );
 	mAutoPullRequired = true;
 	mAutoPullCacheDirty = true;
+	if( ! mAutoPullTraversing )
+		mAutoPullTraversal.reserve( mAutoPulledNodes.size() );
 
-	// if not done already, allocate a buffer for auto-pulling that is large enough for stereo processing
+	// if not done already, or if framesPerBlock changed while empty, size auto-pull buffer to match current block size
 	size_t framesPerBlock = getFramesPerBlock();
-	if( mAutoPullBuffer.getNumFrames() < framesPerBlock )
-		mAutoPullBuffer.setSize( framesPerBlock, 2 );
+	if( framesPerBlock > 0 && mAutoPullBuffer.getNumFrames() != framesPerBlock )
+		mAutoPullBuffer.setSize( framesPerBlock, std::max<size_t>( mAutoPullBuffer.getNumChannels(), 2 ) );
 }
 
 void Context::removeAutoPulledNode( const NodeRef &node )
@@ -500,8 +560,10 @@ void Context::removeAutoPulledNode( const NodeRef &node )
 	CI_VERIFY( result );
 
 	mAutoPullCacheDirty = true;
-	if( mAutoPulledNodes.empty() )
+	if( mAutoPulledNodes.empty() ) {
 		mAutoPullRequired = false;
+		mAutoPullNeedsReinit.store( false );
+	}
 }
 
 void Context::processAutoPulledNodes()
@@ -509,7 +571,25 @@ void Context::processAutoPulledNodes()
 	if( ! mAutoPullRequired )
 		return;
 
-	for( Node *node : getAutoPulledNodes() ) {
+	mAutoPullTraversal.clear();
+	mAutoPullTraversal.assign( mAutoPulledNodes.begin(), mAutoPulledNodes.end() );
+	mAutoPullTraversing = true;
+	struct TraversalGuard {
+		std::vector<NodeRef> &vec;
+		bool &traversing;
+		~TraversalGuard()
+		{
+			vec.clear();
+			traversing = false;
+		}
+	} traversalGuard{ mAutoPullTraversal, mAutoPullTraversing };
+
+	const size_t count = mAutoPullTraversal.size();
+	for( size_t i = 0; i < count; ++i ) {
+		NodeRef node = mAutoPullTraversal[i];
+		if( mAutoPulledNodes.find( node ) == mAutoPulledNodes.end() )
+			continue;
+
 		mAutoPullBuffer.setNumChannels( node->getNumChannels() );
 		node->pullInputs( &mAutoPullBuffer );
 		if( ! node->getProcessesInPlace() )
@@ -521,8 +601,10 @@ const std::vector<Node *>& Context::getAutoPulledNodes()
 {
 	if( mAutoPullCacheDirty ) {
 		mAutoPullCache.clear();
+		mAutoPullCache.reserve( mAutoPulledNodes.size() );
 		for( const NodeRef &node : mAutoPulledNodes )
 			mAutoPullCache.push_back( node.get() );
+		mAutoPullCacheDirty = false;
 	}
 	return mAutoPullCache;
 }
@@ -590,14 +672,14 @@ void Context::preProcessScheduledEvents()
 	}
 }
 
-void Context::postProcessScheduledEvents()
+void Context::postProcessScheduledEvents( size_t framesPerBlock )
 {
 	for( auto eventIt = mScheduledEvents.begin(); eventIt != mScheduledEvents.end(); /* */ ) {
 		if( eventIt->mProcessingEvent ) {
 			// reset process frame range to an entire block
 			auto &range = eventIt->mNode->mProcessFramesRange;
 			range.first = 0;
-			range.second = getFramesPerBlock();
+			range.second = framesPerBlock;
 
 			bool callAfter = ! eventIt->mCallFuncBeforeProcess;
 			auto fn = std::move( eventIt->mFunc );

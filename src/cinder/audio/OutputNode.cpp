@@ -26,6 +26,7 @@
 #include "cinder/audio/Utilities.h"
 #include "cinder/audio/Exception.h"
 
+#include <limits>
 #include <string>
 
 using namespace std;
@@ -92,11 +93,30 @@ OutputDeviceNode::OutputDeviceNode( const DeviceRef &device, const Format &forma
 	}
 
 	// listen to the notifications sent by device property changes in order to update the audio graph.
-	mWillChangeConn = mDevice->getSignalParamsWillChange().connect( bind( &OutputDeviceNode::deviceParamsWillChange, this ) );
-	mDidChangeConn = mDevice->getSignalParamsDidChange().connect( bind( &OutputDeviceNode::deviceParamsDidChange, this ) );
+	// Use highest priority so OutputDeviceNode always disables/uninitializes (and later re-initializes) before user slots run.
+	mWillChangeConn = mDevice->getSignalParamsWillChange().connect( std::numeric_limits<int>::max(), bind( &OutputDeviceNode::deviceParamsWillChange, this ) );
+	mDidChangeConn = mDevice->getSignalParamsDidChange().connect( std::numeric_limits<int>::max(), bind( &OutputDeviceNode::deviceParamsDidChange, this ) );
 
-	mInterruptionBeganConn = Context::deviceManager()->getSignalInterruptionBegan().connect( [this] { disable(); } );
-	mInterruptionEndedConn = Context::deviceManager()->getSignalInterruptionEnded().connect( [this] { enable(); } );
+	mInterruptionBeganConn = Context::deviceManager()->getSignalInterruptionBegan().connect( [this] {
+		NodeRef self = weak_from_this().lock();
+		if( ! self )
+			return;
+		if( auto ctx = getContext() ) {
+			lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
+			if( ctx->isActiveOutput( this ) )
+				disable();
+		}
+	} );
+	mInterruptionEndedConn = Context::deviceManager()->getSignalInterruptionEnded().connect( [this] {
+		NodeRef self = weak_from_this().lock();
+		if( ! self )
+			return;
+		if( auto ctx = getContext() ) {
+			lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
+			if( ctx->isActiveOutput( this ) )
+				enable();
+		}
+	} );
 
 	size_t deviceNumChannels = mDevice->getNumOutputChannels();
 
@@ -113,17 +133,76 @@ OutputDeviceNode::OutputDeviceNode( const DeviceRef &device, const Format &forma
 
 void OutputDeviceNode::deviceParamsWillChange()
 {
+	NodeRef self = weak_from_this().lock();
+	if( ! self )
+		return;
+
+	auto ctx = getContext();
+	if( ! ctx ) {
+		mWasEnabledBeforeParamsChange = false;
+		mHandledParamsWillChange = false;
+		return;
+	}
+
+	lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
+	if( ! ctx->isActiveOutput( this ) ) {
+		mWasEnabledBeforeParamsChange = false;
+		mHandledParamsWillChange = false;
+		return;
+	}
+
+	mHandledParamsWillChange = true;
+	mParamsChangeOutputGen = ctx->mOutputGeneration.load();
 	mWasEnabledBeforeParamsChange = isEnabled();
 
-	getContext()->disable();
-	getContext()->uninitializeAllNodes();
+	ctx->disable();
+	if( isEnabled() )
+		disable();
+	ctx->uninitializeNode( self );
+	ctx->uninitializeAllNodes();
 }
 
 void OutputDeviceNode::deviceParamsDidChange()
 {
-	getContext()->initializeAllNodes();
+	NodeRef self = weak_from_this().lock();
+	if( ! self )
+		return;
 
-	getContext()->setEnabled( mWasEnabledBeforeParamsChange );
+	auto ctx = getContext();
+	if( ! ctx ) {
+		mHandledParamsWillChange = false;
+		mWasEnabledBeforeParamsChange = false;
+		return;
+	}
+
+	lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
+	const bool handled = mHandledParamsWillChange;
+	const uint64_t expectedGen = mParamsChangeOutputGen;
+	const bool wasEnabled = mWasEnabledBeforeParamsChange;
+	mHandledParamsWillChange = false;
+	mWasEnabledBeforeParamsChange = false;
+
+	if( handled ) {
+		if( ctx->mOutputGeneration.load() != expectedGen )
+			return;
+		ctx->initializeAllNodes();
+		ctx->setEnabled( wasEnabled );
+		if( ! wasEnabled && isEnabled() )
+			disable();
+	}
+	else if( ctx->isActiveOutput( this ) ) {
+		// Some backends (e.g. PulseAudio) may emit a second didChange after a combined sample-rate + block-size update.
+		const bool currentlyEnabled = isEnabled();
+		ctx->disable();
+		if( isEnabled() )
+			disable();
+		ctx->uninitializeNode( self );
+		ctx->uninitializeAllNodes();
+		ctx->initializeAllNodes();
+		ctx->setEnabled( currentlyEnabled );
+		if( ! currentlyEnabled && isEnabled() )
+			disable();
+	}
 }
 
 size_t OutputDeviceNode::getOutputSampleRate()
