@@ -582,9 +582,23 @@ CubicOffset::CubicOffset( const CubicBezD& c, double d, double tolerance )
 
 double CubicOffset::cuspSign( double t ) const
 {
-	glm::dvec2 ds = mQ.eval( t );
-	double	   ds2 = glm::length2( ds );
-	return ( ( mC2 * t + mC1 ) * t + mC0 ) / ( ds2 * std::sqrt( ds2 ) ) + 1.0;
+	double y = ( mC2 * t + mC1 ) * t + mC0;
+	double ds2 = glm::length2( mQ.eval( t ) );
+	double ds = std::sqrt( ds2 );
+	double denom = ds2 * ds;
+	if( ! std::isfinite( denom ) || denom <= 0.0 ) {
+		if( ! std::isfinite( y ) || std::isinf( denom ) ) {
+			return 1.0;
+		}
+		// At a stationary point Q(t*) == 0, y(t) == mC2 * (t - t*)^2 so y / |Q|^3 -> sign(mC2) * inf.
+		double signSrc = ( y != 0.0 ) ? y : mC2;
+		return ( ! std::isfinite( signSrc ) || signSrc == 0.0 ) ? 1.0 : std::copysign( 1e12, signSrc );
+	}
+	double val = y / denom + 1.0;
+	if( ! std::isfinite( val ) ) {
+		return std::isfinite( y ) ? std::copysign( 1e12, y ) : 1.0;
+	}
+	return val;
 }
 
 double CubicOffset::endpointCusp( const glm::dvec2& tan, double y ) const
@@ -695,11 +709,14 @@ std::pair<double, double> CubicOffset::refineLeastSquares( const OffsetRec& rec,
 	}
 
 	double det = aa * bb - ab * ab;
-	if( std::abs( det ) < 1e-12 ) {
+	if( std::abs( det ) < 1e-12 || mD == 0.0 ) {
 		return { a, b };
 	}
 
 	double idet = 1.0 / ( mD * det );
+	if( ! std::isfinite( idet ) ) {
+		return { a, b };
+	}
 	double deltaA = idet * ( ac * bb - ab * bc );
 	double deltaB = idet * ( aa * bc - ac * ab );
 
@@ -1182,6 +1199,7 @@ void StrokeContext::finish( const StrokeStyle& style, double tolerance )
 			break;
 		case Cap::Round:
 			roundCap( mOutput, tolerance, mStartPt, mStartNorm );
+			mOutput.closePath();
 			break;
 		case Cap::Square:
 			squareCap( mOutput, true, mStartPt, mStartNorm );
@@ -1254,7 +1272,12 @@ void StrokeContext::finishClosed( const StrokeStyle& style, double tolerance )
 
 void StrokeContext::doJoin( const StrokeStyle& style, const glm::dvec2& tan0, double tolerance )
 {
-	double	   scale = 0.5 * style.getWidth() / glm::length( tan0 );
+	double tanLen = glm::length( tan0 );
+	if( ! std::isfinite( tanLen ) || tanLen <= 0.0 ) {
+		return;
+	}
+
+	double	   scale = 0.5 * style.getWidth() / tanLen;
 	glm::dvec2 norm = scale * glm::dvec2( -tan0.y, tan0.x );
 	glm::dvec2 p0 = mLastPt;
 
@@ -1280,8 +1303,10 @@ void StrokeContext::doJoin( const StrokeStyle& style, const glm::dvec2& tan0, do
 
 				case Join::Miter:
 					{
-						if( 2.0 * hypot < ( hypot + dotVal ) * style.getMiterLimit() * style.getMiterLimit() ) {
-							double	   lastScale = 0.5 * style.getWidth() / glm::length( ab );
+						double miterLimit = style.getMiterLimit();
+						double abLen = glm::length( ab );
+						if( std::isfinite( miterLimit ) && miterLimit > 0.0 && std::isfinite( abLen ) && abLen > 0.0 && 2.0 * hypot < ( hypot + dotVal ) * miterLimit * miterLimit ) {
+							double	   lastScale = 0.5 * style.getWidth() / abLen;
 							glm::dvec2 lastNorm = lastScale * glm::dvec2( -ab.y, ab.x );
 
 							if( crossVal > 0.0 ) {
@@ -1326,7 +1351,12 @@ void StrokeContext::doJoin( const StrokeStyle& style, const glm::dvec2& tan0, do
 
 void StrokeContext::doLine( const StrokeStyle& style, const glm::dvec2& tangent, const glm::dvec2& p1 )
 {
-	double	   scale = 0.5 * style.getWidth() / glm::length( tangent );
+	double tanLen = glm::length( tangent );
+	if( ! std::isfinite( tanLen ) || tanLen <= 0.0 ) {
+		mLastPt = p1;
+		return;
+	}
+	double	   scale = 0.5 * style.getWidth() / tanLen;
 	glm::dvec2 norm = scale * glm::dvec2( -tangent.y, tangent.x );
 	mForwardPath.lineTo( p1 - norm );
 	mBackwardPath.lineTo( p1 + norm );
@@ -1442,16 +1472,23 @@ void StrokeContext::doLinear( const StrokeStyle& style, const CubicBezD& c, doub
 			double	   z = mt * ( mt * mt * p[0] + 3.0 * t * ( mt * p[1] + t * p[2] ) ) + t * t * t * p[3];
 			glm::dvec2 pt = refPt + z * refVec;
 			glm::dvec2 tan = pt - mLastPt;
-			doJoin( roundStyle, tan, tolerance );
-			doLine( roundStyle, tan, pt );
-			mLastTan = tan;
+			if( glm::length2( tan ) > 0.0 ) {
+				doJoin( roundStyle, tan, tolerance );
+				doLine( roundStyle, tan, pt );
+				mLastTan = tan;
+			}
 		}
 	}
 
 	glm::dvec2 tan = c.p3 - mLastPt;
-	doJoin( roundStyle, tan, tolerance );
-	doLine( roundStyle, tan, c.p3 );
-	mLastTan = tan;
+	if( glm::length2( tan ) > 0.0 ) {
+		doJoin( roundStyle, tan, tolerance );
+		doLine( roundStyle, tan, c.p3 );
+		mLastTan = tan;
+	}
+	else {
+		mLastPt = c.p3;
+	}
 	doJoin( roundStyle, tan1, tolerance );
 }
 
@@ -1922,14 +1959,19 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 
 BezPathD strokeInternal( const BezPathD& path, const StrokeStyle& style, double tolerance )
 {
+	if( ! std::isfinite( style.getWidth() ) || style.getWidth() <= 0.0 || ! std::isfinite( tolerance ) ) {
+		return BezPathD();
+	}
+
+	double		  safeTolerance = std::max( tolerance, 0.0 );
 	StrokeContext ctx;
-	ctx.mJoinThresh = 2.0 * tolerance / style.getWidth();
+	ctx.mJoinThresh = 2.0 * safeTolerance / style.getWidth();
 
 	if( style.getDashPattern().empty() ) {
 		for( const auto& el : path ) {
-			ctx.processElement( el, style, tolerance );
+			ctx.processElement( el, style, safeTolerance );
 		}
-		ctx.finish( style, tolerance );
+		ctx.finish( style, safeTolerance );
 	}
 	else {
 		// For dashed strokes, each dash uses startCap/endCap from the style
@@ -1938,9 +1980,9 @@ BezPathD strokeInternal( const BezPathD& path, const StrokeStyle& style, double 
 
 		BezPathD dashedPath = dashInternal( path, style.getDashOffset(), style.getDashPattern() );
 		for( const auto& el : dashedPath ) {
-			ctx.processElement( el, dashStyle, tolerance );
+			ctx.processElement( el, dashStyle, safeTolerance );
 		}
-		ctx.finish( dashStyle, tolerance );
+		ctx.finish( dashStyle, safeTolerance );
 	}
 	return ctx.output();
 }
@@ -2113,15 +2155,21 @@ void OffsetContext::emitJoin( const glm::dvec2& corner, const glm::dvec2& prevTa
 			}
 		case Join::Miter:
 			{
+				double absDist = std::abs( mDistance );
+				if( absDist <= 0.0 || ! std::isfinite( absDist ) ) {
+					mOutput.lineTo( offsetPoint( corner, nextTan ) );
+					break;
+				}
+
 				// Compute miter point (intersection of offset lines)
 				glm::dvec2 miterPt = computeIntersection( corner, prevTan, nextTan );
 
 				// Check miter limit: ratio of miter length to offset distance
 				glm::dvec2 prevEnd = offsetPoint( corner, prevTan );
 				double	   miterLen = glm::length( miterPt - prevEnd );
-				double	   miterRatio = miterLen / std::abs( mDistance );
+				double	   miterRatio = miterLen / absDist;
 
-				if( miterRatio <= mMiterLimit ) {
+				if( std::isfinite( miterRatio ) && miterRatio <= mMiterLimit ) {
 					// Within limit: draw to miter point, then to next segment start
 					mOutput.lineTo( miterPt );
 					glm::dvec2 nextStart = offsetPoint( corner, nextTan );
@@ -2498,6 +2546,12 @@ Path2d Path2d::calcOffset( float distance, Join join, float miterLimit, float to
 
 Shape2d Path2d::calcStroke( const StrokeStyle& style, float tolerance ) const
 {
+	for( const auto& pt : mPoints ) {
+		if( ! std::isfinite( pt.x ) || ! std::isfinite( pt.y ) ) {
+			return Shape2d();
+		}
+	}
+
 	BezPathD bezPath = toDoublePrecision( *this );
 
 	BezPathD result = strokeInternal( bezPath, style, static_cast<double>( tolerance ) );

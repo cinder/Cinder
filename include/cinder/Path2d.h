@@ -282,12 +282,12 @@ class CI_API Path2d {
 
 	//! Result of a path-to-path intersection search
 	struct Intersection {
-		float t1;           //!< Parameter value on this path (in range [0, numSegments])
-		float t2;           //!< Parameter value on the other path (in range [0, numSegments])
-		vec2  point;        //!< The intersection point
-		size_t segment1;    //!< Segment index on this path
-		size_t segment2;    //!< Segment index on the other path
-		size_t contour2;    //!< Contour index of the other path (when intersecting with Shape2d, otherwise 0)
+		float  t1 = 0.0f;          //!< Parameter value on this path (in range [0, numSegments])
+		float  t2 = 0.0f;          //!< Parameter value on the other path (in range [0, numSegments])
+		vec2   point = vec2( 0 );  //!< The intersection point
+		size_t segment1 = 0;       //!< Segment index on this path
+		size_t segment2 = 0;       //!< Segment index on the other path
+		size_t contour2 = 0;       //!< Contour index of the other path (when intersecting with Shape2d, otherwise 0)
 	};
 
 	//! Find all points where this path intersects with \a other. \a tolerance controls approximation accuracy.
