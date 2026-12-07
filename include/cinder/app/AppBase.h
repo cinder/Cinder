@@ -399,6 +399,8 @@ class CI_API AppBase {
 
 	//! Returns a reference to the App's boost::asio::io_service()
 	asio::io_context&	io_context() { return *mIo; }
+	//! Returns a weak_ptr to the App's io_context for safe cross-thread async posting without holding a raw AppBase pointer.
+	std::weak_ptr<asio::io_context>	getWeakIoContext() const { return mIo; }
 
 	//! Executes a std::function on the App's primary thread ahead of the next update()
 	void	dispatchAsync( const std::function<void()> &fn );

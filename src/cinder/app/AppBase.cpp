@@ -155,7 +155,12 @@ AppBase::AppBase()
 
 AppBase::~AppBase()
 {
-	mIo->stop();
+	if( mIo )
+		mIo->stop();
+	mIoWork.reset();
+	mIo.reset();
+	if( sInstance == this )
+		sInstance = nullptr;
 }
 
 AppBase* AppBase::get() 
@@ -257,6 +262,9 @@ void AppBase::privateUpdate__()
 
 void AppBase::emitCleanup()
 {
+	mQuitRequested = true;
+	if( mIo )
+		mIo->stop();
 	mSignalCleanup.emit();
 	cleanup();
 }
