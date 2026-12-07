@@ -1536,6 +1536,21 @@ double elementArclen( const PathEl& el, const glm::dvec2& prevPt )
 	return 0.0;
 }
 
+glm::dvec2 elementEndPoint( const PathEl& el )
+{
+	switch( el.type ) {
+		case Path2d::MOVETO:
+		case Path2d::LINETO:
+			return el.p1;
+		case Path2d::QUADTO:
+			return el.p2;
+		case Path2d::CUBICTO:
+			return el.p3;
+		default:
+			return glm::dvec2( 0.0 );
+	}
+}
+
 void splitElementLeft( const PathEl& el, const glm::dvec2& prevPt, double t, BezPathD& out )
 {
 	if( t <= 0.0 )
@@ -1591,7 +1606,8 @@ PathEl splitElementRight( const PathEl& el, const glm::dvec2& prevPt, double t )
 	if( t <= 0.0 )
 		return result;
 	if( t >= 1.0 ) {
-		result.p1 = result.p2 = result.p3 = el.p3;
+		glm::dvec2 endPt = elementEndPoint( el );
+		result.p1 = result.p2 = result.p3 = endPt;
 		return result;
 	}
 
@@ -1624,21 +1640,6 @@ PathEl splitElementRight( const PathEl& el, const glm::dvec2& prevPt, double t )
 			break;
 	}
 	return result;
-}
-
-glm::dvec2 elementEndPoint( const PathEl& el )
-{
-	switch( el.type ) {
-		case Path2d::MOVETO:
-		case Path2d::LINETO:
-			return el.p1;
-		case Path2d::QUADTO:
-			return el.p2;
-		case Path2d::CUBICTO:
-			return el.p3;
-		default:
-			return glm::dvec2( 0.0 );
-	}
 }
 
 double elementInvArclen( const PathEl& el, const glm::dvec2& prevPt, double targetLen )
@@ -1691,9 +1692,14 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 		return path;
 	}
 
-	double offset = std::fmod( dashOffset, patternLen );
+	double fullPeriod = ( sanitizedPattern.size() % 2 == 0 ) ? patternLen : ( 2.0 * patternLen );
+	if( ! std::isfinite( fullPeriod ) || fullPeriod <= 0.0 ) {
+		return path;
+	}
+
+	double offset = std::isfinite( dashOffset ) ? std::fmod( static_cast<double>( dashOffset ), fullPeriod ) : 0.0;
 	if( offset < 0.0 ) {
-		offset += patternLen;
+		offset += fullPeriod;
 	}
 
 	BezPathD   result;
@@ -1705,109 +1711,125 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 	double dashRemaining = sanitizedPattern[0];
 	bool   isActive = true;
 
-	double remainingOffset = offset;
-	while( remainingOffset > 0.0 && dashRemaining <= remainingOffset ) {
-		remainingOffset -= dashRemaining;
-		dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
-		dashRemaining = sanitizedPattern[dashIdx];
-		isActive = ! isActive;
-	}
-	dashRemaining -= remainingOffset;
-
-	for( const auto& el : path ) {
-		if( el.type == Path2d::MOVETO ) {
-			dashIdx = 0;
-			dashRemaining = sanitizedPattern[0];
-			isActive = true;
-
-			remainingOffset = offset;
-			while( remainingOffset > 0.0 && dashRemaining <= remainingOffset ) {
-				remainingOffset -= dashRemaining;
+	auto advanceDashPhase = [&]( double dist ) {
+		if( ! std::isfinite( dist ) || dist <= 0.0 ) {
+			return;
+		}
+		double rem = std::fmod( dist, fullPeriod );
+		if( ! std::isfinite( rem ) || rem <= 0.0 ) {
+			return;
+		}
+		size_t maxSteps = ( sanitizedPattern.size() % 2 == 0 ) ? sanitizedPattern.size() : ( 2 * sanitizedPattern.size() );
+		for( size_t steps = 0; rem > 0.0 && dashRemaining <= rem && steps < maxSteps; ++steps ) {
+			rem -= dashRemaining;
+			dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
+			dashRemaining = sanitizedPattern[dashIdx];
+			isActive = ! isActive;
+		}
+		if( rem > 0.0 ) {
+			dashRemaining = std::max( 0.0, dashRemaining - rem );
+			if( dashRemaining <= 0.0 ) {
 				dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
 				dashRemaining = sanitizedPattern[dashIdx];
 				isActive = ! isActive;
 			}
-			dashRemaining -= remainingOffset;
+		}
+	};
 
-			currentPt = el.p1;
-			startPt = el.p1;
-			needMoveTo = true;
-			continue;
+	auto resetDashState = [&]() {
+		dashIdx = 0;
+		dashRemaining = sanitizedPattern[0];
+		isActive = true;
+		advanceDashPhase( offset );
+	};
+
+	auto emitFullElement = [&]( const PathEl& segEl ) {
+		switch( segEl.type ) {
+			case Path2d::LINETO:
+				result.lineTo( segEl.p1 );
+				break;
+			case Path2d::QUADTO:
+				result.quadTo( segEl.p1, segEl.p2 );
+				break;
+			case Path2d::CUBICTO:
+				result.curveTo( segEl.p1, segEl.p2, segEl.p3 );
+				break;
+			default:
+				break;
+		}
+	};
+
+	auto dashSegment = [&]( const PathEl& segEl ) {
+		constexpr size_t MAX_DASH_STEPS_PER_SEGMENT = 200000;
+
+		glm::dvec2 prevPt = currentPt;
+		PathEl	   remainingEl = segEl;
+		double	   segLen = elementArclen( segEl, prevPt );
+		if( ! std::isfinite( segLen ) || segLen <= 1e-12 ) {
+			return;
 		}
 
-		if( el.type == Path2d::CLOSE ) {
-			if( currentPt != startPt ) {
-				PathEl lineEl;
-				lineEl.type = Path2d::LINETO;
-				lineEl.p1 = startPt;
+		// Guard against pathological tiny dash patterns (e.g. 1e-18 where segRemaining -= dashRemaining
+		// is a floating-point no-op, or millions of sub-resolution dashes per segment).
+		// Emit the sub-resolution segment solid (standard graphics fallback) and advance dash phase.
+		double estimatedSteps = ( segLen / patternLen ) * static_cast<double>( sanitizedPattern.size() );
+		if( ! std::isfinite( estimatedSteps ) || estimatedSteps > static_cast<double>( MAX_DASH_STEPS_PER_SEGMENT ) || ( segLen - patternLen ) >= segLen ) {
+			if( needMoveTo ) {
+				result.moveTo( prevPt );
+				needMoveTo = false;
+			}
+			emitFullElement( segEl );
+			advanceDashPhase( segLen );
+			needMoveTo = ! isActive;
+			return;
+		}
 
-				glm::dvec2 prevPt = currentPt;
-				double	   segLen = glm::length( lineEl.p1 - prevPt );
-				if( ! std::isfinite( segLen ) ) {
-					continue; // Skip segments with infinite/NaN length
+		double segRemaining = segLen;
+		size_t cycleSteps = 0;
+		double cycleStartRemaining = segRemaining;
+		size_t totalSteps = 0;
+
+		while( segRemaining > 1e-12 ) {
+			if( totalSteps++ >= MAX_DASH_STEPS_PER_SEGMENT ) {
+				bool emittedTail = isActive;
+				if( emittedTail ) {
+					if( needMoveTo ) {
+						result.moveTo( prevPt );
+						needMoveTo = false;
+					}
+					emitFullElement( remainingEl );
 				}
-				double segRemaining = segLen;
+				advanceDashPhase( segRemaining );
+				needMoveTo = ! ( emittedTail && isActive );
+				break;
+			}
 
-				while( segRemaining > 1e-12 ) {
-					if( dashRemaining <= segRemaining ) {
-						double t = elementInvArclen( lineEl, prevPt, dashRemaining );
-						if( isActive ) {
-							if( needMoveTo ) {
-								result.moveTo( prevPt );
-								needMoveTo = false;
-							}
-							splitElementLeft( lineEl, prevPt, t, result );
+			if( dashRemaining <= segRemaining ) {
+				double t = elementInvArclen( remainingEl, prevPt, dashRemaining );
+				if( t >= 1.0 ) {
+					// Actual remaining curve length was <= dashRemaining (e.g. whole-curve quadrature overestimate).
+					// Emit remaining geometry if active and preserve any unconsumed dashRemaining for the next segment.
+					double actualLen = elementArclen( remainingEl, prevPt );
+					if( isActive ) {
+						if( needMoveTo ) {
+							result.moveTo( prevPt );
+							needMoveTo = false;
 						}
-						prevPt = prevPt + t * ( lineEl.p1 - prevPt );
-						segRemaining -= dashRemaining;
+						emitFullElement( remainingEl );
+					}
+					if( std::isfinite( actualLen ) && actualLen < dashRemaining - 1e-12 ) {
+						dashRemaining -= actualLen;
+					}
+					else {
 						dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
 						dashRemaining = sanitizedPattern[dashIdx];
 						isActive = ! isActive;
 						needMoveTo = true;
 					}
-					else {
-						if( isActive ) {
-							if( needMoveTo ) {
-								result.moveTo( prevPt );
-								needMoveTo = false;
-							}
-							result.lineTo( lineEl.p1 );
-						}
-						dashRemaining -= segRemaining;
-						segRemaining = 0.0;
-					}
+					segRemaining = 0.0;
+					continue;
 				}
-			}
-			currentPt = startPt;
-			needMoveTo = true;
-			continue;
-		}
 
-		glm::dvec2 prevPt = currentPt;
-		PathEl	   remainingEl = el;
-		double	   segLen = elementArclen( el, prevPt );
-		if( ! std::isfinite( segLen ) ) {
-			// Skip segments with infinite/NaN length, but update currentPt
-			switch( el.type ) {
-				case Path2d::LINETO:
-					currentPt = el.p1;
-					break;
-				case Path2d::QUADTO:
-					currentPt = el.p2;
-					break;
-				case Path2d::CUBICTO:
-					currentPt = el.p3;
-					break;
-				default:
-					break;
-			}
-			continue;
-		}
-		double segRemaining = segLen;
-
-		while( segRemaining > 1e-12 ) {
-			if( dashRemaining <= segRemaining ) {
-				double t = elementInvArclen( remainingEl, prevPt, dashRemaining );
 				if( isActive ) {
 					if( needMoveTo ) {
 						result.moveTo( prevPt );
@@ -1845,6 +1867,16 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 				dashRemaining = sanitizedPattern[dashIdx];
 				isActive = ! isActive;
 				needMoveTo = true;
+
+				if( ++cycleSteps >= sanitizedPattern.size() ) {
+					if( segRemaining >= cycleStartRemaining ) {
+						advanceDashPhase( segRemaining );
+						needMoveTo = true;
+						break;
+					}
+					cycleSteps = 0;
+					cycleStartRemaining = segRemaining;
+				}
 			}
 			else {
 				if( isActive ) {
@@ -1852,25 +1884,36 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 						result.moveTo( prevPt );
 						needMoveTo = false;
 					}
-					switch( remainingEl.type ) {
-						case Path2d::LINETO:
-							result.lineTo( remainingEl.p1 );
-							break;
-						case Path2d::QUADTO:
-							result.quadTo( remainingEl.p1, remainingEl.p2 );
-							break;
-						case Path2d::CUBICTO:
-							result.curveTo( remainingEl.p1, remainingEl.p2, remainingEl.p3 );
-							break;
-						default:
-							break;
-					}
+					emitFullElement( remainingEl );
 				}
 				dashRemaining -= segRemaining;
 				segRemaining = 0.0;
 			}
 		}
+	};
 
+	resetDashState();
+
+	for( const auto& el : path ) {
+		if( el.type == Path2d::MOVETO ) {
+			resetDashState();
+			currentPt = el.p1;
+			startPt = el.p1;
+			needMoveTo = true;
+			continue;
+		}
+
+		if( el.type == Path2d::CLOSE ) {
+			if( currentPt != startPt ) {
+				PathEl lineEl = PathEl::lineTo( startPt );
+				dashSegment( lineEl );
+			}
+			currentPt = startPt;
+			needMoveTo = true;
+			continue;
+		}
+
+		dashSegment( el );
 		currentPt = elementEndPoint( el );
 	}
 
