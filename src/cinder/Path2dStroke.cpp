@@ -1088,6 +1088,18 @@ void extendReversed( BezPathD& out, const BezPathD& elements )
 	}
 }
 
+struct StrokePathEl {
+	bool	   isDegenerate = false;
+	PathEl	   el;
+	glm::dvec2 tangent = glm::dvec2( 0.0 );
+
+	static StrokePathEl path( const PathEl& pathEl ) { return { false, pathEl, glm::dvec2( 0.0 ) }; }
+	static StrokePathEl degenerate( const glm::dvec2& point, const glm::dvec2& tan )
+	{
+		return { true, PathEl::lineTo( point ), tan };
+	}
+};
+
 class StrokeContext {
   public:
 	StrokeContext() = default;
@@ -1095,12 +1107,14 @@ class StrokeContext {
 	void			reset();
 	const BezPathD& output() const { return mOutput; }
 	void			processElement( const PathEl& el, const StrokeStyle& style, double tolerance );
+	void			processStrokeElement( const StrokePathEl& sel, const StrokeStyle& style, double tolerance );
 	void			finish( const StrokeStyle& style, double tolerance );
 	void			finishClosed( const StrokeStyle& style, double tolerance );
 
 	double mJoinThresh = 0.0;
 
   private:
+	void markDegenerate( const glm::dvec2& tangent );
 	void doJoin( const StrokeStyle& style, const glm::dvec2& tan0, double tolerance );
 	void doLine( const StrokeStyle& style, const glm::dvec2& tangent, const glm::dvec2& p1 );
 	void doCubic( const StrokeStyle& style, const CubicBezD& c, double tolerance );
@@ -1116,6 +1130,8 @@ class StrokeContext {
 	glm::dvec2 mStartTan = glm::dvec2( 0.0 );
 	glm::dvec2 mLastPt = glm::dvec2( 0.0 );
 	glm::dvec2 mLastTan = glm::dvec2( 0.0 );
+	bool	   mDegenerateSubpath = false;
+	glm::dvec2 mDegenerateTangent = glm::dvec2( 1.0, 0.0 );
 };
 
 void StrokeContext::reset()
@@ -1128,13 +1144,33 @@ void StrokeContext::reset()
 	mStartTan = glm::dvec2( 0.0 );
 	mLastPt = glm::dvec2( 0.0 );
 	mLastTan = glm::dvec2( 0.0 );
+	mDegenerateSubpath = false;
+	mDegenerateTangent = glm::dvec2( 1.0, 0.0 );
 	mJoinThresh = 0.0;
+}
+
+void StrokeContext::markDegenerate( const glm::dvec2& tangent )
+{
+	if( mForwardPath.empty() ) {
+		mDegenerateSubpath = true;
+		mDegenerateTangent = ( isFinite( tangent ) && glm::length2( tangent ) > 0.0 ) ? tangent : glm::dvec2( 1.0, 0.0 );
+	}
 }
 
 void StrokeContext::finish( const StrokeStyle& style, double tolerance )
 {
-	if( mForwardPath.empty() )
-		return;
+	if( mForwardPath.empty() ) {
+		bool wasDegenerate = mDegenerateSubpath;
+		mDegenerateSubpath = false;
+		if( ! wasDegenerate || ( style.getStartCap() == Cap::Butt && style.getEndCap() == Cap::Butt ) ) {
+			return;
+		}
+		mStartPt = mLastPt;
+		doJoin( style, mDegenerateTangent, tolerance );
+		if( mForwardPath.empty() ) {
+			return;
+		}
+	}
 
 	for( const auto& el : mForwardPath ) {
 		switch( el.type ) {
@@ -1212,8 +1248,10 @@ void StrokeContext::finish( const StrokeStyle& style, double tolerance )
 
 void StrokeContext::finishClosed( const StrokeStyle& style, double tolerance )
 {
-	if( mForwardPath.empty() )
+	if( mForwardPath.empty() ) {
+		finish( style, tolerance );
 		return;
+	}
 
 	doJoin( style, mStartTan, tolerance );
 
@@ -1282,6 +1320,7 @@ void StrokeContext::doJoin( const StrokeStyle& style, const glm::dvec2& tan0, do
 	glm::dvec2 p0 = mLastPt;
 
 	if( mForwardPath.empty() ) {
+		mDegenerateSubpath = false;
 		mForwardPath.moveTo( p0 - norm );
 		mBackwardPath.moveTo( p0 + norm );
 		mStartTan = tan0;
@@ -1492,6 +1531,17 @@ void StrokeContext::doLinear( const StrokeStyle& style, const CubicBezD& c, doub
 	doJoin( roundStyle, tan1, tolerance );
 }
 
+void StrokeContext::processStrokeElement( const StrokePathEl& sel, const StrokeStyle& style, double tolerance )
+{
+	if( sel.isDegenerate ) {
+		mLastPt = sel.el.p1;
+		markDegenerate( sel.tangent );
+	}
+	else {
+		processElement( sel.el, style, tolerance );
+	}
+}
+
 void StrokeContext::processElement( const PathEl& el, const StrokeStyle& style, double tolerance )
 {
 	glm::dvec2 p0 = mLastPt;
@@ -1510,6 +1560,9 @@ void StrokeContext::processElement( const PathEl& el, const StrokeStyle& style, 
 				mLastTan = tangent;
 				doLine( style, tangent, el.p1 );
 			}
+			else {
+				markDegenerate( glm::dvec2( 0.0 ) );
+			}
 			break;
 
 		case Path2d::QUADTO:
@@ -1525,6 +1578,9 @@ void StrokeContext::processElement( const PathEl& el, const StrokeStyle& style, 
 				doCubic( style, c, tolerance );
 				mLastTan = tan1;
 			}
+			else {
+				markDegenerate( glm::dvec2( 0.0 ) );
+			}
 			break;
 
 		case Path2d::CUBICTO:
@@ -1536,6 +1592,9 @@ void StrokeContext::processElement( const PathEl& el, const StrokeStyle& style, 
 				doCubic( style, c, tolerance );
 				mLastTan = tan1;
 			}
+			else {
+				markDegenerate( glm::dvec2( 0.0 ) );
+			}
 			break;
 
 		case Path2d::CLOSE:
@@ -1544,6 +1603,9 @@ void StrokeContext::processElement( const PathEl& el, const StrokeStyle& style, 
 				doJoin( style, tangent, tolerance );
 				mLastTan = tangent;
 				doLine( style, tangent, mStartPt );
+			}
+			else {
+				markDegenerate( glm::dvec2( 0.0 ) );
 			}
 			finishClosed( style, tolerance );
 			break;
@@ -1588,20 +1650,37 @@ glm::dvec2 elementEndPoint( const PathEl& el )
 	}
 }
 
-void splitElementLeft( const PathEl& el, const glm::dvec2& prevPt, double t, BezPathD& out )
+glm::dvec2 elementStartTangent( const PathEl& el, const glm::dvec2& prevPt )
+{
+	switch( el.type ) {
+		case Path2d::LINETO:
+			return el.p1 - prevPt;
+		case Path2d::QUADTO:
+			{
+				glm::dvec2 d = el.p1 - prevPt;
+				return ( glm::length2( d ) > 1e-12 ) ? d : ( el.p2 - prevPt );
+			}
+		case Path2d::CUBICTO:
+			return startTangent( CubicBezD( prevPt, el.p1, el.p2, el.p3 ) );
+		default:
+			return glm::dvec2( 0.0 );
+	}
+}
+
+void splitElementLeft( const PathEl& el, const glm::dvec2& prevPt, double t, std::vector<StrokePathEl>& out )
 {
 	if( t <= 0.0 )
 		return;
 	if( t >= 1.0 ) {
 		switch( el.type ) {
 			case Path2d::LINETO:
-				out.lineTo( el.p1 );
+				out.push_back( StrokePathEl::path( PathEl::lineTo( el.p1 ) ) );
 				break;
 			case Path2d::QUADTO:
-				out.quadTo( el.p1, el.p2 );
+				out.push_back( StrokePathEl::path( PathEl::quadTo( el.p1, el.p2 ) ) );
 				break;
 			case Path2d::CUBICTO:
-				out.curveTo( el.p1, el.p2, el.p3 );
+				out.push_back( StrokePathEl::path( PathEl::curveTo( el.p1, el.p2, el.p3 ) ) );
 				break;
 			default:
 				break;
@@ -1613,7 +1692,7 @@ void splitElementLeft( const PathEl& el, const glm::dvec2& prevPt, double t, Bez
 		case Path2d::LINETO:
 			{
 				glm::dvec2 pt = prevPt + t * ( el.p1 - prevPt );
-				out.lineTo( pt );
+				out.push_back( StrokePathEl::path( PathEl::lineTo( pt ) ) );
 				break;
 			}
 		case Path2d::QUADTO:
@@ -1621,7 +1700,7 @@ void splitElementLeft( const PathEl& el, const glm::dvec2& prevPt, double t, Bez
 				glm::dvec2 q[3] = { prevPt, el.p1, el.p2 };
 				glm::dvec2 result[3];
 				subdivideQuadraticLeft( q, t, result );
-				out.quadTo( result[1], result[2] );
+				out.push_back( StrokePathEl::path( PathEl::quadTo( result[1], result[2] ) ) );
 				break;
 			}
 		case Path2d::CUBICTO:
@@ -1629,7 +1708,7 @@ void splitElementLeft( const PathEl& el, const glm::dvec2& prevPt, double t, Bez
 				glm::dvec2 p[4] = { prevPt, el.p1, el.p2, el.p3 };
 				glm::dvec2 result[4];
 				subdivideCubicLeft( p, t, result );
-				out.curveTo( result[1], result[2], result[3] );
+				out.push_back( StrokePathEl::path( PathEl::curveTo( result[1], result[2], result[3] ) ) );
 				break;
 			}
 		default:
@@ -1702,23 +1781,32 @@ double elementInvArclen( const PathEl& el, const glm::dvec2& prevPt, double targ
 	}
 }
 
-BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector<float>& dashPattern )
+std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, const std::vector<float>& dashPattern )
 {
+	auto passThrough = [&]() {
+		std::vector<StrokePathEl> out;
+		out.reserve( path.size() );
+		for( const auto& el : path ) {
+			out.push_back( StrokePathEl::path( el ) );
+		}
+		return out;
+	};
+
 	if( dashPattern.empty() ) {
-		return path;
+		return passThrough();
 	}
 
-	// Sanitize dash pattern: use absolute values and filter out non-finite/zero values
+	// Sanitize dash pattern: use absolute values, keep finite entries >= 0 (preserving 0-length dots)
 	std::vector<double> sanitizedPattern;
 	sanitizedPattern.reserve( dashPattern.size() );
 	for( double d : dashPattern ) {
 		double absD = std::abs( d );
-		if( std::isfinite( absD ) && absD > 0.0 ) {
+		if( std::isfinite( absD ) ) {
 			sanitizedPattern.push_back( absD );
 		}
 	}
 	if( sanitizedPattern.empty() ) {
-		return path;
+		return passThrough();
 	}
 
 	double patternLen = 0.0;
@@ -1726,12 +1814,12 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 		patternLen += d;
 	}
 	if( patternLen <= 0.0 || ! std::isfinite( patternLen ) ) {
-		return path;
+		return passThrough();
 	}
 
 	double fullPeriod = ( sanitizedPattern.size() % 2 == 0 ) ? patternLen : ( 2.0 * patternLen );
 	if( ! std::isfinite( fullPeriod ) || fullPeriod <= 0.0 ) {
-		return path;
+		return passThrough();
 	}
 
 	double offset = std::isfinite( dashOffset ) ? std::fmod( static_cast<double>( dashOffset ), fullPeriod ) : 0.0;
@@ -1739,10 +1827,11 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 		offset += fullPeriod;
 	}
 
-	BezPathD   result;
-	glm::dvec2 currentPt( 0.0 );
-	glm::dvec2 startPt( 0.0 );
-	bool	   needMoveTo = true;
+	std::vector<StrokePathEl> result;
+	glm::dvec2				  currentPt( 0.0 );
+	glm::dvec2				  startPt( 0.0 );
+	bool					  needMoveTo = true;
+	bool					  subpathHasDrawing = false;
 
 	size_t dashIdx = 0;
 	double dashRemaining = sanitizedPattern[0];
@@ -1765,7 +1854,7 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 		}
 		if( rem > 0.0 ) {
 			dashRemaining = std::max( 0.0, dashRemaining - rem );
-			if( dashRemaining <= 0.0 ) {
+			if( dashRemaining <= 0.0 && sanitizedPattern[dashIdx] > 0.0 ) {
 				dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
 				dashRemaining = sanitizedPattern[dashIdx];
 				isActive = ! isActive;
@@ -1783,13 +1872,13 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 	auto emitFullElement = [&]( const PathEl& segEl ) {
 		switch( segEl.type ) {
 			case Path2d::LINETO:
-				result.lineTo( segEl.p1 );
+				result.push_back( StrokePathEl::path( PathEl::lineTo( segEl.p1 ) ) );
 				break;
 			case Path2d::QUADTO:
-				result.quadTo( segEl.p1, segEl.p2 );
+				result.push_back( StrokePathEl::path( PathEl::quadTo( segEl.p1, segEl.p2 ) ) );
 				break;
 			case Path2d::CUBICTO:
-				result.curveTo( segEl.p1, segEl.p2, segEl.p3 );
+				result.push_back( StrokePathEl::path( PathEl::curveTo( segEl.p1, segEl.p2, segEl.p3 ) ) );
 				break;
 			default:
 				break;
@@ -1802,7 +1891,20 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 		glm::dvec2 prevPt = currentPt;
 		PathEl	   remainingEl = segEl;
 		double	   segLen = elementArclen( segEl, prevPt );
-		if( ! std::isfinite( segLen ) || segLen <= 1e-12 ) {
+		if( ! std::isfinite( segLen ) ) {
+			return;
+		}
+
+		// Zero-length segment: emit a degenerate dot when active, keeping any pending zero-length dash
+		// open so a following nonzero segment can supply its tangent (matching SVG/kurbo).
+		if( segLen <= 0.0 ) {
+			if( isActive ) {
+				if( needMoveTo ) {
+					result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
+					needMoveTo = false;
+				}
+				result.push_back( StrokePathEl::degenerate( prevPt, glm::dvec2( 0.0 ) ) );
+			}
 			return;
 		}
 
@@ -1812,7 +1914,7 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 		double estimatedSteps = ( segLen / patternLen ) * static_cast<double>( sanitizedPattern.size() );
 		if( ! std::isfinite( estimatedSteps ) || estimatedSteps > static_cast<double>( MAX_DASH_STEPS_PER_SEGMENT ) || ( segLen - patternLen ) >= segLen ) {
 			if( needMoveTo ) {
-				result.moveTo( prevPt );
+				result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
 				needMoveTo = false;
 			}
 			emitFullElement( segEl );
@@ -1826,12 +1928,12 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 		double cycleStartRemaining = segRemaining;
 		size_t totalSteps = 0;
 
-		while( segRemaining > 1e-12 ) {
+		while( segRemaining > 0.0 ) {
 			if( totalSteps++ >= MAX_DASH_STEPS_PER_SEGMENT ) {
 				bool emittedTail = isActive;
 				if( emittedTail ) {
 					if( needMoveTo ) {
-						result.moveTo( prevPt );
+						result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
 						needMoveTo = false;
 					}
 					emitFullElement( remainingEl );
@@ -1841,7 +1943,31 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 				break;
 			}
 
-			if( dashRemaining <= segRemaining ) {
+			if( dashRemaining < segRemaining ) {
+				if( dashRemaining <= 0.0 ) {
+					if( isActive ) {
+						if( needMoveTo ) {
+							result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
+							needMoveTo = false;
+						}
+						result.push_back( StrokePathEl::degenerate( prevPt, elementStartTangent( remainingEl, prevPt ) ) );
+						needMoveTo = true;
+					}
+					dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
+					dashRemaining = sanitizedPattern[dashIdx];
+					isActive = ! isActive;
+					if( ++cycleSteps >= sanitizedPattern.size() ) {
+						if( segRemaining >= cycleStartRemaining ) {
+							advanceDashPhase( segRemaining );
+							needMoveTo = true;
+							break;
+						}
+						cycleSteps = 0;
+						cycleStartRemaining = segRemaining;
+					}
+					continue;
+				}
+
 				double t = elementInvArclen( remainingEl, prevPt, dashRemaining );
 				if( t >= 1.0 ) {
 					// Actual remaining curve length was <= dashRemaining (e.g. whole-curve quadrature overestimate).
@@ -1849,7 +1975,7 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 					double actualLen = elementArclen( remainingEl, prevPt );
 					if( isActive ) {
 						if( needMoveTo ) {
-							result.moveTo( prevPt );
+							result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
 							needMoveTo = false;
 						}
 						emitFullElement( remainingEl );
@@ -1857,11 +1983,14 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 					if( std::isfinite( actualLen ) && actualLen < dashRemaining - 1e-12 ) {
 						dashRemaining -= actualLen;
 					}
-					else {
+					else if( isActive ) {
 						dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
 						dashRemaining = sanitizedPattern[dashIdx];
 						isActive = ! isActive;
 						needMoveTo = true;
+					}
+					else {
+						dashRemaining = 0.0;
 					}
 					segRemaining = 0.0;
 					continue;
@@ -1869,7 +1998,7 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 
 				if( isActive ) {
 					if( needMoveTo ) {
-						result.moveTo( prevPt );
+						result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
 						needMoveTo = false;
 					}
 					splitElementLeft( remainingEl, prevPt, t, result );
@@ -1916,14 +2045,21 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 				}
 			}
 			else {
+				bool wasActive = isActive;
 				if( isActive ) {
 					if( needMoveTo ) {
-						result.moveTo( prevPt );
+						result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
 						needMoveTo = false;
 					}
 					emitFullElement( remainingEl );
 				}
 				dashRemaining -= segRemaining;
+				if( wasActive && dashRemaining <= 0.0 ) {
+					dashIdx = ( dashIdx + 1 ) % sanitizedPattern.size();
+					dashRemaining = sanitizedPattern[dashIdx];
+					isActive = ! isActive;
+					needMoveTo = true;
+				}
 				segRemaining = 0.0;
 			}
 		}
@@ -1937,13 +2073,15 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 			currentPt = el.p1;
 			startPt = el.p1;
 			needMoveTo = true;
+			subpathHasDrawing = false;
 			continue;
 		}
 
 		if( el.type == Path2d::CLOSE ) {
-			if( currentPt != startPt ) {
+			if( currentPt != startPt || ! subpathHasDrawing ) {
 				PathEl lineEl = PathEl::lineTo( startPt );
 				dashSegment( lineEl );
+				subpathHasDrawing = true;
 			}
 			currentPt = startPt;
 			needMoveTo = true;
@@ -1951,6 +2089,7 @@ BezPathD dashInternal( const BezPathD& path, float dashOffset, const std::vector
 		}
 
 		dashSegment( el );
+		subpathHasDrawing = true;
 		currentPt = elementEndPoint( el );
 	}
 
@@ -1978,9 +2117,9 @@ BezPathD strokeInternal( const BezPathD& path, const StrokeStyle& style, double 
 		StrokeStyle dashStyle = style;
 		dashStyle.setDashes( 0, {} ); // Don't re-apply dashing
 
-		BezPathD dashedPath = dashInternal( path, style.getDashOffset(), style.getDashPattern() );
-		for( const auto& el : dashedPath ) {
-			ctx.processElement( el, dashStyle, safeTolerance );
+		std::vector<StrokePathEl> dashedPath = dashInternal( path, style.getDashOffset(), style.getDashPattern() );
+		for( const auto& sel : dashedPath ) {
+			ctx.processStrokeElement( sel, dashStyle, safeTolerance );
 		}
 		ctx.finish( dashStyle, safeTolerance );
 	}
@@ -2561,9 +2700,14 @@ Shape2d Path2d::calcStroke( const StrokeStyle& style, float tolerance ) const
 
 Shape2d Path2d::calcDashed( float dashOffset, const std::vector<float>& pattern ) const
 {
-	BezPathD bezPath = toDoublePrecision( *this );
+	BezPathD				  bezPath = toDoublePrecision( *this );
+	std::vector<StrokePathEl> dashed = dashInternal( bezPath, dashOffset, pattern );
 
-	BezPathD result = dashInternal( bezPath, dashOffset, pattern );
+	BezPathD result;
+	result.reserve( dashed.size() );
+	for( const auto& sel : dashed ) {
+		result.elements().push_back( sel.el );
+	}
 
 	return bezPathToShape2d( result );
 }
