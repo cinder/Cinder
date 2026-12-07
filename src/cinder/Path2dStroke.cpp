@@ -54,6 +54,17 @@ constexpr double TAN_DIST_EPSILON = 1e-12;
 constexpr double UTAN_EPSILON = 1e-12;
 constexpr double SUBDIVIDE_THRESH = 0.1;
 
+inline bool isFinite( const glm::dvec2& v )
+{
+	return std::isfinite( v.x ) && std::isfinite( v.y );
+}
+
+inline bool isFiniteFloatRange( const glm::dvec2& v )
+{
+	constexpr double MAX_F = static_cast<double>( std::numeric_limits<float>::max() );
+	return std::isfinite( v.x ) && std::isfinite( v.y ) && std::abs( v.x ) <= MAX_F && std::abs( v.y ) <= MAX_F;
+}
+
 // Safe normalize that returns fallback instead of NaN for zero/tiny/non-finite vectors
 inline glm::dvec2 safeNormalize( const glm::dvec2& v, const glm::dvec2& fallback = glm::dvec2( 1.0, 0.0 ) )
 {
@@ -250,6 +261,30 @@ inline BezPathD toDoublePrecision( const Path2d& path )
 	}
 
 	return result;
+}
+
+inline bool allElementsFiniteFloatRange( const BezPathD& bezPath )
+{
+	for( const auto& el : bezPath ) {
+		switch( el.type ) {
+			case Path2d::MOVETO:
+			case Path2d::LINETO:
+				if( ! isFiniteFloatRange( el.p1 ) )
+					return false;
+				break;
+			case Path2d::QUADTO:
+				if( ! isFiniteFloatRange( el.p1 ) || ! isFiniteFloatRange( el.p2 ) )
+					return false;
+				break;
+			case Path2d::CUBICTO:
+				if( ! isFiniteFloatRange( el.p1 ) || ! isFiniteFloatRange( el.p2 ) || ! isFiniteFloatRange( el.p3 ) )
+					return false;
+				break;
+			case Path2d::CLOSE:
+				break;
+		}
+	}
+	return true;
 }
 
 inline Path2d bezPathToPath2d( const BezPathD& bezPath )
@@ -796,20 +831,22 @@ std::optional<SubdivisionPoint> CubicOffset::subdivideForTangent( const glm::dve
 void CubicOffset::offsetRec( const OffsetRec& rec, BezPathD& result )
 {
 	// Guard against infinite recursion: check depth first and bail on NaN/inf values
-	if( rec.depth >= MAX_DEPTH || ! std::isfinite( rec.t0 ) || ! std::isfinite( rec.t1 ) || ! std::isfinite( rec.cusp0 ) || ! std::isfinite( rec.cusp1 ) ) {
+	if( rec.depth >= MAX_DEPTH || ! std::isfinite( rec.t0 ) || ! std::isfinite( rec.t1 ) || ! std::isfinite( rec.cusp0 ) || ! std::isfinite( rec.cusp1 ) || ! isFinite( rec.utan0 ) || ! isFinite( rec.utan1 ) ) {
 		// Fallback: output a simple curve from current position to endpoint
 		// Use safe t values and recompute tangents if needed (stored tangents may be NaN)
 		double	   t0 = std::isfinite( rec.t0 ) ? rec.t0 : 0.0;
 		double	   t1 = std::isfinite( rec.t1 ) ? rec.t1 : 1.0;
-		glm::dvec2 tan0 = std::isfinite( rec.t0 ) ? rec.utan0 : startTangent( mC );
-		glm::dvec2 tan1 = std::isfinite( rec.t1 ) ? rec.utan1 : endTangent( mC );
+		glm::dvec2 tan0 = ( std::isfinite( rec.t0 ) && isFinite( rec.utan0 ) ) ? rec.utan0 : startTangent( mC );
+		glm::dvec2 tan1 = ( std::isfinite( rec.t1 ) && isFinite( rec.utan1 ) ) ? rec.utan1 : endTangent( mC );
 
 		glm::dvec2 p0 = mC.eval( t0 ) + mD * perp( tan0 );
 		glm::dvec2 p3 = mC.eval( t1 ) + mD * perp( tan1 );
 		// Linear fallback control points
 		glm::dvec2 p1 = p0 + ( p3 - p0 ) / 3.0;
 		glm::dvec2 p2 = p0 + 2.0 * ( p3 - p0 ) / 3.0;
-		result.curveTo( p1, p2, p3 );
+		if( isFinite( p1 ) && isFinite( p2 ) && isFinite( p3 ) ) {
+			result.curveTo( p1, p2, p3 );
+		}
 		return;
 	}
 
@@ -875,8 +912,14 @@ void offsetCubic( const CubicBezD& c, double d, double tolerance, BezPathD& resu
 {
 	result.clear();
 
-	CubicBezD	cRegularized = regularizeCusp( c, tolerance * DIM_TUNE );
-	CubicOffset co( cRegularized, d, tolerance );
+	if( ! isFinite( c.p0 ) || ! isFinite( c.p1 ) || ! isFinite( c.p2 ) || ! isFinite( c.p3 ) || ! std::isfinite( d ) ) {
+		return;
+	}
+
+	double safeTolerance = std::isfinite( tolerance ) ? std::max( tolerance, 0.0 ) : 0.25;
+
+	CubicBezD	cRegularized = regularizeCusp( c, safeTolerance * DIM_TUNE );
+	CubicOffset co( cRegularized, d, safeTolerance );
 
 	// startTangent/endTangent already return normalized vectors
 	glm::dvec2 utan0 = startTangent( c );
@@ -898,7 +941,7 @@ void roundJoinRev( BezPathD& out, double tolerance, const glm::dvec2& center, co
 void roundJoin( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm, double angle )
 {
 	double radius = glm::length( norm );
-	if( radius < 1e-12 )
+	if( ! std::isfinite( radius ) || radius < 1e-12 || ! isFinite( center ) || ! std::isfinite( angle ) )
 		return;
 
 	auto transform = [&]( const glm::dvec2& p ) { return glm::dvec2( norm.x * p.x - norm.y * p.y + center.x, norm.y * p.x + norm.x * p.y + center.y ); };
@@ -907,7 +950,7 @@ void roundJoin( BezPathD& out, double tolerance, const glm::dvec2& center, const
 	// Path2d::arc uses π/2 (90°) per segment always, so tolerance=1.0 matches that.
 	// Lower tolerance → smaller segments, higher tolerance → larger (up to π/2).
 	// Formula: maxAngle = (π/2) * tolerance, clamped to [π/16, π/2]
-	double maxAngle = ( PI / 2.0 ) * tolerance;
+	double maxAngle = std::isfinite( tolerance ) ? ( PI / 2.0 ) * tolerance : ( PI / 2.0 );
 	maxAngle = std::clamp( maxAngle, PI / 16.0, PI / 2.0 );
 
 	int numSegments = static_cast<int>( std::ceil( std::abs( angle ) / maxAngle ) );
@@ -937,7 +980,7 @@ void roundJoin( BezPathD& out, double tolerance, const glm::dvec2& center, const
 void roundJoinRev( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm, double angle )
 {
 	double radius = glm::length( norm );
-	if( radius < 1e-12 )
+	if( ! std::isfinite( radius ) || radius < 1e-12 || ! isFinite( center ) || ! std::isfinite( angle ) )
 		return;
 
 	auto transform = [&]( const glm::dvec2& p ) { return glm::dvec2( norm.x * p.x + norm.y * p.y + center.x, norm.y * p.x - norm.x * p.y + center.y ); };
@@ -946,7 +989,7 @@ void roundJoinRev( BezPathD& out, double tolerance, const glm::dvec2& center, co
 	// Path2d::arc uses π/2 (90°) per segment always, so tolerance=1.0 matches that.
 	// Lower tolerance → smaller segments, higher tolerance → larger (up to π/2).
 	// Formula: maxAngle = (π/2) * tolerance, clamped to [π/16, π/2]
-	double maxAngle = ( PI / 2.0 ) * tolerance;
+	double maxAngle = std::isfinite( tolerance ) ? ( PI / 2.0 ) * tolerance : ( PI / 2.0 );
 	maxAngle = std::clamp( maxAngle, PI / 16.0, PI / 2.0 );
 
 	int numSegments = static_cast<int>( std::ceil( std::abs( angle ) / maxAngle ) );
@@ -1963,7 +2006,7 @@ class OffsetContext {
 glm::dvec2 OffsetContext::offsetPoint( const glm::dvec2& pt, const glm::dvec2& tan ) const
 {
 	double len = glm::length( tan );
-	if( len < 1e-9 )
+	if( ! std::isfinite( len ) || len < 1e-9 )
 		return pt;
 	glm::dvec2 norm( -tan.y / len, tan.x / len );
 	return pt + mDistance * norm;
@@ -1973,7 +2016,7 @@ glm::dvec2 OffsetContext::computeIntersection( const glm::dvec2& corner, const g
 {
 	double prevLen = glm::length( prevTan );
 	double nextLen = glm::length( nextTan );
-	if( prevLen < 1e-9 || nextLen < 1e-9 ) {
+	if( ! std::isfinite( prevLen ) || prevLen < 1e-9 || ! std::isfinite( nextLen ) || nextLen < 1e-9 ) {
 		return offsetPoint( corner, nextTan );
 	}
 
@@ -1989,7 +2032,7 @@ glm::dvec2 OffsetContext::computeIntersection( const glm::dvec2& corner, const g
 
 	// Solve for intersection
 	double denom = prevTanNorm.x * nextTanNorm.y - prevTanNorm.y * nextTanNorm.x;
-	if( std::abs( denom ) < 1e-9 ) {
+	if( ! std::isfinite( denom ) || std::abs( denom ) < 1e-9 ) {
 		return offset2; // Nearly parallel, use next offset point
 	}
 
@@ -2002,7 +2045,7 @@ void OffsetContext::emitJoin( const glm::dvec2& corner, const glm::dvec2& prevTa
 {
 	double prevLen = glm::length( prevTan );
 	double nextLen = glm::length( nextTan );
-	if( prevLen < 1e-9 || nextLen < 1e-9 )
+	if( ! std::isfinite( prevLen ) || prevLen < 1e-9 || ! std::isfinite( nextLen ) || nextLen < 1e-9 || ! std::isfinite( angle ) )
 		return;
 
 	switch( mJoin ) {
@@ -2062,7 +2105,7 @@ void OffsetContext::flushPending( const glm::dvec2& nextTan )
 	double prevLen = glm::length( mPendingTan );
 	double nextLen = glm::length( nextTan );
 
-	if( prevLen < 1e-9 || nextLen < 1e-9 ) {
+	if( ! std::isfinite( prevLen ) || prevLen < 1e-9 || ! std::isfinite( nextLen ) || nextLen < 1e-9 ) {
 		// Degenerate tangent - just emit to natural endpoint
 		if( isLine ) {
 			mOutput.lineTo( offsetPoint( mPendingEndPt, mPendingTan ) );
@@ -2146,7 +2189,8 @@ void OffsetContext::flushPending( const glm::dvec2& nextTan )
 void OffsetContext::closeSubpath()
 {
 	if( ! mHaveFirst || ! mHasPending ) {
-		mOutput.closePath();
+		if( mHaveFirst )
+			mOutput.closePath();
 		mHasPending = false;
 		mHaveFirst = false;
 		return;
@@ -2219,8 +2263,11 @@ void OffsetContext::processElement( const PathEl& el )
 
 		case Path2d::LINETO:
 			{
+				if( ! isFinite( mCurrentPt ) || ! isFinite( el.p1 ) )
+					break;
 				glm::dvec2 tangent = el.p1 - mCurrentPt;
-				if( glm::length( tangent ) < 1e-9 )
+				double	   tanLen = glm::length( tangent );
+				if( ! std::isfinite( tanLen ) || tanLen < 1e-9 )
 					break;
 
 				if( ! mHaveFirst ) {
@@ -2245,6 +2292,8 @@ void OffsetContext::processElement( const PathEl& el )
 
 		case Path2d::QUADTO:
 			{
+				if( ! isFinite( mCurrentPt ) || ! isFinite( el.p1 ) || ! isFinite( el.p2 ) )
+					break;
 				glm::dvec2 q[3] = { mCurrentPt, el.p1, el.p2 };
 				glm::dvec2 c[4];
 				raiseQuadraticToCubic( q, c );
@@ -2287,6 +2336,8 @@ void OffsetContext::processElement( const PathEl& el )
 
 		case Path2d::CUBICTO:
 			{
+				if( ! isFinite( mCurrentPt ) || ! isFinite( el.p1 ) || ! isFinite( el.p2 ) || ! isFinite( el.p3 ) )
+					break;
 				CubicBezD cubic( mCurrentPt, el.p1, el.p2, el.p3 );
 
 				// Start tangent
@@ -2368,17 +2419,36 @@ void OffsetContext::finish()
 
 Path2d Path2d::calcOffset( float distance, Join join, float miterLimit, float tolerance, bool removeSelfIntersections ) const
 {
+	if( ! std::isfinite( distance ) )
+		return Path2d();
+
+	for( const auto& pt : mPoints ) {
+		if( ! std::isfinite( pt.x ) || ! std::isfinite( pt.y ) )
+			return Path2d();
+	}
+
+	double safeTolerance = ( std::isfinite( tolerance ) && tolerance > 0.0f ) ? static_cast<double>( tolerance ) : 0.25;
+	double safeMiterLimit = std::isfinite( miterLimit ) ? static_cast<double>( miterLimit ) : 4.0;
+
 	BezPathD bezPath = toDoublePrecision( *this );
 
-	OffsetContext ctx( static_cast<double>( distance ), join, static_cast<double>( miterLimit ), static_cast<double>( tolerance ) );
+	OffsetContext ctx( static_cast<double>( distance ), join, safeMiterLimit, safeTolerance );
 	for( const auto& el : bezPath )
 		ctx.processElement( el );
 	ctx.finish();
 
+	if( ! allElementsFiniteFloatRange( ctx.output() ) )
+		return Path2d();
+
 	Path2d result = bezPathToPath2d( ctx.output() );
 
-	if( removeSelfIntersections )
-		return result.removeSelfIntersections();
+	if( removeSelfIntersections ) {
+		result = result.removeSelfIntersections();
+		for( const auto& pt : result.getPoints() ) {
+			if( ! std::isfinite( pt.x ) || ! std::isfinite( pt.y ) )
+				return Path2d();
+		}
+	}
 
 	return result;
 }
