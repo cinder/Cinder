@@ -1132,14 +1132,10 @@ Path2d Path2d::transformed( const mat3& matrix ) const
 }
 
 namespace { // getSubPath helpers
-void appendChopped( const Path2d& source, size_t segment, float segRelT, bool secondHalf, Path2d* result )
+void appendChopped( const Path2d& source, size_t segment, size_t firstPoint, float segRelT, bool secondHalf, Path2d* result )
 {
-	auto sourceSegments = source.getSegments();
-	auto sourcePoints = source.getPoints();
-	// iterate to first point of segment
-	size_t firstPoint = 0;
-	for( size_t s = 0; s < segment; ++s )
-		firstPoint += Path2d::sSegmentTypePointCounts[sourceSegments[s]];
+	const auto& sourceSegments = source.getSegments();
+	const auto& sourcePoints = source.getPoints();
 
 	vec2 temp[7];
 	switch( sourceSegments[segment] ) {
@@ -1177,17 +1173,6 @@ void appendChopped( const Path2d& source, size_t segment, float segRelT, bool se
 			throw Path2dExc();
 	}
 }
-
-void append( const Path2d& source, size_t segment, Path2d* result )
-{
-	auto   sourceSegments = source.getSegments();
-	auto   sourcePoints = source.getPoints();
-	size_t firstPoint = 0;
-	for( size_t s = 0; s < segment; ++s )
-		firstPoint += Path2d::sSegmentTypePointCounts[sourceSegments[s]];
-
-	result->appendSegment( sourceSegments[segment], &sourcePoints[firstPoint] );
-}
 } // namespace
 
 Path2d Path2d::getSubPath( float startT, float endT ) const
@@ -1201,13 +1186,12 @@ Path2d Path2d::getSubPath( float startT, float endT ) const
 	getSegmentRelativeT( endT, &endSegment, &endRelT );
 
 	Path2d result;
+	size_t firstPoint = 0;
+	for( size_t s = 0; s < startSegment; ++s )
+		firstPoint += sSegmentTypePointCounts[mSegments[s]];
+
 	// startT and endT are the same segment
 	if( startSegment == endSegment ) {
-		// iterate to first point of the segment
-		size_t firstPoint = 0;
-		for( size_t s = 0; s < startSegment; ++s )
-			firstPoint += sSegmentTypePointCounts[mSegments[s]];
-
 		switch( mSegments[startSegment] ) {
 			case LINETO: // trim line
 				result.mPoints.push_back( mPoints[firstPoint] + startRelT * ( mPoints[firstPoint + 1] - mPoints[firstPoint] ) );
@@ -1233,14 +1217,32 @@ Path2d Path2d::getSubPath( float startT, float endT ) const
 				throw Path2dExc();
 		}
 	}
-	else {
+	else if( startSegment < endSegment ) {
+		size_t numSegs = endSegment - startSegment + 1;
+		result.mSegments.reserve( numSegs );
+		result.mPoints.reserve( numSegs * 3 + 1 );
+
 		// append first segment chopped at startRelT
-		appendChopped( *this, startSegment, startRelT, true, &result );
-		// append all intermediate segments
-		for( size_t s = startSegment + 1; s < endSegment; ++s )
-			append( *this, s, &result );
+		appendChopped( *this, startSegment, firstPoint, startRelT, true, &result );
+		firstPoint += sSegmentTypePointCounts[mSegments[startSegment]];
+
+		// append all intermediate segments incrementally in O(N)
+		for( size_t s = startSegment + 1; s < endSegment; ++s ) {
+			result.appendSegment( mSegments[s], &mPoints[firstPoint] );
+			firstPoint += sSegmentTypePointCounts[mSegments[s]];
+		}
+
 		// append last segment chopped at endRelT
-		appendChopped( *this, endSegment, endRelT, false, &result );
+		appendChopped( *this, endSegment, firstPoint, endRelT, false, &result );
+	}
+	else {
+		// Reversed range (startSegment > endSegment): preserve prior behavior without unsigned underflow
+		size_t endFirstPoint = 0;
+		for( size_t s = 0; s < endSegment; ++s )
+			endFirstPoint += sSegmentTypePointCounts[mSegments[s]];
+
+		appendChopped( *this, startSegment, firstPoint, startRelT, true, &result );
+		appendChopped( *this, endSegment, endFirstPoint, endRelT, false, &result );
 	}
 
 	return result;
@@ -2269,74 +2271,199 @@ std::vector<Path2d::SelfIntersection> Path2d::findSelfIntersections( float toler
 		size_t		numPts;
 	};
 
-	// Build segment info (first point index for each segment)
-	std::vector<size_t> segmentFirstPoint;
-	size_t				ptIdx = 1; // Start after MOVETO point
-	for( size_t s = 0; s < mSegments.size(); ++s ) {
-		segmentFirstPoint.push_back( ptIdx - 1 ); // Include the "from" point
-		ptIdx += sSegmentTypePointCounts[mSegments[s]];
-	}
+	// Exact half-plane separating-axis test for two adjacent cubics sharing endpoint P = a[3] == b[0].
+	// If all non-shared control points of a lie on one side of a line through P (strictly for a[0]) and all
+	// non-shared control points of b lie on the other side (strictly for b[3]), by the convex hull property
+	// the two cubics cannot intersect anywhere except at their shared endpoint P.
+	auto adjacentCubicsSeparated = []( const dvec2 a[4], const dvec2 b[4] ) -> bool {
+		if( a[3] != b[0] ) {
+			return false;
+		}
+		const dvec2& p = a[3];
+		const dvec2	 v[6] = {
+			a[0] - p, a[1] - p, a[2] - p,
+			p - b[1], p - b[2], p - b[3]
+		};
 
-	// Pre-compute bounding boxes for all segments (for early rejection)
-	// Uses control polygon convex hull property: curve is contained within control point bounds
-	std::vector<Rectf> segmentBounds( mSegments.size() );
-	ptIdx = 1;
-	for( size_t s = 0; s < mSegments.size(); ++s ) {
-		if( mSegments[s] == CUBICTO || mSegments[s] == QUADTO ) {
-			Rectf  bounds( mPoints[ptIdx - 1], mPoints[ptIdx - 1] );
-			size_t numPts = sSegmentTypePointCounts[mSegments[s]];
-			for( size_t p = 0; p <= numPts; ++p ) { // <= to include endpoint
-				bounds.include( mPoints[ptIdx - 1 + p] );
+		auto testNormal = [&]( const dvec2& n ) -> bool {
+			double nLenSq = n.x * n.x + n.y * n.y;
+			if( ! std::isfinite( nLenSq ) || nLenSq <= 0.0 ) {
+				return false;
 			}
-			segmentBounds[s] = bounds;
-		}
-		else if( mSegments[s] == LINETO ) {
-			// Use include() to ensure canonical bounds (x1 <= x2, y1 <= y2)
-			Rectf bounds( mPoints[ptIdx - 1], mPoints[ptIdx - 1] );
-			bounds.include( mPoints[ptIdx] );
-			segmentBounds[s] = bounds;
-		}
-		else if( mSegments[s] == CLOSE && ! mPoints.empty() ) {
-			// CLOSE is an implicit line from last point to first point
-			Rectf bounds( mPoints[ptIdx - 1], mPoints[ptIdx - 1] );
-			bounds.include( mPoints[0] );
-			segmentBounds[s] = bounds;
-		}
-		ptIdx += sSegmentTypePointCounts[mSegments[s]];
-	}
+			for( int k = 0; k < 6; ++k ) {
+				double vLenSq = v[k].x * v[k].x + v[k].y * v[k].y;
+				if( ! std::isfinite( vLenSq ) ) {
+					return false;
+				}
+				if( vLenSq == 0.0 ) {
+					// Endpoints a[0] and b[3] must be strictly separated from P; zero interior handles are safe
+					if( k == 0 || k == 5 ) {
+						return false;
+					}
+					continue;
+				}
+				double prod = vLenSq * nLenSq;
+				if( ! std::isfinite( prod ) ) {
+					return false;
+				}
+				double d = v[k].x * n.x + v[k].y * n.y;
+				// Require strict separation by > 1e-9 rad so FP rounding cannot cause false rejection
+				if( ! ( d < 0.0 && d * d > 1e-18 * prod ) ) {
+					return false;
+				}
+			}
+			return true;
+		};
 
-	// Pre-compute control points for all segments (avoid per-pair allocations in hot loop)
-	std::vector<SegmentPts> segmentCtrlPts( mSegments.size() );
-	ptIdx = 1;
-	for( size_t s = 0; s < mSegments.size(); ++s ) {
+		// Fast path: chord direction rejects most smooth adjacent pairs with zero sqrts
+		if( testNormal( b[3] - a[0] ) ) {
+			return true;
+		}
+
+		// Exact 2D convex cone hull of v[0..5]: separable iff all nonzero vectors span an open half-plane (< pi)
+		dvec2 lo = v[0];
+		dvec2 hi = v[0];
+		double loLenSq = lo.x * lo.x + lo.y * lo.y;
+		if( ! std::isfinite( loLenSq ) || loLenSq <= 0.0 ) {
+			return false;
+		}
+		bool hasSpan = false;
+		for( int k = 1; k < 6; ++k ) {
+			const dvec2& vk = v[k];
+			double		 vkLenSq = vk.x * vk.x + vk.y * vk.y;
+			if( ! std::isfinite( vkLenSq ) ) {
+				return false;
+			}
+			if( vkLenSq == 0.0 ) {
+				if( k == 5 ) {
+					return false;
+				}
+				continue;
+			}
+			double cLo = lo.x * vk.y - lo.y * vk.x;
+			if( ! hasSpan ) {
+				if( cLo > 0.0 ) {
+					hi = vk;
+					hasSpan = true;
+				}
+				else if( cLo < 0.0 ) {
+					lo = vk;
+					hasSpan = true;
+				}
+				else if( lo.x * vk.x + lo.y * vk.y <= 0.0 ) {
+					return false;
+				}
+			}
+			else {
+				double cHi = vk.x * hi.y - vk.y * hi.x;
+				if( cLo >= 0.0 && cHi >= 0.0 ) {
+					continue;
+				}
+				else if( cLo < 0.0 && cHi > 0.0 ) {
+					lo = vk;
+				}
+				else if( cHi < 0.0 && cLo > 0.0 ) {
+					hi = vk;
+				}
+				else {
+					return false;
+				}
+			}
+		}
+
+		double loLen = std::hypot( lo.x, lo.y );
+		double hiLen = std::hypot( hi.x, hi.y );
+		if( ! std::isfinite( loLen ) || ! std::isfinite( hiLen ) || loLen <= 0.0 || hiLen <= 0.0 ) {
+			return false;
+		}
+		dvec2 n = -( lo / loLen + hi / hiLen );
+		return testNormal( n );
+	};
+
+	// Pre-compute bounding boxes, control points, first/last drawable indices, and check per-cubic self-intersections in one pass
+	const size_t			numSegs = mSegments.size();
+	std::vector<Rectf>		segmentBounds( numSegs );
+	std::vector<SegmentPts> segmentCtrlPts( numSegs );
+	std::vector<size_t>		drawableSegments;
+	drawableSegments.reserve( numSegs );
+
+	size_t firstDrawable = 0;
+	size_t lastDrawable = 0;
+	bool   foundFirst = false;
+
+	size_t ptIdx = 1; // Start after MOVETO point
+	for( size_t s = 0; s < numSegs; ++s ) {
 		size_t		firstPt = ptIdx - 1;
 		SegmentType type = mSegments[s];
 		SegmentPts& sp = segmentCtrlPts[s];
 		sp.type = type;
 		sp.numPts = 0;
 
+		if( type != MOVETO ) {
+			drawableSegments.push_back( s );
+			if( type != CLOSE ) {
+				if( ! foundFirst ) {
+					firstDrawable = s;
+					foundFirst = true;
+				}
+				lastDrawable = s;
+			}
+		}
+
 		switch( type ) {
 			case LINETO:
-				sp.pts[0] = dvec2( mPoints[firstPt] );
-				sp.pts[1] = dvec2( mPoints[firstPt + 1] );
-				sp.numPts = 2;
-				break;
+				{
+					Rectf bounds( mPoints[firstPt], mPoints[firstPt] );
+					bounds.include( mPoints[ptIdx] );
+					segmentBounds[s] = bounds;
+					sp.pts[0] = dvec2( mPoints[firstPt] );
+					sp.pts[1] = dvec2( mPoints[ptIdx] );
+					sp.numPts = 2;
+					break;
+				}
 			case QUADTO:
-				sp.pts[0] = dvec2( mPoints[firstPt] );
-				sp.pts[1] = dvec2( mPoints[firstPt + 1] );
-				sp.pts[2] = dvec2( mPoints[firstPt + 2] );
-				sp.numPts = 3;
-				break;
+				{
+					Rectf bounds( mPoints[firstPt], mPoints[firstPt] );
+					bounds.include( mPoints[firstPt + 1] );
+					bounds.include( mPoints[firstPt + 2] );
+					segmentBounds[s] = bounds;
+					sp.pts[0] = dvec2( mPoints[firstPt] );
+					sp.pts[1] = dvec2( mPoints[firstPt + 1] );
+					sp.pts[2] = dvec2( mPoints[firstPt + 2] );
+					sp.numPts = 3;
+					break;
+				}
 			case CUBICTO:
-				sp.pts[0] = dvec2( mPoints[firstPt] );
-				sp.pts[1] = dvec2( mPoints[firstPt + 1] );
-				sp.pts[2] = dvec2( mPoints[firstPt + 2] );
-				sp.pts[3] = dvec2( mPoints[firstPt + 3] );
-				sp.numPts = 4;
-				break;
+				{
+					Rectf bounds( mPoints[firstPt], mPoints[firstPt] );
+					bounds.include( mPoints[firstPt + 1] );
+					bounds.include( mPoints[firstPt + 2] );
+					bounds.include( mPoints[firstPt + 3] );
+					segmentBounds[s] = bounds;
+					sp.pts[0] = dvec2( mPoints[firstPt] );
+					sp.pts[1] = dvec2( mPoints[firstPt + 1] );
+					sp.pts[2] = dvec2( mPoints[firstPt + 2] );
+					sp.pts[3] = dvec2( mPoints[firstPt + 3] );
+					sp.numPts = 4;
+
+					auto selfIsects = selfIntersectCubic( sp.pts, double( tolerance ), 0.02 );
+					for( const auto& isect : selfIsects ) {
+						SelfIntersection si;
+						si.segment1 = s;
+						si.segment2 = s;
+						si.t1 = float( s ) + float( isect.t1 );
+						si.t2 = float( s ) + float( isect.t2 );
+						si.point = vec2( evalCubicBezier( sp.pts, isect.t1 ) );
+						results.push_back( si );
+					}
+					break;
+				}
 			case CLOSE:
 				// CLOSE is an implicit line from the last point back to the first point
 				if( ! mPoints.empty() ) {
+					Rectf bounds( mPoints[firstPt], mPoints[firstPt] );
+					bounds.include( mPoints[0] );
+					segmentBounds[s] = bounds;
 					sp.pts[0] = dvec2( mPoints[firstPt] );
 					sp.pts[1] = dvec2( mPoints[0] );
 					sp.numPts = 2;
@@ -2346,58 +2473,17 @@ std::vector<Path2d::SelfIntersection> Path2d::findSelfIntersections( float toler
 			default:
 				break;
 		}
-		ptIdx += sSegmentTypePointCounts[mSegments[s]];
-	}
-
-	// Check each cubic segment for self-intersection
-	ptIdx = 1;
-	for( size_t s = 0; s < mSegments.size(); ++s ) {
-		if( mSegments[s] == CUBICTO ) {
-			dvec2 c[4] = { dvec2( mPoints[ptIdx - 1] ), dvec2( mPoints[ptIdx] ), dvec2( mPoints[ptIdx + 1] ), dvec2( mPoints[ptIdx + 2] ) };
-
-			auto selfIsects = selfIntersectCubic( c, double( tolerance ), 0.02 );
-			for( const auto& isect : selfIsects ) {
-				SelfIntersection si;
-				si.segment1 = s;
-				si.segment2 = s;
-				si.t1 = float( s ) + float( isect.t1 );
-				si.t2 = float( s ) + float( isect.t2 );
-				si.point = vec2( evalCubicBezier( c, isect.t1 ) );
-				results.push_back( si );
-			}
-		}
-		ptIdx += sSegmentTypePointCounts[mSegments[s]];
+		ptIdx += sSegmentTypePointCounts[type];
 	}
 
 	// Cache isClosed() to avoid repeated calls in inner loop
 	const bool pathIsClosed = isClosed();
 
-	// Find indices of first and last drawable segments
-	size_t firstDrawable = 0;
-	size_t lastDrawable = 0;
-	bool   foundFirst = false;
-	for( size_t s = 0; s < mSegments.size(); ++s ) {
-		if( mSegments[s] != MOVETO && mSegments[s] != CLOSE ) {
-			if( ! foundFirst ) {
-				firstDrawable = s;
-				foundFirst = true;
-			}
-			lastDrawable = s;
-		}
-	}
-
 	// Sweep-and-prune: sort segments by x-min, then sweep to find overlapping pairs
-	// This reduces average complexity from O(n²) to O(n log n + k) where k is overlapping pairs
-
-	// Build list of drawable segments with their bounds
-	std::vector<size_t> drawableSegments;
-	for( size_t s = 0; s < mSegments.size(); ++s ) {
-		if( mSegments[s] != MOVETO )
-			drawableSegments.push_back( s );
-	}
-
-	// Sort by x-min of bounding box
 	std::sort( drawableSegments.begin(), drawableSegments.end(), [&segmentBounds]( size_t a, size_t b ) { return segmentBounds[a].x1 < segmentBounds[b].x1; } );
+
+	// Reusable buffer for per-pair intersections
+	std::vector<CurveIntersection<double>> isects;
 
 	// Sweep through segments, maintaining active set
 	for( size_t ii = 0; ii < drawableSegments.size(); ++ii ) {
@@ -2449,14 +2535,33 @@ std::vector<Path2d::SelfIntersection> Path2d::findSelfIntersections( float toler
 				std::swap( p1, p2 );
 			}
 
+			constexpr double ENDPOINT_THRESHOLD = 0.01;
+
+			// Fast-reject adjacent cubics whose convex hulls only meet at their shared endpoint
+			bool adjConsecutive = areAdjacent && ( seg2Idx == seg1Idx + 1 );
+			bool adjWrap = areAdjacent && pathIsClosed && ( seg1Idx == firstDrawable && seg2Idx == lastDrawable );
+			if( t1 == CUBICTO && t2 == CUBICTO ) {
+				if( adjConsecutive && adjacentCubicsSeparated( p1->pts, p2->pts ) ) {
+					continue;
+				}
+				if( adjWrap && adjacentCubicsSeparated( p2->pts, p1->pts ) ) {
+					continue;
+				}
+			}
+
 			// Check intersection based on segment types
-			std::vector<CurveIntersection<double>> isects;
+			isects.clear();
 
 			if( t1 == CUBICTO && t2 == CUBICTO ) {
-				// Cubic-Cubic
-				dvec2 c1[4] = { p1->pts[0], p1->pts[1], p1->pts[2], p1->pts[3] };
-				dvec2 c2[4] = { p2->pts[0], p2->pts[1], p2->pts[2], p2->pts[3] };
-				isects = intersectCubicCubic( c1, c2, double( tolerance ) );
+				if( adjConsecutive ) {
+					detail::intersectCubicCubicImpl<1>( p1->pts, p2->pts, double( tolerance ), isects, ENDPOINT_THRESHOLD );
+				}
+				else if( adjWrap ) {
+					detail::intersectCubicCubicImpl<2>( p1->pts, p2->pts, double( tolerance ), isects, ENDPOINT_THRESHOLD );
+				}
+				else {
+					intersectCubicCubic( p1->pts, p2->pts, double( tolerance ), isects );
+				}
 			}
 			else if( t1 == CUBICTO && t2 == LINETO ) {
 				// Cubic-Line
@@ -2523,11 +2628,10 @@ std::vector<Path2d::SelfIntersection> Path2d::findSelfIntersections( float toler
 					c2[3] = p2->pts[1];
 				}
 
-				isects = intersectCubicCubic( c1, c2, double( tolerance ) );
+				intersectCubicCubic( c1, c2, double( tolerance ), isects );
 			}
 
 			// Add results (filtering out endpoint intersections for adjacent segments)
-			constexpr double ENDPOINT_THRESHOLD = 0.01;
 			for( const auto& isect : isects ) {
 				// For adjacent segments, skip the shared endpoint intersection
 				if( areAdjacent ) {
@@ -3191,30 +3295,31 @@ namespace {
 // Note: Must be large enough to handle floating-point errors from bezier subdivision
 constexpr float WELD_EPSILON = 1e-3f;
 
-// Helper to append segments from one path to another
+// Helper to append segments from one path to another in O(N)
 void appendPath( Path2d& dest, const Path2d& src )
 {
 	if( src.empty() )
 		return;
 
-	for( size_t s = 0; s < src.getNumSegments(); ++s ) {
-		size_t ptIdx = 1;
-		for( size_t i = 0; i < s; ++i ) {
-			ptIdx += Path2d::sSegmentTypePointCounts[src.getSegments()[i]];
-		}
-		switch( src.getSegmentType( s ) ) {
+	const auto& srcSegs = src.getSegments();
+	const auto& srcPts = src.getPoints();
+	size_t		ptIdx = 1;
+	for( size_t s = 0; s < srcSegs.size(); ++s ) {
+		Path2d::SegmentType type = srcSegs[s];
+		switch( type ) {
 			case Path2d::LINETO:
-				dest.lineTo( src.getPoints()[ptIdx] );
+				dest.lineTo( srcPts[ptIdx] );
 				break;
 			case Path2d::QUADTO:
-				dest.quadTo( src.getPoints()[ptIdx], src.getPoints()[ptIdx + 1] );
+				dest.quadTo( srcPts[ptIdx], srcPts[ptIdx + 1] );
 				break;
 			case Path2d::CUBICTO:
-				dest.curveTo( src.getPoints()[ptIdx], src.getPoints()[ptIdx + 1], src.getPoints()[ptIdx + 2] );
+				dest.curveTo( srcPts[ptIdx], srcPts[ptIdx + 1], srcPts[ptIdx + 2] );
 				break;
 			default:
 				break;
 		}
+		ptIdx += Path2d::sSegmentTypePointCounts[type];
 	}
 }
 
@@ -3235,29 +3340,19 @@ Path2d Path2d::removeSelfIntersections() const
 		return *this;
 	}
 
-	// Phase 1+2: Use splitAtMultiple to create atomic edges at intersection points
-	// Collect all unique t values from intersections
-	// findSelfIntersections returns t values in segment-indexed format: segment + localT
-	// where segment is an integer and localT is in [0, 1]
-	std::set<float> tValues;
+	// Check whether any intersection has an interior parameter value away from path start/end
 	float			maxT = static_cast<float>( getNumSegments() );
-
+	bool			hasValidT = false;
+	constexpr float SNAP_EPSILON = 1e-4f;
 	for( const auto& isect : intersections ) {
-		// Only filter t values too close to path start/end (avoid degenerate edges)
-		// Do NOT filter based on segment boundaries - intersections at segment
-		// endpoints are valid and we need nodes there
-		constexpr float SNAP_EPSILON = 1e-4f;
-
-		// Include t1 if not at path start/end
-		if( isect.t1 > SNAP_EPSILON && isect.t1 < maxT - SNAP_EPSILON )
-			tValues.insert( isect.t1 );
-		// Include t2 if not at path start/end
-		if( isect.t2 > SNAP_EPSILON && isect.t2 < maxT - SNAP_EPSILON )
-			tValues.insert( isect.t2 );
+		if( ( isect.t1 > SNAP_EPSILON && isect.t1 < maxT - SNAP_EPSILON )
+		    || ( isect.t2 > SNAP_EPSILON && isect.t2 < maxT - SNAP_EPSILON ) ) {
+			hasValidT = true;
+			break;
+		}
 	}
 
-	// If no valid t-values to split at, return original
-	if( tValues.empty() ) {
+	if( ! hasValidT ) {
 		return *this;
 	}
 

@@ -1328,7 +1328,15 @@ inline bool boxesOverlap( const glm::tvec2<T>& min1, const glm::tvec2<T>& max1,
 	         max1.y + eps >= min2.y && min1.y - eps <= max2.y );
 }
 
-//! Compute the diagonal length of a bounding box (for convergence test)
+//! Compute squared diagonal length of a bounding box (avoids std::hypot in hot loops)
+template<typename T>
+inline T boxDiagonalSq( const glm::tvec2<T>& minPt, const glm::tvec2<T>& maxPt )
+{
+	glm::tvec2<T> diff = maxPt - minPt;
+	return diff.x * diff.x + diff.y * diff.y;
+}
+
+//! Compute the diagonal length of a bounding box (overflow-safe fallback)
 template<typename T>
 inline T boxDiagonal( const glm::tvec2<T>& minPt, const glm::tvec2<T>& maxPt )
 {
@@ -1336,14 +1344,103 @@ inline T boxDiagonal( const glm::tvec2<T>& minPt, const glm::tvec2<T>& maxPt )
 	return std::hypot( diff.x, diff.y );
 }
 
+//! Subdivide cubic Bezier at t = 0.5 into left and right halves in a single de Casteljau pass.
+//! Halves before adding to prevent overflow on extreme finite coordinates.
+template<typename T>
+inline void subdivideCubicMidpoint( const glm::tvec2<T> c[4], glm::tvec2<T> left[4], glm::tvec2<T> right[4] )
+{
+	glm::tvec2<T> p01 = c[0] * T( 0.5 ) + c[1] * T( 0.5 );
+	glm::tvec2<T> p12 = c[1] * T( 0.5 ) + c[2] * T( 0.5 );
+	glm::tvec2<T> p23 = c[2] * T( 0.5 ) + c[3] * T( 0.5 );
+	glm::tvec2<T> p012 = p01 * T( 0.5 ) + p12 * T( 0.5 );
+	glm::tvec2<T> p123 = p12 * T( 0.5 ) + p23 * T( 0.5 );
+	glm::tvec2<T> mid = p012 * T( 0.5 ) + p123 * T( 0.5 );
+
+	left[0] = c[0];
+	left[1] = p01;
+	left[2] = p012;
+	left[3] = mid;
+
+	right[0] = mid;
+	right[1] = p123;
+	right[2] = p23;
+	right[3] = c[3];
+}
+
+//! Squared parametric error bound of approximating cubic \a c by its linear chord (c[0] -> c[3]).
+//! Exact bound: max_{t in [0,1]} ||C(t) - lerp(c[0], c[3], t)|| <= 0.25 * max(||v1||, ||v2||)
+//! where v1 = 3*c[1] - 2*c[0] - c[3], v2 = 3*c[2] - c[0] - 2*c[3], computed via local differences
+//! so far-from-origin coordinates do not lose precision.
+inline double cubicChordErrorSq( const glm::dvec2 c[4] )
+{
+	glm::dvec2 v1 = 2.0 * ( c[1] - c[0] ) + ( c[1] - c[3] );
+	glm::dvec2 v2 = 2.0 * ( c[2] - c[3] ) + ( c[2] - c[0] );
+	double	   e1 = v1.x * v1.x + v1.y * v1.y;
+	double	   e2 = v2.x * v2.x + v2.y * v2.y;
+	return ( 1.0 / 16.0 ) * std::max( e1, e2 );
+}
+
+//! Squared distance from point \a p to line segment (\a a, \a b)
+inline double pointSegmentDistSq( const glm::dvec2& p, const glm::dvec2& a, const glm::dvec2& b )
+{
+	glm::dvec2 ab = b - a;
+	glm::dvec2 ap = p - a;
+	double	   len2 = ab.x * ab.x + ab.y * ab.y;
+	if( ! std::isfinite( len2 ) ) {
+		return std::numeric_limits<double>::quiet_NaN();
+	}
+	if( len2 <= 0.0 ) {
+		return ap.x * ap.x + ap.y * ap.y;
+	}
+	double	   t = std::clamp( ( ap.x * ab.x + ap.y * ab.y ) / len2, 0.0, 1.0 );
+	glm::dvec2 diff = ap - t * ab;
+	return diff.x * diff.x + diff.y * diff.y;
+}
+
+//! Squared minimum distance between 2D line segments (a0, a1) and (b0, b1).
+//! Returns 0 if the segments intersect.
+inline double segmentSegmentDistSq( const glm::dvec2& a0, const glm::dvec2& a1,
+                                    const glm::dvec2& b0, const glm::dvec2& b1 )
+{
+	glm::dvec2 da = a1 - a0;
+	glm::dvec2 db = b1 - b0;
+	double	   denom = da.x * db.y - da.y * db.x;
+	if( std::isfinite( denom ) && denom != 0.0 ) {
+		glm::dvec2 diff = b0 - a0;
+		double	   u = ( diff.x * db.y - diff.y * db.x ) / denom;
+		double	   v = ( diff.x * da.y - diff.y * da.x ) / denom;
+		if( u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 ) {
+			return 0.0;
+		}
+	}
+	double d0 = pointSegmentDistSq( a0, b0, b1 );
+	double d1 = pointSegmentDistSq( a1, b0, b1 );
+	double d2 = pointSegmentDistSq( b0, a0, a1 );
+	double d3 = pointSegmentDistSq( b1, a0, a1 );
+	if( ! std::isfinite( d0 ) || ! std::isfinite( d1 ) || ! std::isfinite( d2 ) || ! std::isfinite( d3 ) ) {
+		return std::numeric_limits<double>::quiet_NaN();
+	}
+	return std::min( std::min( d0, d1 ), std::min( d2, d3 ) );
+}
+
 //! Check if two cubic Bezier curves have matching control points (forward or reversed) within \a tolerance
 template<typename T>
 inline bool cubicsControlPointsClose( const glm::tvec2<T> a[4], const glm::tvec2<T> b[4], T tolerance )
 {
+	const T normalSqFloor = std::numeric_limits<T>::min() / std::numeric_limits<T>::epsilon();
+	T		tolSq = tolerance * tolerance;
+	bool	useSq = std::isfinite( tolSq ) && tolSq >= normalSqFloor;
 	bool fwd = true;
 	for( int i = 0; i < 4; ++i ) {
 		glm::tvec2<T> d = a[i] - b[i];
-		if( std::hypot( d.x, d.y ) > tolerance ) {
+		if( useSq ) {
+			T dSq = d.x * d.x + d.y * d.y;
+			if( ! std::isfinite( dSq ) ? ( std::hypot( d.x, d.y ) > tolerance ) : ( dSq > tolSq ) ) {
+				fwd = false;
+				break;
+			}
+		}
+		else if( std::hypot( d.x, d.y ) > tolerance ) {
 			fwd = false;
 			break;
 		}
@@ -1354,7 +1451,13 @@ inline bool cubicsControlPointsClose( const glm::tvec2<T> a[4], const glm::tvec2
 
 	for( int i = 0; i < 4; ++i ) {
 		glm::tvec2<T> d = a[i] - b[3 - i];
-		if( std::hypot( d.x, d.y ) > tolerance ) {
+		if( useSq ) {
+			T dSq = d.x * d.x + d.y * d.y;
+			if( ! std::isfinite( dSq ) ? ( std::hypot( d.x, d.y ) > tolerance ) : ( dSq > tolSq ) ) {
+				return false;
+			}
+		}
+		else if( std::hypot( d.x, d.y ) > tolerance ) {
 			return false;
 		}
 	}
@@ -1653,20 +1756,36 @@ inline bool cubicsOverlap( const glm::tvec2<T> c1[4], const glm::tvec2<T> c2[4],
 	return findCubicOverlap( c1, c2, tolerance ).overlapped;
 }
 
-//! Recursive helper for cubic-cubic intersection
-//! Optimized to subdivide only the larger curve when possible (reduces branching from 4 to 2)
-template<typename T>
-void intersectCubicCubicRecursive(
-	const glm::tvec2<T> c1[4], T t1Min, T t1Max,
-	const glm::tvec2<T> c2[4], T t2Min, T t2Max,
-	T tolerance,
-	std::vector<CurveIntersection<T>>& results,
+//! Recursive helper for cubic-cubic intersection in double precision.
+//! Uses chord-tube distance pruning, guaranteed-unique transverse Newton leaf termination,
+//! and single-pass midpoint subdivision of the larger curve.
+//! \a ExcludeCorner == 1 prunes sub-boxes strictly inside (1 - excludeEps, 1] x [0, excludeEps);
+//! \a ExcludeCorner == 2 prunes sub-boxes strictly inside [0, excludeEps) x (1 - excludeEps, 1].
+template<int ExcludeCorner = 0>
+inline void intersectCubicCubicRecursiveD(
+	const glm::dvec2 c1[4], double t1Min, double t1Max,
+	const glm::dvec2 c2[4], double t2Min, double t2Max,
+	double tolerance,
+	double tolSq,
+	std::vector<CurveIntersection<double>>& results,
 	int depth,
 	int& remainingNodes,
-	T mergeThreshold )
+	double mergeThreshold,
+	double excludeEps = 0.0 )
 {
-	constexpr int MAX_DEPTH = 50;  // Prevent infinite recursion
+	constexpr int	 MAX_DEPTH = 50;
 	constexpr size_t MAX_RESULTS = 256;
+
+	if constexpr( ExcludeCorner == 1 ) {
+		if( t1Min > 1.0 - excludeEps && t2Max < excludeEps ) {
+			return;
+		}
+	}
+	else if constexpr( ExcludeCorner == 2 ) {
+		if( t1Max < excludeEps && t2Min > 1.0 - excludeEps ) {
+			return;
+		}
+	}
 
 	if( remainingNodes <= 0 || results.size() >= MAX_RESULTS ) {
 		return;
@@ -1674,14 +1793,14 @@ void intersectCubicCubicRecursive(
 	--remainingNodes;
 
 	// Compute bounding boxes
-	glm::tvec2<T> min1, max1, min2, max2;
+	glm::dvec2 min1, max1, min2, max2;
 	cubicBoundingBox( c1, min1, max1 );
 	cubicBoundingBox( c2, min2, max2 );
 
 	// Small rounding tolerance so 1-ULP elevation/subdivision noise doesn't miss grazing tangencies
-	T maxCoord = std::max( { std::abs( min1.x ), std::abs( max1.x ), std::abs( min1.y ), std::abs( max1.y ),
-	                         std::abs( min2.x ), std::abs( max2.x ), std::abs( min2.y ), std::abs( max2.y ), T( 1 ) } );
-	T boxEps = std::min( tolerance * T( 1e-3 ), std::numeric_limits<T>::epsilon() * T( 64 ) * maxCoord );
+	double maxCoord = std::max( { std::abs( min1.x ), std::abs( max1.x ), std::abs( min1.y ), std::abs( max1.y ),
+	                              std::abs( min2.x ), std::abs( max2.x ), std::abs( min2.y ), std::abs( max2.y ), 1.0 } );
+	double boxEps = std::min( tolerance * 1e-3, std::numeric_limits<double>::epsilon() * 64.0 * maxCoord );
 
 	// No intersection if boxes don't overlap
 	if( ! boxesOverlap( min1, max1, min2, max2, boxEps ) ) {
@@ -1690,9 +1809,9 @@ void intersectCubicCubicRecursive(
 
 	// Skip sub-regions already guaranteed to merge into an existing intersection
 	if( ( t1Max - t1Min ) < mergeThreshold && ( t2Max - t2Min ) < mergeThreshold ) {
-		T t1Mid = ( t1Min + t1Max ) * T( 0.5 );
-		T t2Mid = ( t2Min + t2Max ) * T( 0.5 );
-		T halfMerge = mergeThreshold * T( 0.5 );
+		double t1Mid = ( t1Min + t1Max ) * 0.5;
+		double t2Mid = ( t2Min + t2Max ) * 0.5;
+		double halfMerge = mergeThreshold * 0.5;
 		for( const auto& existing : results ) {
 			if( std::abs( existing.t1 - t1Mid ) < halfMerge &&
 			    std::abs( existing.t2 - t2Mid ) < halfMerge ) {
@@ -1701,78 +1820,280 @@ void intersectCubicCubicRecursive(
 		}
 	}
 
-	// Check convergence: both curves are small enough
-	T diag1 = boxDiagonal( min1, max1 );
-	T diag2 = boxDiagonal( min2, max2 );
-
-	if( ! std::isfinite( diag1 ) || ! std::isfinite( diag2 ) ) {
-		return;
-	}
-
-	if( ( diag1 < tolerance && diag2 < tolerance ) || depth >= MAX_DEPTH ) {
-		// Found intersection - merge into existing nearby hit or append
-		T t1Mid = ( t1Min + t1Max ) * T( 0.5 );
-		T t2Mid = ( t2Min + t2Max ) * T( 0.5 );
+	auto recordHit = [&]( double t1Val, double t2Val ) {
 		for( auto& existing : results ) {
-			if( std::abs( existing.t1 - t1Mid ) < mergeThreshold &&
-			    std::abs( existing.t2 - t2Mid ) < mergeThreshold ) {
-				existing.t1 = ( existing.t1 + t1Mid ) * T( 0.5 );
-				existing.t2 = ( existing.t2 + t2Mid ) * T( 0.5 );
+			if( std::abs( existing.t1 - t1Val ) < mergeThreshold &&
+			    std::abs( existing.t2 - t2Val ) < mergeThreshold ) {
+				existing.t1 = ( existing.t1 + t1Val ) * 0.5;
+				existing.t2 = ( existing.t2 + t2Val ) * 0.5;
 				return;
 			}
 		}
 		if( results.size() < MAX_RESULTS ) {
-			results.emplace_back( t1Mid, t2Mid );
+			results.emplace_back( t1Val, t2Val );
+		}
+	};
+
+	// Check convergence using squared diagonal (with overflow and subnormal-underflow fallback to hypot)
+	constexpr double normalSqFloor = std::numeric_limits<double>::min() / std::numeric_limits<double>::epsilon();
+	double			 diagSq1 = boxDiagonalSq( min1, max1 );
+	double			 diagSq2 = boxDiagonalSq( min2, max2 );
+	bool			 finiteSq = std::isfinite( diagSq1 ) && std::isfinite( diagSq2 ) && std::isfinite( tolSq )
+	                            && tolSq >= normalSqFloor
+	                            && ( diagSq1 >= normalSqFloor || min1 == max1 )
+	                            && ( diagSq2 >= normalSqFloor || min2 == max2 );
+
+	// Chord-tube pruning (before convergence check so disjoint small boxes are also pruned):
+	// Every point of c_k lies within err_k = sqrt(cubicChordErrorSq(c_k)) of its chord (c_k[0] -> c_k[3]).
+	double	   errSq1 = 0.0, errSq2 = 0.0;
+	glm::dvec2 d1( 0.0 ), d2( 0.0 );
+	double	   lenSq1 = 0.0, lenSq2 = 0.0;
+	bool	   haveTubeData = false;
+	if( finiteSq ) {
+		errSq1 = cubicChordErrorSq( c1 );
+		errSq2 = cubicChordErrorSq( c2 );
+		if( std::isfinite( errSq1 ) && std::isfinite( errSq2 ) ) {
+			haveTubeData = true;
+			d1 = c1[3] - c1[0];
+			d2 = c2[3] - c2[0];
+			lenSq1 = d1.x * d1.x + d1.y * d1.y;
+			lenSq2 = d2.x * d2.x + d2.y * d2.y;
+
+			// Exact tube-separation prune with rounding slack: if chord distance exceeds err1 + err2 + slack, curves cannot intersect.
+			double roundSlack = 16.0 * std::numeric_limits<double>::epsilon() * maxCoord;
+			double errBound = ( std::sqrt( errSq1 ) + std::sqrt( errSq2 ) ) * ( 1.0 + 1e-12 ) + boxEps + roundSlack;
+			double errBoundSq = errBound * errBound;
+			double segDistSq = segmentSegmentDistSq( c1[0], c1[3], c2[0], c2[3] );
+			if( std::isfinite( segDistSq ) && std::isfinite( errBoundSq ) && segDistSq > errBoundSq ) {
+				return;
+			}
+		}
+	}
+
+	bool converged = false;
+	if( finiteSq ) {
+		converged = ( diagSq1 < tolSq && diagSq2 < tolSq );
+	}
+	else {
+		double d1Len = boxDiagonal( min1, max1 );
+		double d2Len = boxDiagonal( min2, max2 );
+		if( ! std::isfinite( d1Len ) || ! std::isfinite( d2Len ) ) {
+			return;
+		}
+		converged = ( d1Len < tolerance && d2Len < tolerance );
+	}
+
+	if( converged || depth >= MAX_DEPTH ) {
+		recordHit( ( t1Min + t1Max ) * 0.5, ( t2Min + t2Max ) * 0.5 );
+		return;
+	}
+
+	// Global tangent-cone uniqueness test + unclamped Newton leaf in local coordinates:
+	// Since ||C_k'(t) - d_k|| <= 4 * err_k, requiring 32 * err_k < |d_k| * sin(theta)
+	// (i.e. 1024 * errSq_k < lenSq_k * sinSqTheta) ensures sin(alpha_k) < sin(theta)/8 on both curves,
+	// so the average tangent cones are strictly disjoint on [0,1]^2 => at most one intersection exists.
+	if( haveTubeData ) {
+		double lenSqProd = lenSq1 * lenSq2;
+		if( std::isfinite( lenSqProd ) && lenSqProd > 0.0 ) {
+			double chordCross = d1.x * d2.y - d1.y * d2.x;
+			double sinSqTheta = ( chordCross * chordCross ) / lenSqProd;
+			if( std::isfinite( sinSqTheta ) && sinSqTheta > 1e-4
+			    && 1024.0 * errSq1 < lenSq1 * sinSqTheta
+			    && 1024.0 * errSq2 < lenSq2 * sinSqTheta ) {
+				glm::dvec2 diff = c2[0] - c1[0];
+				double	   u = ( diff.x * d2.y - diff.y * d2.x ) / chordCross;
+				double	   v = ( diff.x * d1.y - diff.y * d1.x ) / chordCross;
+				if( u >= -0.15 && u <= 1.15 && v >= -0.15 && v <= 1.15 ) {
+					// Shift both cubics to a common local origin to avoid cancellation at far-from-origin coordinates
+					const glm::dvec2 origin = c1[0];
+					const glm::dvec2 lc1[4] = { glm::dvec2( 0.0 ), c1[1] - origin, c1[2] - origin, c1[3] - origin };
+					const glm::dvec2 lc2[4] = { c2[0] - origin, c2[1] - origin, c2[2] - origin, c2[3] - origin };
+
+					// Run unclamped Newton to parameter convergence so out-of-domain roots are never clamped into [0, 1]
+					bool newtonConverged = false;
+					for( int iter = 0; iter < 8; ++iter ) {
+						glm::dvec2 p1 = evalCubicBezier( lc1, u );
+						glm::dvec2 p2 = evalCubicBezier( lc2, v );
+						glm::dvec2 f = p1 - p2;
+						double	   fSq = f.x * f.x + f.y * f.y;
+						glm::dvec2 g1 = evalCubicBezierDeriv( lc1, u );
+						glm::dvec2 g2 = evalCubicBezierDeriv( lc2, v );
+						double	   det = g1.x * g2.y - g1.y * g2.x;
+						if( ! std::isfinite( det ) || det * det <= 1e-8 * lenSqProd ) {
+							break;
+						}
+						double du = -( f.x * g2.y - f.y * g2.x ) / det;
+						double dv = ( g1.x * f.y - g1.y * f.x ) / det;
+						if( ! std::isfinite( du ) || ! std::isfinite( dv ) ) {
+							break;
+						}
+						u += du;
+						v += dv;
+						if( std::abs( du ) <= 1e-12 && std::abs( dv ) <= 1e-12 && fSq <= tolSq ) {
+							newtonConverged = true;
+							break;
+						}
+						if( u < -0.25 || u > 1.25 || v < -0.25 || v > 1.25 ) {
+							break;
+						}
+					}
+					if( newtonConverged && u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 ) {
+						glm::dvec2 res = evalCubicBezier( lc1, u ) - evalCubicBezier( lc2, v );
+						if( res.x * res.x + res.y * res.y <= tolSq ) {
+							recordHit( t1Min + u * ( t1Max - t1Min ), t2Min + v * ( t2Max - t2Min ) );
+							return;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Subdivide only the larger curve when ratio > 2x (diagSq ratio > 4x) to reduce branching from 4 to 2
+	bool split1Only = finiteSq ? ( diagSq1 > diagSq2 * 4.0 ) : ( boxDiagonal( min1, max1 ) > boxDiagonal( min2, max2 ) * 2.0 );
+	bool split2Only = ! split1Only && ( finiteSq ? ( diagSq2 > diagSq1 * 4.0 ) : ( boxDiagonal( min2, max2 ) > boxDiagonal( min1, max1 ) * 2.0 ) );
+
+	if( split1Only ) {
+		double	   t1Mid = ( t1Min + t1Max ) * 0.5;
+		glm::dvec2 c1Left[4], c1Right[4];
+		subdivideCubicMidpoint( c1, c1Left, c1Right );
+
+		intersectCubicCubicRecursiveD<ExcludeCorner>( c1Left, t1Min, t1Mid, c2, t2Min, t2Max, tolerance, tolSq, results, depth + 1, remainingNodes, mergeThreshold, excludeEps );
+		intersectCubicCubicRecursiveD<ExcludeCorner>( c1Right, t1Mid, t1Max, c2, t2Min, t2Max, tolerance, tolSq, results, depth + 1, remainingNodes, mergeThreshold, excludeEps );
+	}
+	else if( split2Only ) {
+		double	   t2Mid = ( t2Min + t2Max ) * 0.5;
+		glm::dvec2 c2Left[4], c2Right[4];
+		subdivideCubicMidpoint( c2, c2Left, c2Right );
+
+		intersectCubicCubicRecursiveD<ExcludeCorner>( c1, t1Min, t1Max, c2Left, t2Min, t2Mid, tolerance, tolSq, results, depth + 1, remainingNodes, mergeThreshold, excludeEps );
+		intersectCubicCubicRecursiveD<ExcludeCorner>( c1, t1Min, t1Max, c2Right, t2Mid, t2Max, tolerance, tolSq, results, depth + 1, remainingNodes, mergeThreshold, excludeEps );
+	}
+	else {
+		double	   t1Mid = ( t1Min + t1Max ) * 0.5;
+		double	   t2Mid = ( t2Min + t2Max ) * 0.5;
+		glm::dvec2 c1Left[4], c1Right[4], c2Left[4], c2Right[4];
+		subdivideCubicMidpoint( c1, c1Left, c1Right );
+		subdivideCubicMidpoint( c2, c2Left, c2Right );
+
+		intersectCubicCubicRecursiveD<ExcludeCorner>( c1Left, t1Min, t1Mid, c2Left, t2Min, t2Mid, tolerance, tolSq, results, depth + 1, remainingNodes, mergeThreshold, excludeEps );
+		intersectCubicCubicRecursiveD<ExcludeCorner>( c1Left, t1Min, t1Mid, c2Right, t2Mid, t2Max, tolerance, tolSq, results, depth + 1, remainingNodes, mergeThreshold, excludeEps );
+		intersectCubicCubicRecursiveD<ExcludeCorner>( c1Right, t1Mid, t1Max, c2Left, t2Min, t2Mid, tolerance, tolSq, results, depth + 1, remainingNodes, mergeThreshold, excludeEps );
+		intersectCubicCubicRecursiveD<ExcludeCorner>( c1Right, t1Mid, t1Max, c2Right, t2Mid, t2Max, tolerance, tolSq, results, depth + 1, remainingNodes, mergeThreshold, excludeEps );
+	}
+}
+
+template<int ExcludeCorner, typename T>
+inline void intersectCubicCubicImpl(
+	const glm::tvec2<T> c1[4],
+	const glm::tvec2<T> c2[4],
+	T tolerance,
+	std::vector<CurveIntersection<T>>& results,
+	double excludeEps = 0.0 )
+{
+	results.clear();
+	if( ! isFiniteCubic( c1 ) || ! isFiniteCubic( c2 ) || ! std::isfinite( tolerance ) || tolerance <= T( 0 ) ) {
+		return;
+	}
+
+	glm::dvec2 p1[4], p2[4];
+	for( int i = 0; i < 4; ++i ) {
+		p1[i] = glm::dvec2( c1[i] );
+		p2[i] = glm::dvec2( c2[i] );
+	}
+	double tol = static_cast<double>( tolerance );
+	double tolSq = tol * tol;
+
+	// Fast reject when whole-curve bounding boxes are disjoint
+	glm::dvec2 min1, max1, min2, max2;
+	cubicBoundingBox( p1, min1, max1 );
+	cubicBoundingBox( p2, min2, max2 );
+	double maxCoord = std::max( { std::abs( min1.x ), std::abs( max1.x ), std::abs( min1.y ), std::abs( max1.y ),
+	                              std::abs( min2.x ), std::abs( max2.x ), std::abs( min2.y ), std::abs( max2.y ), 1.0 } );
+	double boxEps = std::min( tol * 1e-3, std::numeric_limits<double>::epsilon() * 64.0 * maxCoord );
+	if( ! boxesOverlap( min1, max1, min2, max2, boxEps ) ) {
+		return;
+	}
+
+	// Work-bounded subdivision prevents exponential hang/OOM on degenerate or grazing curves
+	constexpr double MERGE_THRESHOLD = 0.001;
+	int				 remainingNodes = 16384;
+
+	std::vector<CurveIntersection<double>> dResults;
+	auto overlap = findCubicOverlap( p1, p2, tol );
+	if( overlap.overlapped ) {
+		// When curves share a partial sub-arc, skip only (shared1 vs shared2) and still check all
+		// other sub-interval pairs so isolated crossings on looping curves are preserved.
+		if( overlap.partial ) {
+			const double r1[3][2] = { { 0.0, overlap.t1Lo },
+			                          { overlap.t1Lo, overlap.t1Hi },
+			                          { overlap.t1Hi, 1.0 } };
+			const double r2[3][2] = { { 0.0, overlap.t2Lo },
+			                          { overlap.t2Lo, overlap.t2Hi },
+			                          { overlap.t2Hi, 1.0 } };
+
+			std::vector<CurveIntersection<double>> remResults;
+			for( int i = 0; i < 3; ++i ) {
+				if( r1[i][1] <= r1[i][0] ) {
+					continue;
+				}
+				glm::dvec2 sub1[4];
+				subdivideCubicRange( p1, r1[i][0], r1[i][1], sub1 );
+				for( int j = 0; j < 3; ++j ) {
+					if( ( i == 1 && j == 1 ) || ( r2[j][1] <= r2[j][0] ) ) {
+						continue;
+					}
+					glm::dvec2 sub2[4];
+					subdivideCubicRange( p2, r2[j][0], r2[j][1], sub2 );
+					intersectCubicCubicRecursiveD<ExcludeCorner>( sub1, r1[i][0], r1[i][1],
+					                                              sub2, r2[j][0], r2[j][1],
+					                                              tol, tolSq, remResults, 0, remainingNodes, MERGE_THRESHOLD, excludeEps );
+				}
+			}
+
+			// Filter out artificial join-boundary contacts at the two ends of the excluded shared arc
+			double joinEps = MERGE_THRESHOLD * 2.0;
+			double joinA1 = overlap.t1Lo;
+			double joinA2 = overlap.sameDirection ? overlap.t2Lo : overlap.t2Hi;
+			double joinB1 = overlap.t1Hi;
+			double joinB2 = overlap.sameDirection ? overlap.t2Hi : overlap.t2Lo;
+
+			for( const auto& hit : remResults ) {
+				bool atJoinA = std::abs( hit.t1 - joinA1 ) < joinEps && std::abs( hit.t2 - joinA2 ) < joinEps;
+				bool atJoinB = std::abs( hit.t1 - joinB1 ) < joinEps && std::abs( hit.t2 - joinB2 ) < joinEps;
+				if( ! atJoinA && ! atJoinB ) {
+					results.emplace_back( static_cast<T>( hit.t1 ), static_cast<T>( hit.t2 ) );
+				}
+			}
 		}
 		return;
 	}
 
-	// Optimization: subdivide only the larger curve to reduce branching factor from 4 to 2
-	// This dramatically speeds up cases where curves don't actually intersect
-	constexpr T SIZE_RATIO_THRESHOLD = T( 2.0 );  // Only subdivide one if it's 2x larger
-
-	if( diag1 > diag2 * SIZE_RATIO_THRESHOLD ) {
-		// Curve 1 is much larger - only subdivide it
-		T t1Mid = ( t1Min + t1Max ) * T( 0.5 );
-		glm::tvec2<T> c1Left[4], c1Right[4];
-		subdivideCubicLeft( c1, T( 0.5 ), c1Left );
-		subdivideCubicRight( c1, T( 0.5 ), c1Right );
-
-		intersectCubicCubicRecursive( c1Left, t1Min, t1Mid, c2, t2Min, t2Max, tolerance, results, depth + 1, remainingNodes, mergeThreshold );
-		intersectCubicCubicRecursive( c1Right, t1Mid, t1Max, c2, t2Min, t2Max, tolerance, results, depth + 1, remainingNodes, mergeThreshold );
-	}
-	else if( diag2 > diag1 * SIZE_RATIO_THRESHOLD ) {
-		// Curve 2 is much larger - only subdivide it
-		T t2Mid = ( t2Min + t2Max ) * T( 0.5 );
-		glm::tvec2<T> c2Left[4], c2Right[4];
-		subdivideCubicLeft( c2, T( 0.5 ), c2Left );
-		subdivideCubicRight( c2, T( 0.5 ), c2Right );
-
-		intersectCubicCubicRecursive( c1, t1Min, t1Max, c2Left, t2Min, t2Mid, tolerance, results, depth + 1, remainingNodes, mergeThreshold );
-		intersectCubicCubicRecursive( c1, t1Min, t1Max, c2Right, t2Mid, t2Max, tolerance, results, depth + 1, remainingNodes, mergeThreshold );
+	if constexpr( std::is_same_v<T, double> ) {
+		intersectCubicCubicRecursiveD<ExcludeCorner>( p1, 0.0, 1.0, p2, 0.0, 1.0, tol, tolSq, results, 0, remainingNodes, MERGE_THRESHOLD, excludeEps );
 	}
 	else {
-		// Similar sizes - subdivide both (standard approach)
-		T t1Mid = ( t1Min + t1Max ) * T( 0.5 );
-		T t2Mid = ( t2Min + t2Max ) * T( 0.5 );
-
-		glm::tvec2<T> c1Left[4], c1Right[4];
-		glm::tvec2<T> c2Left[4], c2Right[4];
-
-		subdivideCubicLeft( c1, T( 0.5 ), c1Left );
-		subdivideCubicRight( c1, T( 0.5 ), c1Right );
-		subdivideCubicLeft( c2, T( 0.5 ), c2Left );
-		subdivideCubicRight( c2, T( 0.5 ), c2Right );
-
-		// Recursively check all 4 combinations
-		intersectCubicCubicRecursive( c1Left, t1Min, t1Mid, c2Left, t2Min, t2Mid, tolerance, results, depth + 1, remainingNodes, mergeThreshold );
-		intersectCubicCubicRecursive( c1Left, t1Min, t1Mid, c2Right, t2Mid, t2Max, tolerance, results, depth + 1, remainingNodes, mergeThreshold );
-		intersectCubicCubicRecursive( c1Right, t1Mid, t1Max, c2Left, t2Min, t2Mid, tolerance, results, depth + 1, remainingNodes, mergeThreshold );
-		intersectCubicCubicRecursive( c1Right, t1Mid, t1Max, c2Right, t2Mid, t2Max, tolerance, results, depth + 1, remainingNodes, mergeThreshold );
+		intersectCubicCubicRecursiveD<ExcludeCorner>( p1, 0.0, 1.0, p2, 0.0, 1.0, tol, tolSq, dResults, 0, remainingNodes, MERGE_THRESHOLD, excludeEps );
+		results.reserve( dResults.size() );
+		for( const auto& hit : dResults ) {
+			results.emplace_back( static_cast<T>( hit.t1 ), static_cast<T>( hit.t2 ) );
+		}
 	}
 }
 
 } // namespace detail
+
+//! Find isolated intersections between cubics \a c1 and \a c2 into \a results (reusable output buffer).
+//! \a tolerance controls accuracy. Coincident or overlapping arcs are excluded (consistent with intersectLineLine).
+template<typename T>
+inline void intersectCubicCubic(
+	const glm::tvec2<T> c1[4],
+	const glm::tvec2<T> c2[4],
+	T tolerance,
+	std::vector<CurveIntersection<T>>& results )
+{
+	detail::intersectCubicCubicImpl<0>( c1, c2, tolerance, results );
+}
 
 //! Find isolated intersections between cubics \a c1 and \a c2 using work-bounded recursive subdivision.
 //! \a tolerance controls accuracy. Coincident or overlapping arcs are excluded (consistent with intersectLineLine).
@@ -1783,248 +2104,135 @@ inline std::vector<CurveIntersection<T>> intersectCubicCubic(
 	T tolerance = T( 1e-6 ) )
 {
 	std::vector<CurveIntersection<T>> results;
-	if( ! detail::isFiniteCubic( c1 ) || ! detail::isFiniteCubic( c2 ) || ! std::isfinite( tolerance ) || tolerance <= T( 0 ) ) {
-		return results;
-	}
-
-	// Fast reject when whole-curve bounding boxes are disjoint
-	glm::tvec2<T> min1, max1, min2, max2;
-	detail::cubicBoundingBox( c1, min1, max1 );
-	detail::cubicBoundingBox( c2, min2, max2 );
-	T maxCoord = std::max( { std::abs( min1.x ), std::abs( max1.x ), std::abs( min1.y ), std::abs( max1.y ),
-	                         std::abs( min2.x ), std::abs( max2.x ), std::abs( min2.y ), std::abs( max2.y ), T( 1 ) } );
-	T boxEps = std::min( tolerance * T( 1e-3 ), std::numeric_limits<T>::epsilon() * T( 64 ) * maxCoord );
-	if( ! detail::boxesOverlap( min1, max1, min2, max2, boxEps ) ) {
-		return results;
-	}
-
-	// Work-bounded subdivision prevents exponential hang/OOM on degenerate or grazing curves
-	constexpr T MERGE_THRESHOLD = T( 0.001 );  // Merge if t values are within this distance
-	int remainingNodes = 16384;
-
-	auto overlap = detail::findCubicOverlap( c1, c2, tolerance );
-	if( overlap.overlapped ) {
-		// When curves share a partial sub-arc, skip only (shared1 vs shared2) and still check all
-		// other sub-interval pairs so isolated crossings on looping curves are preserved.
-		if( overlap.partial ) {
-			const T r1[3][2] = { { T( 0 ), static_cast<T>( overlap.t1Lo ) },
-			                     { static_cast<T>( overlap.t1Lo ), static_cast<T>( overlap.t1Hi ) },
-			                     { static_cast<T>( overlap.t1Hi ), T( 1 ) } };
-			const T r2[3][2] = { { T( 0 ), static_cast<T>( overlap.t2Lo ) },
-			                     { static_cast<T>( overlap.t2Lo ), static_cast<T>( overlap.t2Hi ) },
-			                     { static_cast<T>( overlap.t2Hi ), T( 1 ) } };
-
-			std::vector<CurveIntersection<T>> remResults;
-			for( int i = 0; i < 3; ++i ) {
-				if( r1[i][1] <= r1[i][0] ) {
-					continue;
-				}
-				glm::tvec2<T> sub1[4];
-				subdivideCubicRange( c1, r1[i][0], r1[i][1], sub1 );
-				for( int j = 0; j < 3; ++j ) {
-					if( ( i == 1 && j == 1 ) || ( r2[j][1] <= r2[j][0] ) ) {
-						continue;
-					}
-					glm::tvec2<T> sub2[4];
-					subdivideCubicRange( c2, r2[j][0], r2[j][1], sub2 );
-					detail::intersectCubicCubicRecursive( sub1, r1[i][0], r1[i][1],
-					                                      sub2, r2[j][0], r2[j][1],
-					                                      tolerance, remResults, 0, remainingNodes, MERGE_THRESHOLD );
-				}
-			}
-
-			// Filter out artificial join-boundary contacts at the two ends of the excluded shared arc
-			T joinEps = MERGE_THRESHOLD * T( 2 );
-			T joinA1 = static_cast<T>( overlap.t1Lo );
-			T joinA2 = static_cast<T>( overlap.sameDirection ? overlap.t2Lo : overlap.t2Hi );
-			T joinB1 = static_cast<T>( overlap.t1Hi );
-			T joinB2 = static_cast<T>( overlap.sameDirection ? overlap.t2Hi : overlap.t2Lo );
-
-			for( const auto& hit : remResults ) {
-				bool atJoinA = std::abs( hit.t1 - joinA1 ) < joinEps && std::abs( hit.t2 - joinA2 ) < joinEps;
-				bool atJoinB = std::abs( hit.t1 - joinB1 ) < joinEps && std::abs( hit.t2 - joinB2 ) < joinEps;
-				if( ! atJoinA && ! atJoinB ) {
-					results.push_back( hit );
-				}
-			}
-		}
-		return results;
-	}
-
-	detail::intersectCubicCubicRecursive( c1, T( 0 ), T( 1 ), c2, T( 0 ), T( 1 ), tolerance, results, 0, remainingNodes, MERGE_THRESHOLD );
-
+	intersectCubicCubic( c1, c2, tolerance, results );
 	return results;
 }
 
-namespace detail {
-
-//! Returns true if the cubic curve potentially needs further subdivision for self-intersection.
-//! Uses both flatness AND monotonicity tests - a curve can only be safely pruned if:
-//! 1. Control points are close to the chord (flatness), AND
-//! 2. Control points don't "fold back" along the chord direction (monotonicity)
-template<typename T>
-bool cubicNeedsSelfIntersectionCheck( const glm::tvec2<T> c[4], T tolerance )
-{
-	if( ! isFiniteCubic( c ) || ! std::isfinite( tolerance ) || tolerance <= T( 0 ) ) {
-		return false;
-	}
-
-	// Compute the chord vector and its squared length
-	glm::tvec2<T> chord = c[3] - c[0];
-	T chordLenSq = glm::dot( chord, chord );
-
-	// If chord is nearly zero length, check if curve has any extent
-	if( chordLenSq < tolerance * tolerance * T( 0.01 ) ) {
-		// Check max distance from P0 to P1 and P2
-		T d1sq = glm::dot( c[1] - c[0], c[1] - c[0] );
-		T d2sq = glm::dot( c[2] - c[0], c[2] - c[0] );
-		// If all points are within tolerance, curve is too small to self-intersect meaningfully
-		return d1sq > tolerance * tolerance || d2sq > tolerance * tolerance;
-	}
-
-	// Project P1 and P2 onto the chord direction
-	// t1 = dot(P1-P0, chord) / |chord|^2, similarly for t2
-	T t1 = glm::dot( c[1] - c[0], chord ) / chordLenSq;
-	T t2 = glm::dot( c[2] - c[0], chord ) / chordLenSq;
-
-	// Check monotonicity: for no self-intersection, projections should be strictly ordered: 0 <= t1 <= t2 <= 1
-	// Use very tight tolerance - we're only pruning if BOTH monotonic AND flat
-	// Any meaningful fold-back should fail this test
-	T eps = std::numeric_limits<T>::epsilon() * T( 100 );  // ~2e-14 for double
-	bool monotonic = ( t1 >= -eps ) && ( t1 <= T( 1 ) + eps ) &&
-	                 ( t2 >= t1 - eps ) && ( t2 <= T( 1 ) + eps );
-
-	if( !monotonic ) {
-		// Control points fold back - curve might self-intersect, need to check further
-		return true;
-	}
-
-	// Compute perpendicular distances from P1 and P2 to the chord line
-	// Using cross product: |cross| / |chord| = perpendicular distance
-	T cross1 = ( c[1].x - c[0].x ) * chord.y - ( c[1].y - c[0].y ) * chord.x;
-	T cross2 = ( c[2].x - c[0].x ) * chord.y - ( c[2].y - c[0].y ) * chord.x;
-
-	// Squared perpendicular distances (avoiding sqrt)
-	T perpDistSq1 = cross1 * cross1 / chordLenSq;
-	T perpDistSq2 = cross2 * cross2 / chordLenSq;
-
-	// If both control points are close to the chord AND monotonic, curve is flat and cannot self-intersect
-	T flatnessThresholdSq = tolerance * tolerance;
-	if( perpDistSq1 < flatnessThresholdSq && perpDistSq2 < flatnessThresholdSq ) {
-		return false;
-	}
-
-	return true;
-}
-
-//! Recursive helper for cubic self-intersection detection.
-//! \a c is the curve to check (in its own [0,1] parameter space).
-//! \a tOffset and \a tScale map local [0,1] back to original parameter space.
-//! Results are reported in original parameter space: t_original = tOffset + t_local * tScale.
-template<typename T>
-void selfIntersectCubicRecursive(
-	const glm::tvec2<T> c[4],
-	T tOffset, T tScale,
-	T tolerance, T minSeparation,
-	std::vector<CurveIntersection<T>>& results,
-	int depth,
-	int& remainingNodes,
-	T mergeThreshold )
-{
-	constexpr int MAX_DEPTH = 20;  // Limit recursion
-
-	// Stop recursion if parameter range is too small to contain distinct t values
-	if( tScale < minSeparation || depth >= MAX_DEPTH || remainingNodes <= 0 ) {
-		return;
-	}
-	--remainingNodes;
-
-	// Subdivide at midpoint (t=0.5 in local space)
-	glm::tvec2<T> left[4], right[4];
-	subdivideCubicLeft( c, T( 0.5 ), left );
-	subdivideCubicRight( c, T( 0.5 ), right );
-
-	// Check left half vs right half for crossings
-	// Left curve's [0,1] maps to original [tOffset, tOffset + tScale/2]
-	// Right curve's [0,1] maps to original [tOffset + tScale/2, tOffset + tScale]
-	T leftOffset = tOffset;
-	T leftScale = tScale * T( 0.5 );
-	T rightOffset = tOffset + leftScale;
-	T rightScale = tScale * T( 0.5 );
-
-	if( ! cubicsOverlap( left, right, tolerance ) ) {
-		intersectCubicCubicRecursive( left, leftOffset, leftOffset + leftScale,
-		                              right, rightOffset, rightOffset + rightScale,
-		                              tolerance, results, 0, remainingNodes, mergeThreshold );
-	}
-
-	// Recursively check each half for self-intersections within itself
-	// PRUNING: Only recurse if the sub-curve is not flat (has potential for self-intersection)
-	if( cubicNeedsSelfIntersectionCheck( left, tolerance ) ) {
-		selfIntersectCubicRecursive( left, leftOffset, leftScale, tolerance, minSeparation, results, depth + 1, remainingNodes, mergeThreshold );
-	}
-	if( cubicNeedsSelfIntersectionCheck( right, tolerance ) ) {
-		selfIntersectCubicRecursive( right, rightOffset, rightScale, tolerance, minSeparation, results, depth + 1, remainingNodes, mergeThreshold );
-	}
-}
-
-} // namespace detail
-
-//! Find self-intersections in cubic \a c. \a minSeparation filters out near-endpoint noise.
+//! Find isolated self-intersection in planar cubic \a c using exact closed-form algebraic solution.
+//! A non-degenerate planar cubic Bezier has at most one loop self-intersection; collinear or near-collinear
+//! foldbacks whose entire control polygon lies within \a tolerance of a line are excluded (consistent with cubicsOverlap).
+//! \a minSeparation filters out near-cusp / near-coincident parameter pairs.
 template<typename T>
 inline std::vector<CurveIntersection<T>> selfIntersectCubic(
 	const glm::tvec2<T> c[4],
 	T tolerance = T( 1e-6 ),
 	T minSeparation = T( 0.01 ) )
 {
-	std::vector<CurveIntersection<T>> rawResults;
-
-	if( ! std::isfinite( minSeparation ) ) {
-		return rawResults;
-	}
-
-	// Early out: if the whole curve is flat and monotonic, it cannot self-intersect
-	if( ! detail::cubicNeedsSelfIntersectionCheck( c, tolerance ) ) {
-		return rawResults;
-	}
-
-	// Recursively find all self-intersections
-	// Start with original curve, tOffset=0, tScale=1 (full [0,1] range)
-	constexpr T MERGE_THRESHOLD = T( 0.001 );
-	int remainingNodes = 16384;
-	detail::selfIntersectCubicRecursive( c, T( 0 ), T( 1 ), tolerance, minSeparation, rawResults, 0, remainingNodes, MERGE_THRESHOLD );
-
-	// Deduplicate and filter
 	std::vector<CurveIntersection<T>> results;
 
-	for( const auto& r : rawResults ) {
-		// Skip if t values are too close (shared endpoint or numerical noise)
-		if( std::abs( r.t1 - r.t2 ) < minSeparation ) {
-			continue;
-		}
-
-		// Check for duplicate
-		bool isDuplicate = false;
-		for( auto& existing : results ) {
-			if( std::abs( existing.t1 - r.t1 ) < MERGE_THRESHOLD &&
-			    std::abs( existing.t2 - r.t2 ) < MERGE_THRESHOLD ) {
-				existing.t1 = ( existing.t1 + r.t1 ) * T( 0.5 );
-				existing.t2 = ( existing.t2 + r.t2 ) * T( 0.5 );
-				isDuplicate = true;
-				break;
-			}
-		}
-		if( ! isDuplicate ) {
-			// Ensure t1 < t2
-			if( r.t1 < r.t2 ) {
-				results.push_back( r );
-			}
-			else {
-				results.emplace_back( r.t2, r.t1 );
-			}
-		}
+	if( ! detail::isFiniteCubic( c ) || ! std::isfinite( tolerance ) || tolerance <= T( 0 ) || ! std::isfinite( minSeparation ) ) {
+		return results;
 	}
 
+	// Pre-scale control points by exact power of 2 before differencing so extreme finite coordinates (up to DBL_MAX)
+	// cannot overflow when forming power-basis coefficients, while preserving exact mantissa bits for translation invariance.
+	double maxAbs = 0.0;
+	for( int i = 0; i < 4; ++i ) {
+		maxAbs = std::max( maxAbs, std::max( std::abs( static_cast<double>( c[i].x ) ), std::abs( static_cast<double>( c[i].y ) ) ) );
+	}
+	if( ! std::isfinite( maxAbs ) || maxAbs <= 0.0 ) {
+		return results;
+	}
+	int coordExp = 0;
+	static_cast<void>( std::frexp( maxAbs, &coordExp ) );
+	glm::dvec2 p0( std::ldexp( static_cast<double>( c[0].x ), -coordExp ),
+	               std::ldexp( static_cast<double>( c[0].y ), -coordExp ) );
+	glm::dvec2 dp[4] = {
+		glm::dvec2( 0.0 ),
+		glm::dvec2( std::ldexp( static_cast<double>( c[1].x ), -coordExp ), std::ldexp( static_cast<double>( c[1].y ), -coordExp ) ) - p0,
+		glm::dvec2( std::ldexp( static_cast<double>( c[2].x ), -coordExp ), std::ldexp( static_cast<double>( c[2].y ), -coordExp ) ) - p0,
+		glm::dvec2( std::ldexp( static_cast<double>( c[3].x ), -coordExp ), std::ldexp( static_cast<double>( c[3].y ), -coordExp ) ) - p0
+	};
+
+	// Power-basis coefficients: P(t) - P(0) = A*t^3 + B*t^2 + C*t (all components bounded <= 16)
+	glm::dvec2 A = dp[3] - 3.0 * dp[2] + 3.0 * dp[1];
+	glm::dvec2 B = 3.0 * ( dp[2] - 2.0 * dp[1] );
+	glm::dvec2 C = 3.0 * dp[1];
+
+	// Rescale coefficients by exact power of 2 so far-translated small curves also have unit-magnitude An, Bn, Cn
+	double maxCoef = std::max( { std::abs( A.x ), std::abs( A.y ),
+	                             std::abs( B.x ), std::abs( B.y ),
+	                             std::abs( C.x ), std::abs( C.y ) } );
+	if( ! std::isfinite( maxCoef ) || maxCoef <= 0.0 ) {
+		return results;
+	}
+	int coefExp = 0;
+	static_cast<void>( std::frexp( maxCoef, &coefExp ) );
+	glm::dvec2 An = glm::dvec2( std::ldexp( A.x, -coefExp ), std::ldexp( A.y, -coefExp ) );
+	glm::dvec2 Bn = glm::dvec2( std::ldexp( B.x, -coefExp ), std::ldexp( B.y, -coefExp ) );
+	glm::dvec2 Cn = glm::dvec2( std::ldexp( C.x, -coefExp ), std::ldexp( C.y, -coefExp ) );
+
+	// For P(t1) == P(t2) with t1 != t2, let s = t1 + t2, q = t1^2 + t1*t2 + t2^2 = s^2 - t1*t2:
+	//   A*q + B*s + C = 0
+	// Crossing with A and B yields:
+	//   s = -(A x C) / (A x B),  q = (B x C) / (A x B)
+	// and t1, t2 are roots of t^2 - s*t + (s^2 - q) = 0 with discriminant delta = 4*q - 3*s^2.
+	// If A x B == 0, the curve is quadratic or collinear and cannot have an isolated loop crossing.
+	// Near-collinear rounding noise is filtered below via the control-polygon collinearity and residual checks.
+	double d = An.x * Bn.y - An.y * Bn.x;
+	if( ! std::isfinite( d ) || d == 0.0 ) {
+		return results;
+	}
+
+	double s = -( An.x * Cn.y - An.y * Cn.x ) / d;
+	double q = ( Bn.x * Cn.y - Bn.y * Cn.x ) / d;
+	double delta = 4.0 * q - 3.0 * s * s;
+	if( ! std::isfinite( delta ) || delta <= 0.0 ) {
+		return results;
+	}
+
+	double sqrtDelta = std::sqrt( delta );
+	double t1 = 0.5 * ( s - sqrtDelta );
+	double t2 = 0.5 * ( s + sqrtDelta );
+
+	constexpr double END_EPS = 1e-9;
+	if( t1 < -END_EPS || t2 > 1.0 + END_EPS ) {
+		return results;
+	}
+	t1 = std::clamp( t1, 0.0, 1.0 );
+	t2 = std::clamp( t2, 0.0, 1.0 );
+
+	if( t2 <= t1 || ( t2 - t1 ) < static_cast<double>( minSeparation ) ) {
+		return results;
+	}
+
+	double tolScaled = std::ldexp( static_cast<double>( tolerance ), -coordExp );
+
+	// Reject rotated/near-collinear foldbacks whose entire control polygon lies within tolerance (or roundoff) of a line
+	glm::dvec2 axis( 0.0 );
+	double	   axisLen = 0.0;
+	for( int i = 1; i < 4; ++i ) {
+		double len = std::hypot( dp[i].x, dp[i].y );
+		if( len > axisLen ) {
+			axisLen = len;
+			axis = dp[i];
+		}
+	}
+	if( ! std::isfinite( axisLen ) || axisLen <= 0.0 ) {
+		return results;
+	}
+	glm::dvec2 u = axis / axisLen;
+	double	   collinearTol = std::max( tolScaled, 64.0 * std::numeric_limits<double>::epsilon() * axisLen );
+	bool	   allCollinear = true;
+	for( int i = 1; i < 4; ++i ) {
+		if( std::abs( u.x * dp[i].y - u.y * dp[i].x ) > collinearTol ) {
+			allCollinear = false;
+			break;
+		}
+	}
+	if( allCollinear ) {
+		return results;
+	}
+
+	// Verify geometric residual (rejects ill-conditioned near-collinear noise)
+	glm::dvec2 diff = evalCubicBezier( dp, t1 ) - evalCubicBezier( dp, t2 );
+	double	   checkTol = std::max( tolScaled, 1e-12 * maxCoef );
+	double	   resLen = std::hypot( diff.x, diff.y );
+	if( ! std::isfinite( resLen ) || resLen > checkTol ) {
+		return results;
+	}
+
+	results.emplace_back( static_cast<T>( t1 ), static_cast<T>( t2 ) );
 	return results;
 }
 

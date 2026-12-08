@@ -621,6 +621,173 @@ TEST_CASE("Cubic-Cubic Intersection")
 		REQUIRE( results[0].t2 < 0.5 );
 	}
 
+	SECTION("selfIntersectCubic: Closed loop, extreme scales, rotated collinear, and minSeparation")
+	{
+		// Exact closed loop P(0) == P(1)
+		dvec2 closedLoop[4] = { { 0.0, 0.0 }, { 1.0, 1.0 }, { -1.0, 1.0 }, { 0.0, 0.0 } };
+		auto  closedRes = selfIntersectCubic( closedLoop, 1e-6, 0.05 );
+		REQUIRE( closedRes.size() == 1 );
+		REQUIRE( closedRes[0].t1 == Approx( 0.0 ).margin( 1e-9 ) );
+		REQUIRE( closedRes[0].t2 == Approx( 1.0 ).margin( 1e-9 ) );
+
+		// Far-from-origin translated loop (tests translation invariance)
+		const dvec2 offset( 1.0e7, -1.0e7 );
+		dvec2		translated[4] = {
+			dvec2( 0.0, 0.0 ) + offset,
+			dvec2( 2.0, 1.0 ) + offset,
+			dvec2( -1.0, 1.0 ) + offset,
+			dvec2( 1.0, 0.0 ) + offset
+		};
+		auto transRes = selfIntersectCubic( translated, 1e-6, 0.05 );
+		REQUIRE( transRes.size() == 1 );
+		REQUIRE( glm::distance( evalCubicBezier( translated, transRes[0].t1 ), evalCubicBezier( translated, transRes[0].t2 ) ) < 1e-6 );
+
+		// Tiny, huge, and near-DBL_MAX scale loops (tests pre-scaling + exact power-of-2 frexp/ldexp)
+		for( double scale : { 1.0e-8, 1.0e12, 4.0e307 } ) {
+			dvec2 scaled[4] = {
+				dvec2( 0.0, 0.0 ) * scale,
+				dvec2( 2.0, 1.0 ) * scale,
+				dvec2( -1.0, 1.0 ) * scale,
+				dvec2( 1.0, 0.0 ) * scale
+			};
+			auto res = selfIntersectCubic( scaled, 1e-6 * scale, 0.05 );
+			REQUIRE( res.size() == 1 );
+			REQUIRE( res[0].t1 == Approx( 0.5 * ( 1.0 - std::sqrt( 0.6 ) ) ).margin( 1e-9 ) );
+			REQUIRE( res[0].t2 == Approx( 0.5 * ( 1.0 + std::sqrt( 0.6 ) ) ).margin( 1e-9 ) );
+		}
+
+		// Very thin real loops wider than caller's tolerance must still be found
+		for( double h : { 5.0e-13, 4.0e-14 } ) {
+			dvec2 thinLoop[4] = { { 0.0, 0.0 }, { 2.0, h }, { -1.0, h }, { 1.0, 0.0 } };
+			auto  thinRes = selfIntersectCubic( thinLoop, 1.0e-17, 0.05 );
+			REQUIRE( thinRes.size() == 1 );
+			REQUIRE( thinRes[0].t1 == Approx( 0.5 * ( 1.0 - std::sqrt( 0.6 ) ) ).margin( 1e-9 ) );
+			REQUIRE( thinRes[0].t2 == Approx( 0.5 * ( 1.0 + std::sqrt( 0.6 ) ) ).margin( 1e-9 ) );
+		}
+
+		// Rotated collinear retracing foldback (A x B has non-zero FP rounding noise) must return empty
+		const double ang = 0.73;
+		const dvec2	 dir( std::cos( ang ), std::sin( ang ) );
+		dvec2		 rotCollinear[4] = { dir * 0.0, dir * 200.0, dir * -100.0, dir * 100.0 };
+		REQUIRE( selfIntersectCubic( rotCollinear, 1e-6, 0.01 ).empty() );
+
+		// Elevated quadratic (A x B == 0) cannot self-intersect
+		dvec2 q0( 0.0, 0.0 ), q1( 50.0, 100.0 ), q2( 100.0, 0.0 );
+		dvec2 elevQuad[4] = { q0, q0 + ( 2.0 / 3.0 ) * ( q1 - q0 ), q2 + ( 2.0 / 3.0 ) * ( q1 - q2 ), q2 };
+		REQUIRE( selfIntersectCubic( elevQuad, 1e-6, 0.01 ).empty() );
+
+		// minSeparation filtering
+		dvec2 baseLoop[4] = { { 0.0, 0.0 }, { 2.0, 1.0 }, { -1.0, 1.0 }, { 1.0, 0.0 } };
+		REQUIRE( selfIntersectCubic( baseLoop, 1e-6, 0.9 ).empty() );
+		REQUIRE( selfIntersectCubic( baseLoop, 1e-6, 0.0 ).size() == 1 );
+	}
+
+	SECTION("intersectCubicCubic: Reusable buffer, shallow Newton crossing, and edge cases")
+	{
+		// Shallow ~5.7 deg crossing exercises generalized tangent-cone Newton leaf
+		dvec2 c1[4] = { { 0.0, 0.0 }, { 33.0, 2.0 }, { 67.0, 2.0 }, { 100.0, 0.0 } };
+		dvec2 c2[4] = { { 0.0, -5.0 }, { 33.0, -1.0 }, { 67.0, 3.0 }, { 100.0, 5.0 } };
+
+		std::vector<CurveIntersection<double>> buf;
+		buf.emplace_back( 99.0, 99.0 ); // Ensure overload clears previous contents
+		intersectCubicCubic( c1, c2, 1e-6, buf );
+		REQUIRE( buf.size() == 1 );
+		dvec2 p1 = evalCubicBezier( c1, buf[0].t1 );
+		dvec2 p2 = evalCubicBezier( c2, buf[0].t2 );
+		REQUIRE( glm::distance( p1, p2 ) < 1e-7 );
+
+		auto valRes = intersectCubicCubic( c1, c2, 1e-6 );
+		REQUIRE( valRes.size() == 1 );
+		REQUIRE( valRes[0].t1 == Approx( buf[0].t1 ).margin( 1e-12 ) );
+		REQUIRE( valRes[0].t2 == Approx( buf[0].t2 ).margin( 1e-12 ) );
+
+		// Near-miss parallel arcs separated by 0.05 > tol must report 0 hits
+		dvec2 near1[4] = { { 0.0, 0.0 }, { 33.0, 40.0 }, { 67.0, 40.0 }, { 100.0, 0.0 } };
+		dvec2 near2[4] = { { 0.0, 0.05 }, { 33.0, 40.05 }, { 67.0, 40.05 }, { 100.0, 0.05 } };
+		intersectCubicCubic( near1, near2, 1e-6, buf );
+		REQUIRE( buf.empty() );
+
+		// Exact tangency at large far-from-origin coordinates (2^52 - 4) must NOT be pruned by chord-tube rounding
+		const double H = std::ldexp( 1.0, 52 ) - 4.0;
+		dvec2		 tanA[4] = { { 0.0, H }, { 4.0, H + 2.0 }, { 8.0, H + 2.0 }, { 12.0, H } };
+		dvec2		 tanB[4] = { { 0.0, H + 3.0 }, { 4.0, H + 1.0 }, { 8.0, H + 1.0 }, { 12.0, H + 3.0 } };
+		intersectCubicCubic( tanA, tanB, 1e-6, buf );
+		REQUIRE( ! buf.empty() );
+
+		// Disjoint segments whose extended chord intersection is just past u = 1 must NOT be falsely clamped or accepted on fallback
+		dvec2 extA[4] = { { -3.0, 0.0 }, { -1.95, 0.0 }, { -1.0, 0.0 }, { 0.0, 0.0 } };
+		dvec2 extB[4] = {
+			{ -1.0 + 1e-6, 1.0 + 1e-6 },
+			{ -1.0 / 3.0 + 1e-6, 1.0 / 3.0 + 1e-6 },
+			{ 1.0 / 3.0 + 1e-6, -1.0 / 3.0 + 1e-6 },
+			{ 1.0 + 1e-6, -1.0 + 1e-6 }
+		};
+		intersectCubicCubic( extA, extB, 1e-3, buf );
+		REQUIRE( buf.empty() );
+
+		dvec2 extB2[4] = { { -1.0, 1.0 + 1e-9 }, { 0.0, 1e-9 }, { 1.0, -1.0 + 1e-9 }, { 2.0, -2.0 + 1e-9 } };
+		intersectCubicCubic( extA, extB2, 1e-3, buf );
+		REQUIRE( buf.empty() );
+
+		// Local-frame Newton evaluation at H = 2^52 must converge to true root rather than rounding to midpoint
+		const double H52 = std::ldexp( 1.0, 52 );
+		dvec2		 farH[4] = { { H52, 0.0 }, { H52 + 33.0, 0.0 }, { H52 + 64.0, 0.0 }, { H52 + 96.0, 0.0 } };
+		dvec2		 farV[4] = { { H52 + 48.0, -48.0 }, { H52 + 48.0, -16.0 }, { H52 + 48.0, 16.0 }, { H52 + 48.0, 48.0 } };
+		intersectCubicCubic( farH, farV, 1e-6, buf );
+		REQUIRE( buf.size() == 1 );
+		dvec2 localH[4] = { { 0.0, 0.0 }, { 33.0, 0.0 }, { 64.0, 0.0 }, { 96.0, 0.0 } };
+		dvec2 localV[4] = { { 48.0, -48.0 }, { 48.0, -16.0 }, { 48.0, 16.0 }, { 48.0, 48.0 } };
+		REQUIRE( glm::distance( evalCubicBezier( localH, buf[0].t1 ), evalCubicBezier( localV, buf[0].t2 ) ) < 1e-6 );
+
+		// Slightly perturbed short partial overlap must still be recognized directly as overlapping
+		dvec2 fullP[4] = { { 0.0, -12.5 }, { 100.0 / 3.0, 12.5 }, { 200.0 / 3.0, -12.5 }, { 100.0, 12.5 } };
+		dvec2 subQ[4];
+		subdivideCubicRange( fullP, 0.5, 0.51, subQ );
+		subQ[3].x += 1e-6;
+		REQUIRE( detail::findCubicOverlap( fullP, subQ, 1e-4 ).overlapped );
+		intersectCubicCubic( fullP, subQ, 1e-4, buf );
+		REQUIRE( buf.empty() );
+
+		// Underflow-scale (2^-600) collinear overlap and transverse crossing must not regress due to squared-distance underflow
+		const double S = std::ldexp( 1.0, -600 );
+		dvec2		 tinyCol1[4] = { { 0.0, 0.0 }, { S, 0.0 }, { 2.0 * S, 0.0 }, { 3.0 * S, 0.0 } };
+		dvec2		 tinyCol2[4] = { { S, 0.0 }, { 2.0 * S, 0.0 }, { 3.0 * S, 0.0 }, { 4.0 * S, 0.0 } };
+		REQUIRE( detail::findCubicOverlap( tinyCol1, tinyCol2, S / 1024.0 ).overlapped );
+		intersectCubicCubic( tinyCol1, tinyCol2, S / 1024.0, buf );
+		REQUIRE( buf.empty() );
+
+		dvec2 tinyCross1[4] = { { 0.0, 0.0 }, { S, 0.0 }, { 2.0 * S, 0.0 }, { 3.0 * S, 0.0 } };
+		dvec2 tinyCross2[4] = { { 1.5 * S, -1.5 * S }, { 1.5 * S, -0.5 * S }, { 1.5 * S, 0.5 * S }, { 1.5 * S, 1.5 * S } };
+		intersectCubicCubic( tinyCross1, tinyCross2, S / 1024.0, buf );
+		REQUIRE( buf.size() == 1 );
+		REQUIRE( buf[0].t1 == Approx( 0.5 ).margin( 1e-2 ) );
+		REQUIRE( buf[0].t2 == Approx( 0.5 ).margin( 1e-2 ) );
+
+		// Subnormal-square scale (S = 2^-537): S^2 and (1.125*S)^2 round to the same subnormal;
+		// must fall back to std::hypot so the curves are not misclassified as coincident
+		const double Ssub = std::ldexp( 1.0, -537 );
+		dvec2		 subA[4] = { { 0.0, 0.0 }, { 8.0 * Ssub, 0.0 }, { 16.0 * Ssub, 0.0 }, { 24.0 * Ssub, 0.0 } };
+		dvec2		 subB[4] = { { 0.0, -1.125 * Ssub }, { 8.0 * Ssub, -0.375 * Ssub }, { 16.0 * Ssub, 0.375 * Ssub }, { 24.0 * Ssub, 1.125 * Ssub } };
+		intersectCubicCubic( subA, subB, Ssub, buf );
+		REQUIRE( ! buf.empty() );
+		for( const auto& hit : buf ) {
+			REQUIRE( hit.t1 == Approx( 0.5 ).margin( 0.05 ) );
+			REQUIRE( hit.t2 == Approx( 0.5 ).margin( 0.05 ) );
+		}
+
+		// Extreme near-DBL_MAX coordinates must not overflow during midpoint subdivision
+		const double bigH = 1.0e308;
+		const double bigStep = std::ldexp( 1.0, 971 );
+		dvec2		 bigHoriz[4] = { { bigH, 0.0 }, { bigH + 2.0 * bigStep, 0.0 }, { bigH + 4.0 * bigStep, 0.0 }, { bigH + 6.0 * bigStep, 0.0 } };
+		dvec2		 bigVert[4] = { { bigH + 3.0 * bigStep, -3.0 * bigStep }, { bigH + 3.0 * bigStep, -bigStep }, { bigH + 3.0 * bigStep, bigStep }, { bigH + 3.0 * bigStep, 3.0 * bigStep } };
+		intersectCubicCubic( bigHoriz, bigVert, bigStep * 0.25, buf );
+		REQUIRE( ! buf.empty() );
+		for( const auto& hit : buf ) {
+			REQUIRE( hit.t1 == Approx( 0.5 ).margin( 0.05 ) );
+			REQUIRE( hit.t2 == Approx( 0.5 ).margin( 0.05 ) );
+		}
+	}
+
 	SECTION("intersectCubicCubic: Touching at endpoint")
 	{
 		// Two curves that share an endpoint
@@ -3266,6 +3433,83 @@ TEST_CASE("findSelfIntersections correctness")
 
 		auto results = p.findSelfIntersections();
 		REQUIRE( !results.empty() );
+	}
+
+	SECTION("Adjacent cubics crossing away from shared endpoint are detected")
+	{
+		// Two consecutive cubics sharing P=(50,0) where the second loops back across the first
+		Path2d p;
+		p.moveTo( 0.0f, 0.0f );
+		p.curveTo( 10.0f, 60.0f, 40.0f, 60.0f, 50.0f, 0.0f );
+		p.curveTo( 60.0f, -40.0f, 10.0f, 80.0f, 0.0f, 40.0f );
+
+		auto results = p.findSelfIntersections();
+		REQUIRE( ! results.empty() );
+		bool foundInteriorCrossing = false;
+		for( const auto& r : results ) {
+			if( r.segment1 == 0 && r.segment2 == 1 ) {
+				foundInteriorCrossing = true;
+				REQUIRE( glm::distance( p.getPosition( r.t1 / 2.0f ), p.getPosition( r.t2 / 2.0f ) ) < 0.05f );
+			}
+		}
+		REQUIRE( foundInteriorCrossing );
+	}
+
+	SECTION("Adjacent cubics with zero interior handle respect separation")
+	{
+		// Separated adjacent cubics with zero outgoing handle on segment 0 (a[2] == a[3])
+		Path2d separated;
+		separated.moveTo( 0.0f, 0.0f );
+		separated.curveTo( 20.0f, 20.0f, 50.0f, 0.0f, 50.0f, 0.0f );
+		separated.curveTo( 50.0f, 0.0f, 80.0f, 20.0f, 100.0f, 0.0f );
+		REQUIRE( separated.findSelfIntersections().empty() );
+
+		// Closed 2-cubic path where neither cubic self-intersects, segments 0 and 1 share both endpoints,
+		// and they cross in the interior (verifying inter-segment detection on consecutive + wrap-adjacent cubics)
+		Path2d closedCross;
+		closedCross.moveTo( 0.0f, 0.0f );
+		closedCross.curveTo( 30.0f, 80.0f, 70.0f, 80.0f, 100.0f, 0.0f );
+		closedCross.curveTo( 100.0f, 100.0f, 0.0f, -20.0f, 0.0f, 0.0f );
+		closedCross.close();
+		auto closedIsects = closedCross.findSelfIntersections();
+		bool foundInterSeg = false;
+		for( const auto& r : closedIsects ) {
+			if( r.segment1 == 0 && r.segment2 == 1 ) {
+				foundInterSeg = true;
+			}
+		}
+		REQUIRE( foundInterSeg );
+	}
+
+	SECTION("getSubPath multi-segment mixed types and reversed range safety")
+	{
+		Path2d p;
+		p.moveTo( 0.0f, 0.0f );
+		p.lineTo( 40.0f, 10.0f );
+		p.quadTo( 60.0f, 50.0f, 80.0f, 10.0f );
+		p.curveTo( 100.0f, -30.0f, 130.0f, 60.0f, 160.0f, 20.0f );
+		p.curveTo( 180.0f, -10.0f, 210.0f, 40.0f, 240.0f, 0.0f );
+		p.lineTo( 280.0f, 20.0f );
+
+		const float tStart = 0.12f;
+		const float tEnd = 0.87f;
+		Path2d		sub = p.getSubPath( tStart, tEnd );
+		REQUIRE( sub.getNumSegments() == 5 );
+		REQUIRE( glm::distance( sub.getPosition( 0.0f ), p.getPosition( tStart ) ) < 1e-4f );
+		REQUIRE( glm::distance( sub.getPosition( 1.0f ), p.getPosition( tEnd ) ) < 1e-4f );
+		// Verify interior segment endpoints match original path
+		REQUIRE( glm::distance( sub.getPoint( 1 ), vec2( 40.0f, 10.0f ) ) < 1e-4f );
+		REQUIRE( glm::distance( sub.getPoint( 3 ), vec2( 80.0f, 10.0f ) ) < 1e-4f );
+		REQUIRE( glm::distance( sub.getPoint( 6 ), vec2( 160.0f, 20.0f ) ) < 1e-4f );
+		REQUIRE( glm::distance( sub.getPoint( 9 ), vec2( 240.0f, 0.0f ) ) < 1e-4f );
+
+		// Reversed range must not underflow size_t or throw
+		Path2d lines;
+		lines.moveTo( 0.0f, 0.0f );
+		lines.lineTo( 10.0f, 0.0f );
+		lines.lineTo( 20.0f, 0.0f );
+		lines.lineTo( 30.0f, 0.0f );
+		REQUIRE_NOTHROW( lines.getSubPath( 0.9f, 0.1f ) );
 	}
 }
 
