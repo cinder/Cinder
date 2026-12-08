@@ -261,54 +261,89 @@ inline BezPathD toDoublePrecision( const Path2d& path )
 	return result;
 }
 
-inline bool allElementsFiniteFloatRange( const BezPathD& bezPath )
+inline Path2d bezPathToPath2dChecked( const BezPathD& bezPath )
 {
+	size_t numPts = 0;
+	size_t numSegs = 0;
 	for( const auto& el : bezPath ) {
 		switch( el.type ) {
 			case Path2d::MOVETO:
+				if( ! isFiniteFloatRange( el.p1 ) )
+					return Path2d();
+				++numPts;
+				break;
 			case Path2d::LINETO:
 				if( ! isFiniteFloatRange( el.p1 ) )
-					return false;
+					return Path2d();
+				++numPts;
+				++numSegs;
 				break;
 			case Path2d::QUADTO:
 				if( ! isFiniteFloatRange( el.p1 ) || ! isFiniteFloatRange( el.p2 ) )
-					return false;
+					return Path2d();
+				numPts += 2;
+				++numSegs;
 				break;
 			case Path2d::CUBICTO:
 				if( ! isFiniteFloatRange( el.p1 ) || ! isFiniteFloatRange( el.p2 ) || ! isFiniteFloatRange( el.p3 ) )
-					return false;
+					return Path2d();
+				numPts += 3;
+				++numSegs;
 				break;
 			case Path2d::CLOSE:
+				++numSegs;
 				break;
 		}
 	}
-	return true;
-}
 
-inline Path2d bezPathToPath2d( const BezPathD& bezPath )
-{
 	Path2d result;
+	if( numPts == 0 ) {
+		return result;
+	}
+
+	auto& pts = result.getPoints();
+	auto& segs = result.getSegments();
+	pts.reserve( numPts );
+	segs.reserve( numSegs );
 
 	for( const auto& el : bezPath ) {
 		switch( el.type ) {
 			case Path2d::MOVETO:
-				result.moveTo( glm::vec2( el.p1 ) );
+				if( ! pts.empty() ) {
+					throw Path2dExc();
+				}
+				pts.emplace_back( static_cast<float>( el.p1.x ), static_cast<float>( el.p1.y ) );
 				break;
 
 			case Path2d::LINETO:
-				result.lineTo( glm::vec2( el.p1 ) );
+				if( pts.empty() ) {
+					throw Path2dExc();
+				}
+				pts.emplace_back( static_cast<float>( el.p1.x ), static_cast<float>( el.p1.y ) );
+				segs.push_back( Path2d::LINETO );
 				break;
 
 			case Path2d::QUADTO:
-				result.quadTo( glm::vec2( el.p1 ), glm::vec2( el.p2 ) );
+				if( pts.empty() ) {
+					throw Path2dExc();
+				}
+				pts.emplace_back( static_cast<float>( el.p1.x ), static_cast<float>( el.p1.y ) );
+				pts.emplace_back( static_cast<float>( el.p2.x ), static_cast<float>( el.p2.y ) );
+				segs.push_back( Path2d::QUADTO );
 				break;
 
 			case Path2d::CUBICTO:
-				result.curveTo( glm::vec2( el.p1 ), glm::vec2( el.p2 ), glm::vec2( el.p3 ) );
+				if( pts.empty() ) {
+					throw Path2dExc();
+				}
+				pts.emplace_back( static_cast<float>( el.p1.x ), static_cast<float>( el.p1.y ) );
+				pts.emplace_back( static_cast<float>( el.p2.x ), static_cast<float>( el.p2.y ) );
+				pts.emplace_back( static_cast<float>( el.p3.x ), static_cast<float>( el.p3.y ) );
+				segs.push_back( Path2d::CUBICTO );
 				break;
 
 			case Path2d::CLOSE:
-				result.close();
+				segs.push_back( Path2d::CLOSE );
 				break;
 		}
 	}
@@ -318,41 +353,92 @@ inline Path2d bezPathToPath2d( const BezPathD& bezPath )
 
 inline Shape2d bezPathToShape2d( const BezPathD& bezPath )
 {
-	Shape2d result;
-	Path2d	currentContour;
-	bool	hasMoveTo = false;
-
-	for( const auto& el : bezPath ) {
-		switch( el.type ) {
-			case Path2d::MOVETO:
-				if( hasMoveTo && ! currentContour.empty() ) {
-					result.appendContour( currentContour );
-					currentContour.clear();
-				}
-				currentContour.moveTo( glm::vec2( el.p1 ) );
-				hasMoveTo = true;
-				break;
-
-			case Path2d::LINETO:
-				currentContour.lineTo( glm::vec2( el.p1 ) );
-				break;
-
-			case Path2d::QUADTO:
-				currentContour.quadTo( glm::vec2( el.p1 ), glm::vec2( el.p2 ) );
-				break;
-
-			case Path2d::CUBICTO:
-				currentContour.curveTo( glm::vec2( el.p1 ), glm::vec2( el.p2 ), glm::vec2( el.p3 ) );
-				break;
-
-			case Path2d::CLOSE:
-				currentContour.close();
-				break;
-		}
+	Shape2d		result;
+	const auto& els = bezPath.elements();
+	if( els.empty() ) {
+		return result;
 	}
 
-	if( ! currentContour.empty() ) {
-		result.appendContour( currentContour );
+	size_t numContours = 0;
+	for( const auto& el : els ) {
+		if( el.type == Path2d::MOVETO ) {
+			++numContours;
+		}
+	}
+	auto& contours = result.getContours();
+	contours.reserve( std::max<size_t>( numContours, 1 ) );
+
+	size_t i = 0;
+	while( i < els.size() ) {
+		// Find the span [start, end) of the next contour
+		size_t start = i;
+		size_t numPts = 0;
+		size_t numSegs = 0;
+		if( els[i].type == Path2d::MOVETO ) {
+			numPts = 1;
+			++i;
+		}
+		else {
+			throw Path2dExc();
+		}
+		while( i < els.size() && els[i].type != Path2d::MOVETO ) {
+			switch( els[i].type ) {
+				case Path2d::LINETO:
+					++numPts;
+					++numSegs;
+					break;
+				case Path2d::QUADTO:
+					numPts += 2;
+					++numSegs;
+					break;
+				case Path2d::CUBICTO:
+					numPts += 3;
+					++numSegs;
+					break;
+				case Path2d::CLOSE:
+					++numSegs;
+					break;
+				default:
+					break;
+			}
+			++i;
+		}
+		if( numPts == 0 ) {
+			continue;
+		}
+
+		Path2d& contour = contours.emplace_back();
+		auto&	pts = contour.getPoints();
+		auto&	segs = contour.getSegments();
+		pts.reserve( numPts );
+		segs.reserve( numSegs );
+
+		for( size_t j = start; j < i; ++j ) {
+			const auto& el = els[j];
+			switch( el.type ) {
+				case Path2d::MOVETO:
+					pts.emplace_back( static_cast<float>( el.p1.x ), static_cast<float>( el.p1.y ) );
+					break;
+				case Path2d::LINETO:
+					pts.emplace_back( static_cast<float>( el.p1.x ), static_cast<float>( el.p1.y ) );
+					segs.push_back( Path2d::LINETO );
+					break;
+				case Path2d::QUADTO:
+					pts.emplace_back( static_cast<float>( el.p1.x ), static_cast<float>( el.p1.y ) );
+					pts.emplace_back( static_cast<float>( el.p2.x ), static_cast<float>( el.p2.y ) );
+					segs.push_back( Path2d::QUADTO );
+					break;
+				case Path2d::CUBICTO:
+					pts.emplace_back( static_cast<float>( el.p1.x ), static_cast<float>( el.p1.y ) );
+					pts.emplace_back( static_cast<float>( el.p2.x ), static_cast<float>( el.p2.y ) );
+					pts.emplace_back( static_cast<float>( el.p3.x ), static_cast<float>( el.p3.y ) );
+					segs.push_back( Path2d::CUBICTO );
+					break;
+				case Path2d::CLOSE:
+					segs.push_back( Path2d::CLOSE );
+					break;
+			}
+		}
 	}
 
 	return result;
@@ -1648,16 +1734,13 @@ inline void offsetSides( const CubicBezD& c, double d, double tolerance, OffsetO
 	}
 }
 
-void offsetCubic( const CubicBezD& c, double d, double tolerance, BezPathD& result )
+void offsetCubicAppend( const CubicBezD& c, double d, double tolerance, BezPathD& result )
 {
-	result.clear();
-
 	if( ! isFinite( c.p0 ) || ! isFinite( c.p1 ) || ! isFinite( c.p2 ) || ! isFinite( c.p3 ) || ! std::isfinite( d ) ) {
 		return;
 	}
 
 	if( d == 0.0 ) {
-		result.moveTo( c.p0 );
 		result.curveTo( c.p1, c.p2, c.p3 );
 		return;
 	}
@@ -1665,13 +1748,6 @@ void offsetCubic( const CubicBezD& c, double d, double tolerance, BezPathD& resu
 	if( isPoint( c ) ) {
 		return;
 	}
-
-	glm::dvec2 utan0 = startTangent( c );
-	glm::dvec2 startPt = c.p0 + d * perp( utan0 );
-	if( ! isFinite( startPt ) ) {
-		return;
-	}
-	result.moveTo( startPt );
 
 	double safeTolerance = ( std::isfinite( tolerance ) && tolerance > 0.0 ) ? tolerance : 0.25;
 	offsetSides( c, d, safeTolerance, { &result, nullptr } );
@@ -1701,13 +1777,21 @@ void roundCap( BezPathD& out, double tolerance, const glm::dvec2& center, const 
 void roundJoin( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm, double angle );
 void roundJoinRev( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm, double angle );
 
-void roundJoin( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm, double angle )
+template<bool Reverse>
+void roundJoinImpl( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm, double angle, bool isHalfCircle )
 {
-	double radius = glm::length( norm );
-	if( ! std::isfinite( radius ) || radius < 1e-12 || ! isFinite( center ) || ! std::isfinite( angle ) )
+	double radiusSq = glm::length2( norm );
+	if( ! std::isfinite( radiusSq ) || radiusSq < 1e-24 || ! isFinite( center ) || ! std::isfinite( angle ) )
 		return;
 
-	auto transform = [&]( const glm::dvec2& p ) { return glm::dvec2( norm.x * p.x - norm.y * p.y + center.x, norm.y * p.x + norm.x * p.y + center.y ); };
+	auto transform = [&]( const glm::dvec2& p ) {
+		if constexpr( Reverse ) {
+			return glm::dvec2( norm.x * p.x + norm.y * p.y + center.x, norm.y * p.x - norm.x * p.y + center.y );
+		}
+		else {
+			return glm::dvec2( norm.x * p.x - norm.y * p.y + center.x, norm.y * p.x + norm.x * p.y + center.y );
+		}
+	};
 
 	// Compute max angle per segment based on tolerance.
 	// Path2d::arc uses π/2 (90°) per segment always, so tolerance=1.0 matches that.
@@ -1719,16 +1803,25 @@ void roundJoin( BezPathD& out, double tolerance, const glm::dvec2& center, const
 	int numSegments = static_cast<int>( std::ceil( std::abs( angle ) / maxAngle ) );
 	numSegments = std::max( 1, numSegments );
 	double segAngle = angle / numSegments;
+	double alpha = ( 4.0 / 3.0 ) * std::tan( segAngle * 0.25 );
 
-	double currentAngle = PI - angle;
+	// Start at PI - angle; end at PI ((-1, 0)).
+	// Using a 2D rotation recurrence replaces 5*numSegments trig calls with 3-5 total.
+	double cos0 = isHalfCircle ? 1.0 : -std::cos( angle );
+	double sin0 = isHalfCircle ? 0.0 : std::sin( angle );
+	double cosStep = ( numSegments > 1 ) ? std::cos( segAngle ) : 1.0;
+	double sinStep = ( numSegments > 1 ) ? std::sin( segAngle ) : 0.0;
+
 	for( int i = 0; i < numSegments; ++i ) {
-		double endAngle = currentAngle + segAngle;
-		double alpha = ( 4.0 / 3.0 ) * std::tan( segAngle / 4.0 );
-
-		double cos0 = std::cos( currentAngle );
-		double sin0 = std::sin( currentAngle );
-		double cos1 = std::cos( endAngle );
-		double sin1 = std::sin( endAngle );
+		double cos1, sin1;
+		if( i + 1 == numSegments ) {
+			cos1 = -1.0;
+			sin1 = 0.0;
+		}
+		else {
+			cos1 = cos0 * cosStep - sin0 * sinStep;
+			sin1 = sin0 * cosStep + cos0 * sinStep;
+		}
 
 		glm::dvec2 p0( cos0, sin0 );
 		glm::dvec2 p3( cos1, sin1 );
@@ -1736,52 +1829,24 @@ void roundJoin( BezPathD& out, double tolerance, const glm::dvec2& center, const
 		glm::dvec2 p2 = p3 - alpha * glm::dvec2( -sin1, cos1 );
 
 		out.curveTo( transform( p1 ), transform( p2 ), transform( p3 ) );
-		currentAngle = endAngle;
+		cos0 = cos1;
+		sin0 = sin1;
 	}
+}
+
+void roundJoin( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm, double angle )
+{
+	roundJoinImpl<false>( out, tolerance, center, norm, angle, false );
 }
 
 void roundJoinRev( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm, double angle )
 {
-	double radius = glm::length( norm );
-	if( ! std::isfinite( radius ) || radius < 1e-12 || ! isFinite( center ) || ! std::isfinite( angle ) )
-		return;
-
-	auto transform = [&]( const glm::dvec2& p ) { return glm::dvec2( norm.x * p.x + norm.y * p.y + center.x, norm.y * p.x - norm.x * p.y + center.y ); };
-
-	// Compute max angle per segment based on tolerance.
-	// Path2d::arc uses π/2 (90°) per segment always, so tolerance=1.0 matches that.
-	// Lower tolerance → smaller segments, higher tolerance → larger (up to π/2).
-	// Formula: maxAngle = (π/2) * tolerance, clamped to [π/16, π/2]
-	double maxAngle = std::isfinite( tolerance ) ? ( PI / 2.0 ) * tolerance : ( PI / 2.0 );
-	maxAngle = std::clamp( maxAngle, PI / 16.0, PI / 2.0 );
-
-	int numSegments = static_cast<int>( std::ceil( std::abs( angle ) / maxAngle ) );
-	numSegments = std::max( 1, numSegments );
-	double segAngle = angle / numSegments;
-
-	double currentAngle = PI - angle;
-	for( int i = 0; i < numSegments; ++i ) {
-		double endAngle = currentAngle + segAngle;
-		double alpha = ( 4.0 / 3.0 ) * std::tan( segAngle / 4.0 );
-
-		double cos0 = std::cos( currentAngle );
-		double sin0 = std::sin( currentAngle );
-		double cos1 = std::cos( endAngle );
-		double sin1 = std::sin( endAngle );
-
-		glm::dvec2 p0( cos0, sin0 );
-		glm::dvec2 p3( cos1, sin1 );
-		glm::dvec2 p1 = p0 + alpha * glm::dvec2( -sin0, cos0 );
-		glm::dvec2 p2 = p3 - alpha * glm::dvec2( -sin1, cos1 );
-
-		out.curveTo( transform( p1 ), transform( p2 ), transform( p3 ) );
-		currentAngle = endAngle;
-	}
+	roundJoinImpl<true>( out, tolerance, center, norm, angle, false );
 }
 
 void roundCap( BezPathD& out, double tolerance, const glm::dvec2& center, const glm::dvec2& norm )
 {
-	roundJoin( out, tolerance, center, norm, PI );
+	roundJoinImpl<false>( out, tolerance, center, norm, PI, true );
 }
 
 void squareCap( BezPathD& out, bool close, const glm::dvec2& center, const glm::dvec2& norm )
@@ -1801,6 +1866,9 @@ void squareCap( BezPathD& out, bool close, const glm::dvec2& center, const glm::
 void extendReversed( BezPathD& out, const BezPathD& elements )
 {
 	const auto& els = elements.elements();
+	if( els.size() <= 1 ) {
+		return;
+	}
 	for( size_t i = els.size(); i > 1; --i ) {
 		glm::dvec2 end;
 		switch( els[i - 2].type ) {
@@ -1851,7 +1919,9 @@ class StrokeContext {
 	StrokeContext() = default;
 
 	void			reset();
+	void			reserve( size_t numInputEls );
 	const BezPathD& output() const { return mOutput; }
+	BezPathD		takeOutput() { return std::move( mOutput ); }
 	void			processElement( const PathEl& el, const StrokeStyle& style, double tolerance );
 	void			processStrokeElement( const StrokePathEl& sel, const StrokeStyle& style, double tolerance );
 	void			finish( const StrokeStyle& style, double tolerance );
@@ -1894,6 +1964,13 @@ void StrokeContext::reset()
 	mJoinThresh = 0.0;
 }
 
+void StrokeContext::reserve( size_t numInputEls )
+{
+	mForwardPath.reserve( numInputEls * 2 + 4 );
+	mBackwardPath.reserve( numInputEls * 2 + 4 );
+	mOutput.reserve( numInputEls * 4 + 16 );
+}
+
 void StrokeContext::markDegenerate( const glm::dvec2& tangent )
 {
 	if( mForwardPath.empty() ) {
@@ -1917,25 +1994,7 @@ void StrokeContext::finish( const StrokeStyle& style, double tolerance )
 		}
 	}
 
-	for( const auto& el : mForwardPath ) {
-		switch( el.type ) {
-			case Path2d::MOVETO:
-				mOutput.moveTo( el.p1 );
-				break;
-			case Path2d::LINETO:
-				mOutput.lineTo( el.p1 );
-				break;
-			case Path2d::QUADTO:
-				mOutput.quadTo( el.p1, el.p2 );
-				break;
-			case Path2d::CUBICTO:
-				mOutput.curveTo( el.p1, el.p2, el.p3 );
-				break;
-			case Path2d::CLOSE:
-				mOutput.closePath();
-				break;
-		}
-	}
+	mOutput.elements().insert( mOutput.elements().end(), mForwardPath.begin(), mForwardPath.end() );
 
 	const auto& backEls = mBackwardPath.elements();
 	if( backEls.empty() )
@@ -2000,25 +2059,7 @@ void StrokeContext::finishClosed( const StrokeStyle& style, double tolerance )
 
 	doJoin( style, mStartTan, tolerance );
 
-	for( const auto& el : mForwardPath ) {
-		switch( el.type ) {
-			case Path2d::MOVETO:
-				mOutput.moveTo( el.p1 );
-				break;
-			case Path2d::LINETO:
-				mOutput.lineTo( el.p1 );
-				break;
-			case Path2d::QUADTO:
-				mOutput.quadTo( el.p1, el.p2 );
-				break;
-			case Path2d::CUBICTO:
-				mOutput.curveTo( el.p1, el.p2, el.p3 );
-				break;
-			case Path2d::CLOSE:
-				mOutput.closePath();
-				break;
-		}
-	}
+	mOutput.elements().insert( mOutput.elements().end(), mForwardPath.begin(), mForwardPath.end() );
 	mOutput.closePath();
 
 	const auto& backEls = mBackwardPath.elements();
@@ -2372,95 +2413,78 @@ glm::dvec2 elementStartTangent( const PathEl& el, const glm::dvec2& prevPt )
 	}
 }
 
-void splitElementLeft( const PathEl& el, const glm::dvec2& prevPt, double t, std::vector<StrokePathEl>& out )
+// Combined single de Casteljau split: optionally emits left piece (if emitLeft), outputs splitPt, and returns right piece.
+PathEl splitElementAt( const PathEl& el, const glm::dvec2& prevPt, double t, bool emitLeft, std::vector<StrokePathEl>& out, glm::dvec2& splitPt )
 {
-	if( t <= 0.0 )
-		return;
+	PathEl right = el;
+	if( t <= 0.0 ) {
+		splitPt = prevPt;
+		return right;
+	}
 	if( t >= 1.0 ) {
-		switch( el.type ) {
-			case Path2d::LINETO:
-				out.push_back( StrokePathEl::path( PathEl::lineTo( el.p1 ) ) );
-				break;
-			case Path2d::QUADTO:
-				out.push_back( StrokePathEl::path( PathEl::quadTo( el.p1, el.p2 ) ) );
-				break;
-			case Path2d::CUBICTO:
-				out.push_back( StrokePathEl::path( PathEl::curveTo( el.p1, el.p2, el.p3 ) ) );
-				break;
-			default:
-				break;
+		if( emitLeft ) {
+			switch( el.type ) {
+				case Path2d::LINETO:
+					out.push_back( StrokePathEl::path( PathEl::lineTo( el.p1 ) ) );
+					break;
+				case Path2d::QUADTO:
+					out.push_back( StrokePathEl::path( PathEl::quadTo( el.p1, el.p2 ) ) );
+					break;
+				case Path2d::CUBICTO:
+					out.push_back( StrokePathEl::path( PathEl::curveTo( el.p1, el.p2, el.p3 ) ) );
+					break;
+				default:
+					break;
+			}
 		}
-		return;
+		splitPt = elementEndPoint( el );
+		right.p1 = right.p2 = right.p3 = splitPt;
+		return right;
 	}
 
 	switch( el.type ) {
 		case Path2d::LINETO:
-			{
-				glm::dvec2 pt = prevPt + t * ( el.p1 - prevPt );
-				out.push_back( StrokePathEl::path( PathEl::lineTo( pt ) ) );
-				break;
+			splitPt = prevPt + t * ( el.p1 - prevPt );
+			if( emitLeft ) {
+				out.push_back( StrokePathEl::path( PathEl::lineTo( splitPt ) ) );
 			}
+			break;
+
 		case Path2d::QUADTO:
 			{
-				glm::dvec2 q[3] = { prevPt, el.p1, el.p2 };
-				glm::dvec2 result[3];
-				subdivideQuadraticLeft( q, t, result );
-				out.push_back( StrokePathEl::path( PathEl::quadTo( result[1], result[2] ) ) );
+				glm::dvec2 q01 = prevPt + t * ( el.p1 - prevPt );
+				glm::dvec2 q12 = el.p1 + t * ( el.p2 - el.p1 );
+				splitPt = q01 + t * ( q12 - q01 );
+				if( emitLeft ) {
+					out.push_back( StrokePathEl::path( PathEl::quadTo( q01, splitPt ) ) );
+				}
+				right.p1 = q12;
+				right.p2 = el.p2;
 				break;
 			}
+
 		case Path2d::CUBICTO:
 			{
-				glm::dvec2 p[4] = { prevPt, el.p1, el.p2, el.p3 };
-				glm::dvec2 result[4];
-				subdivideCubicLeft( p, t, result );
-				out.push_back( StrokePathEl::path( PathEl::curveTo( result[1], result[2], result[3] ) ) );
+				glm::dvec2 p01 = prevPt + t * ( el.p1 - prevPt );
+				glm::dvec2 p12 = el.p1 + t * ( el.p2 - el.p1 );
+				glm::dvec2 p23 = el.p2 + t * ( el.p3 - el.p2 );
+				glm::dvec2 p012 = p01 + t * ( p12 - p01 );
+				glm::dvec2 p123 = p12 + t * ( p23 - p12 );
+				splitPt = p012 + t * ( p123 - p012 );
+				if( emitLeft ) {
+					out.push_back( StrokePathEl::path( PathEl::curveTo( p01, p012, splitPt ) ) );
+				}
+				right.p1 = p123;
+				right.p2 = p23;
+				right.p3 = el.p3;
 				break;
 			}
-		default:
-			break;
-	}
-}
 
-PathEl splitElementRight( const PathEl& el, const glm::dvec2& prevPt, double t )
-{
-	PathEl result = el;
-	if( t <= 0.0 )
-		return result;
-	if( t >= 1.0 ) {
-		glm::dvec2 endPt = elementEndPoint( el );
-		result.p1 = result.p2 = result.p3 = endPt;
-		return result;
-	}
-
-	switch( el.type ) {
-		case Path2d::LINETO:
-			// Right portion of a line still ends at original endpoint (el.p1)
-			// The new starting point will be tracked externally via prevPt
-			// No modification needed - result.p1 is already el.p1
-			break;
-		case Path2d::QUADTO:
-			{
-				glm::dvec2 q[3] = { prevPt, el.p1, el.p2 };
-				glm::dvec2 rightQ[3];
-				subdivideQuadraticRight( q, t, rightQ );
-				result.p1 = rightQ[1];
-				result.p2 = rightQ[2];
-				break;
-			}
-		case Path2d::CUBICTO:
-			{
-				glm::dvec2 p[4] = { prevPt, el.p1, el.p2, el.p3 };
-				glm::dvec2 rightP[4];
-				subdivideCubicRight( p, t, rightP );
-				result.p1 = rightP[1];
-				result.p2 = rightP[2];
-				result.p3 = rightP[3];
-				break;
-			}
 		default:
+			splitPt = prevPt;
 			break;
 	}
-	return result;
+	return right;
 }
 
 double elementInvArclen( const PathEl& el, const glm::dvec2& prevPt, double targetLen )
@@ -2533,6 +2557,7 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 	}
 
 	std::vector<StrokePathEl> result;
+	result.reserve( path.size() * 2 + 4 );
 	glm::dvec2				  currentPt( 0.0 );
 	glm::dvec2				  startPt( 0.0 );
 	bool					  needMoveTo = true;
@@ -2714,37 +2739,13 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 					continue;
 				}
 
-				if( isActive ) {
-					if( needMoveTo ) {
-						result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
-						needMoveTo = false;
-					}
-					splitElementLeft( remainingEl, prevPt, t, result );
+				if( isActive && needMoveTo ) {
+					result.push_back( StrokePathEl::path( PathEl::moveTo( prevPt ) ) );
+					needMoveTo = false;
 				}
-				subpathHadGap = true;
-
 				glm::dvec2 splitPt;
-				switch( remainingEl.type ) {
-					case Path2d::LINETO:
-						splitPt = prevPt + t * ( remainingEl.p1 - prevPt );
-						break;
-					case Path2d::QUADTO:
-						{
-							glm::dvec2 q[3] = { prevPt, remainingEl.p1, remainingEl.p2 };
-							splitPt = evalQuadraticBezier( q, t );
-							break;
-						}
-					case Path2d::CUBICTO:
-						{
-							glm::dvec2 p[4] = { prevPt, remainingEl.p1, remainingEl.p2, remainingEl.p3 };
-							splitPt = evalCubicBezier( p, t );
-							break;
-						}
-					default:
-						splitPt = prevPt;
-				}
-
-				remainingEl = splitElementRight( remainingEl, prevPt, t );
+				remainingEl = splitElementAt( remainingEl, prevPt, t, isActive, result, splitPt );
+				subpathHadGap = true;
 				prevPt = splitPt;
 
 				segRemaining -= dashRemaining;
@@ -2861,9 +2862,44 @@ std::vector<StrokePathEl> dashInternal( const BezPathD& path, float dashOffset, 
 	return result;
 }
 
-BezPathD strokeInternal( const BezPathD& path, const StrokeStyle& style, double tolerance )
+template<typename Fn>
+inline void forEachPathEl( const Path2d& path, Fn&& fn )
 {
-	if( ! std::isfinite( style.getWidth() ) || style.getWidth() <= 0.0 || ! std::isfinite( tolerance ) ) {
+	const auto& points = path.getPoints();
+	const auto& segments = path.getSegments();
+	if( points.empty() ) {
+		return;
+	}
+
+	fn( PathEl::moveTo( glm::dvec2( points[0] ) ) );
+
+	size_t ptIdx = 1;
+	for( size_t i = 0; i < segments.size(); ++i ) {
+		switch( segments[i] ) {
+			case Path2d::MOVETO:
+				fn( PathEl::moveTo( glm::dvec2( points[ptIdx++] ) ) );
+				break;
+			case Path2d::LINETO:
+				fn( PathEl::lineTo( glm::dvec2( points[ptIdx++] ) ) );
+				break;
+			case Path2d::QUADTO:
+				fn( PathEl::quadTo( glm::dvec2( points[ptIdx] ), glm::dvec2( points[ptIdx + 1] ) ) );
+				ptIdx += 2;
+				break;
+			case Path2d::CUBICTO:
+				fn( PathEl::curveTo( glm::dvec2( points[ptIdx] ), glm::dvec2( points[ptIdx + 1] ), glm::dvec2( points[ptIdx + 2] ) ) );
+				ptIdx += 3;
+				break;
+			case Path2d::CLOSE:
+				fn( PathEl::close() );
+				break;
+		}
+	}
+}
+
+BezPathD strokePathDirect( const Path2d& path, const StrokeStyle& style, double tolerance )
+{
+	if( ! std::isfinite( style.getWidth() ) || style.getWidth() <= 0.0 || ! std::isfinite( tolerance ) || path.empty() ) {
 		return BezPathD();
 	}
 
@@ -2872,9 +2908,8 @@ BezPathD strokeInternal( const BezPathD& path, const StrokeStyle& style, double 
 	ctx.mJoinThresh = 2.0 * safeTolerance / style.getWidth();
 
 	if( style.getDashPattern().empty() ) {
-		for( const auto& el : path ) {
-			ctx.processElement( el, style, safeTolerance );
-		}
+		ctx.reserve( path.getNumSegments() + 1 );
+		forEachPathEl( path, [&]( const PathEl& el ) { ctx.processElement( el, style, safeTolerance ); } );
 		ctx.finish( style, safeTolerance );
 	}
 	else {
@@ -2882,13 +2917,15 @@ BezPathD strokeInternal( const BezPathD& path, const StrokeStyle& style, double 
 		StrokeStyle dashStyle = style;
 		dashStyle.setDashes( 0, {} ); // Don't re-apply dashing
 
-		std::vector<StrokePathEl> dashedPath = dashInternal( path, style.getDashOffset(), style.getDashPattern() );
+		BezPathD				  bezPath = toDoublePrecision( path );
+		std::vector<StrokePathEl> dashedPath = dashInternal( bezPath, style.getDashOffset(), style.getDashPattern() );
+		ctx.reserve( dashedPath.size() );
 		for( const auto& sel : dashedPath ) {
 			ctx.processStrokeElement( sel, dashStyle, safeTolerance );
 		}
 		ctx.finish( dashStyle, safeTolerance );
 	}
-	return ctx.output();
+	return ctx.takeOutput();
 }
 
 } // anonymous namespace
@@ -2939,12 +2976,15 @@ BezPathD strokeInternal( const BezPathD& path, const StrokeStyle& style, double 
 
 class OffsetContext {
   public:
-	OffsetContext( double dist, Join join, double miterLimit, double tol )
+	OffsetContext( double dist, Join join, double miterLimit, double tol, size_t expectedElements = 0 )
 		: mDistance( dist )
 		, mJoin( join )
 		, mMiterLimit( miterLimit )
 		, mTolerance( tol )
 	{
+		if( expectedElements > 0 ) {
+			mOutput.reserve( expectedElements * 2 + 4 );
+		}
 	}
 
 	void	  processElement( const PathEl& el );
@@ -2952,18 +2992,20 @@ class OffsetContext {
 	BezPathD& output() { return mOutput; }
 
   private:
-	// Compute offset point given original point and tangent direction
-	glm::dvec2 offsetPoint( const glm::dvec2& pt, const glm::dvec2& tan ) const;
+	// Compute offset point given original point and unit tangent direction
+	inline glm::dvec2 offsetPointUnit( const glm::dvec2& pt, const glm::dvec2& unitTan ) const
+	{
+		return pt + mDistance * perp( unitTan );
+	}
 
-	// Compute intersection of two offset lines at a corner
-	glm::dvec2 computeIntersection( const glm::dvec2& corner, const glm::dvec2& prevTan, const glm::dvec2& nextTan ) const;
+	// Compute intersection of two offset lines at a corner given unit tangents
+	glm::dvec2 computeIntersectionUnit( const glm::dvec2& corner, const glm::dvec2& prevUnitTan, const glm::dvec2& nextUnitTan ) const;
 
-	// Flush pending segment, computing join with nextTan
-	// For closed paths, pass the first segment's tangent to handle closing join
-	void flushPending( const glm::dvec2& nextTan );
+	// Flush pending segment, computing join with nextUnitTan
+	void flushPending( const glm::dvec2& nextUnitTan );
 
 	// Emit join geometry for convex corner based on join style
-	void emitJoin( const glm::dvec2& corner, const glm::dvec2& prevTan, const glm::dvec2& nextTan, double angle );
+	void emitJoin( const glm::dvec2& corner, const glm::dvec2& prevUnitTan, const glm::dvec2& nextUnitTan, double cross, double dot );
 
 	// Close the current subpath, handling the closing join
 	void closeSubpath();
@@ -2978,71 +3020,44 @@ class OffsetContext {
 	// Subpath state
 	glm::dvec2 mSubpathStart{ 0.0 };
 	glm::dvec2 mCurrentPt{ 0.0 };
+	size_t	   mSubpathMoveToIdx = 0;
 
-	// First segment info (needed for closing join)
+	// First segment unit tangent (needed for closing join)
 	glm::dvec2 mFirstTan{ 0.0 };
 	bool	   mHaveFirst = false;
 
-	// Pending segment (not yet emitted)
-	// For lines: mPendingCubicOffset is empty
-	// For cubics: mPendingCubicOffset contains offset geometry
+	// Pending state: lines are deferred to compute concave intersection endpoints;
+	// cubics are emitted directly into mOutput and only need corner join handling.
 	bool	   mHasPending = false;
+	bool	   mPendingIsLine = false;
 	glm::dvec2 mPendingEndPt{ 0.0 }; // End point on original path
-	glm::dvec2 mPendingTan{ 0.0 };	 // End tangent direction
-	BezPathD   mPendingCubicOffset;	 // Empty for lines, populated for cubics
+	glm::dvec2 mPendingTan{ 0.0 };	 // End unit tangent direction
 };
 
-glm::dvec2 OffsetContext::offsetPoint( const glm::dvec2& pt, const glm::dvec2& tan ) const
+glm::dvec2 OffsetContext::computeIntersectionUnit( const glm::dvec2& corner, const glm::dvec2& prevUnitTan, const glm::dvec2& nextUnitTan ) const
 {
-	double len = glm::length( tan );
-	if( ! std::isfinite( len ) || len < 1e-9 )
-		return pt;
-	glm::dvec2 norm( -tan.y / len, tan.x / len );
-	return pt + mDistance * norm;
-}
+	glm::dvec2 offset1 = corner + mDistance * perp( prevUnitTan );
+	glm::dvec2 offset2 = corner + mDistance * perp( nextUnitTan );
 
-glm::dvec2 OffsetContext::computeIntersection( const glm::dvec2& corner, const glm::dvec2& prevTan, const glm::dvec2& nextTan ) const
-{
-	double prevLen = glm::length( prevTan );
-	double nextLen = glm::length( nextTan );
-	if( ! std::isfinite( prevLen ) || prevLen < 1e-9 || ! std::isfinite( nextLen ) || nextLen < 1e-9 ) {
-		return offsetPoint( corner, nextTan );
-	}
-
-	glm::dvec2 prevTanNorm = prevTan / prevLen;
-	glm::dvec2 nextTanNorm = nextTan / nextLen;
-
-	// Offset lines from corner
-	glm::dvec2 prevNorm = ( mDistance / prevLen ) * glm::dvec2( -prevTan.y, prevTan.x );
-	glm::dvec2 nextNorm = ( mDistance / nextLen ) * glm::dvec2( -nextTan.y, nextTan.x );
-
-	glm::dvec2 offset1 = corner + prevNorm;
-	glm::dvec2 offset2 = corner + nextNorm;
-
-	// Solve for intersection
-	double denom = prevTanNorm.x * nextTanNorm.y - prevTanNorm.y * nextTanNorm.x;
+	double denom = cross2d( prevUnitTan, nextUnitTan );
 	if( ! std::isfinite( denom ) || std::abs( denom ) < 1e-9 ) {
-		return offset2; // Nearly parallel, use next offset point
+		return offset2;
 	}
 
-	glm::dvec2 diff = offset2 - offset1;
-	double	   t = ( diff.x * nextTanNorm.y - diff.y * nextTanNorm.x ) / denom;
-	return offset1 + t * prevTanNorm;
+	double t = cross2d( offset2 - offset1, nextUnitTan ) / denom;
+	return offset1 + t * prevUnitTan;
 }
 
-void OffsetContext::emitJoin( const glm::dvec2& corner, const glm::dvec2& prevTan, const glm::dvec2& nextTan, double angle )
+void OffsetContext::emitJoin( const glm::dvec2& corner, const glm::dvec2& prevUnitTan, const glm::dvec2& nextUnitTan, double cross, double dot )
 {
-	double prevLen = glm::length( prevTan );
-	double nextLen = glm::length( nextTan );
-	if( ! std::isfinite( prevLen ) || prevLen < 1e-9 || ! std::isfinite( nextLen ) || nextLen < 1e-9 || ! std::isfinite( angle ) )
-		return;
-
 	switch( mJoin ) {
 		case Join::Round:
 			{
-				glm::dvec2 norm0 = ( mDistance / nextLen ) * glm::dvec2( -nextTan.y, nextTan.x );
-				glm::dvec2 arcNorm = -norm0;
-				if( mDistance > 0 ) {
+				double angle = std::atan2( cross, dot );
+				if( ! std::isfinite( angle ) )
+					return;
+				glm::dvec2 arcNorm = -mDistance * perp( nextUnitTan );
+				if( mDistance > 0.0 ) {
 					roundJoinRev( mOutput, mTolerance, corner, arcNorm, -angle );
 				}
 				else {
@@ -3051,133 +3066,56 @@ void OffsetContext::emitJoin( const glm::dvec2& corner, const glm::dvec2& prevTa
 				break;
 			}
 		case Join::Bevel:
-			{
-				// Line from current position to start of next segment
-				glm::dvec2 nextStart = offsetPoint( corner, nextTan );
-				mOutput.lineTo( nextStart );
-				break;
-			}
+			mOutput.lineTo( offsetPointUnit( corner, nextUnitTan ) );
+			break;
 		case Join::Miter:
 			{
 				double absDist = std::abs( mDistance );
 				if( absDist <= 0.0 || ! std::isfinite( absDist ) ) {
-					mOutput.lineTo( offsetPoint( corner, nextTan ) );
+					mOutput.lineTo( offsetPointUnit( corner, nextUnitTan ) );
 					break;
 				}
 
-				// Compute miter point (intersection of offset lines)
-				glm::dvec2 miterPt = computeIntersection( corner, prevTan, nextTan );
-
-				// Check miter limit: ratio of miter length to offset distance
-				glm::dvec2 prevEnd = offsetPoint( corner, prevTan );
+				glm::dvec2 miterPt = computeIntersectionUnit( corner, prevUnitTan, nextUnitTan );
+				glm::dvec2 prevEnd = offsetPointUnit( corner, prevUnitTan );
 				double	   miterLen = glm::length( miterPt - prevEnd );
 				double	   miterRatio = miterLen / absDist;
 
 				if( std::isfinite( miterRatio ) && miterRatio <= mMiterLimit ) {
-					// Within limit: draw to miter point, then to next segment start
 					mOutput.lineTo( miterPt );
-					glm::dvec2 nextStart = offsetPoint( corner, nextTan );
-					mOutput.lineTo( nextStart );
 				}
-				else {
-					// Exceeds limit: fall back to bevel
-					glm::dvec2 nextStart = offsetPoint( corner, nextTan );
-					mOutput.lineTo( nextStart );
-				}
+				mOutput.lineTo( offsetPointUnit( corner, nextUnitTan ) );
 				break;
 			}
 	}
 }
 
-void OffsetContext::flushPending( const glm::dvec2& nextTan )
+void OffsetContext::flushPending( const glm::dvec2& nextUnitTan )
 {
 	if( ! mHasPending )
 		return;
 
-	bool isLine = mPendingCubicOffset.empty();
-
-	// Compute join parameters
-	double prevLen = glm::length( mPendingTan );
-	double nextLen = glm::length( nextTan );
-
-	if( ! std::isfinite( prevLen ) || prevLen < 1e-9 || ! std::isfinite( nextLen ) || nextLen < 1e-9 ) {
-		// Degenerate tangent - just emit to natural endpoint
-		if( isLine ) {
-			mOutput.lineTo( offsetPoint( mPendingEndPt, mPendingTan ) );
-		}
-		else {
-			// Emit cubic offset (skip initial moveTo)
-			bool first = true;
-			for( const auto& el : mPendingCubicOffset ) {
-				if( first && el.type == Path2d::MOVETO ) {
-					first = false;
-					continue;
-				}
-				switch( el.type ) {
-					case Path2d::LINETO:
-						mOutput.lineTo( el.p1 );
-						break;
-					case Path2d::CUBICTO:
-						mOutput.curveTo( el.p1, el.p2, el.p3 );
-						break;
-					default:
-						break;
-				}
-			}
-		}
-		return;
-	}
-
-	glm::dvec2 prevTanNorm = mPendingTan / prevLen;
-	glm::dvec2 nextTanNorm = nextTan / nextLen;
-
-	double cross = prevTanNorm.x * nextTanNorm.y - prevTanNorm.y * nextTanNorm.x;
-	double dot = glm::dot( prevTanNorm, nextTanNorm );
+	double cross = cross2d( mPendingTan, nextUnitTan );
+	double dot = glm::dot( mPendingTan, nextUnitTan );
 
 	// Check if nearly parallel (no join needed)
-	bool parallel = std::abs( cross ) < 1e-6 && dot > 0;
+	bool parallel = std::abs( cross ) < 1e-6 && dot > 0.0;
 
 	// Convex vs concave
-	bool   isConvex = cross * mDistance < 0;
-	double angle = std::atan2( cross, dot );
+	bool isConvex = cross * mDistance < 0.0;
 
-	if( isLine ) {
+	if( mPendingIsLine ) {
 		if( parallel || isConvex ) {
-			// Emit line to natural endpoint
-			mOutput.lineTo( offsetPoint( mPendingEndPt, mPendingTan ) );
+			mOutput.lineTo( offsetPointUnit( mPendingEndPt, mPendingTan ) );
 		}
 		else {
-			// Concave: emit line to intersection point
-			glm::dvec2 intersection = computeIntersection( mPendingEndPt, mPendingTan, nextTan );
-			mOutput.lineTo( intersection );
-		}
-	}
-	else {
-		// For cubics, emit the offset geometry
-		// Note: For concave corners, we'd ideally trim the cubic at the intersection,
-		// but for simplicity we emit as-is (endpoint adjustment is imperfect for curves)
-		bool first = true;
-		for( const auto& el : mPendingCubicOffset ) {
-			if( first && el.type == Path2d::MOVETO ) {
-				first = false;
-				continue;
-			}
-			switch( el.type ) {
-				case Path2d::LINETO:
-					mOutput.lineTo( el.p1 );
-					break;
-				case Path2d::CUBICTO:
-					mOutput.curveTo( el.p1, el.p2, el.p3 );
-					break;
-				default:
-					break;
-			}
+			mOutput.lineTo( computeIntersectionUnit( mPendingEndPt, mPendingTan, nextUnitTan ) );
 		}
 	}
 
 	// Emit join for convex corner (after the line/curve, before next segment)
 	if( ! parallel && isConvex ) {
-		emitJoin( mPendingEndPt, mPendingTan, nextTan, angle );
+		emitJoin( mPendingEndPt, mPendingTan, nextUnitTan, cross, dot );
 	}
 }
 
@@ -3187,31 +3125,29 @@ void OffsetContext::closeSubpath()
 		if( mHaveFirst )
 			mOutput.closePath();
 		mHasPending = false;
+		mPendingIsLine = false;
 		mHaveFirst = false;
 		return;
 	}
 
 	// Handle the closing segment (from current point back to subpath start)
 	glm::dvec2 closingTan = mSubpathStart - mCurrentPt;
-	if( glm::length( closingTan ) > 1e-9 ) {
-		// Flush pending with closing segment's tangent
-		flushPending( closingTan );
+	double	   closingLen = glm::length( closingTan );
+	if( std::isfinite( closingLen ) && closingLen > 1e-9 ) {
+		glm::dvec2 closingUnitTan = closingTan / closingLen;
+		flushPending( closingUnitTan );
 
-		// Now the closing segment becomes pending (as a line)
 		mHasPending = true;
-		mPendingCubicOffset.clear();
+		mPendingIsLine = true;
 		mPendingEndPt = mSubpathStart;
-		mPendingTan = closingTan;
+		mPendingTan = closingUnitTan;
 	}
 
-	// Final join: flush closing segment with first segment's tangent
+	// Final join: flush closing segment with first segment's unit tangent
 	flushPending( mFirstTan );
 
-	// Update the initial MOVETO to match where we ended up
-	// This ensures closePath() connects correctly
-	auto& els = mOutput.elements();
-
-	// Get the current endpoint
+	// Update this subpath's initial MOVETO to match where we ended up
+	auto&	   els = mOutput.elements();
 	glm::dvec2 currentPt{ 0.0 };
 	for( auto it = els.rbegin(); it != els.rend(); ++it ) {
 		if( it->type == Path2d::LINETO ) {
@@ -3232,16 +3168,13 @@ void OffsetContext::closeSubpath()
 		}
 	}
 
-	// Update the moveTo
-	for( auto& el : els ) {
-		if( el.type == Path2d::MOVETO ) {
-			el.p1 = currentPt;
-			break;
-		}
+	if( mSubpathMoveToIdx < els.size() && els[mSubpathMoveToIdx].type == Path2d::MOVETO ) {
+		els[mSubpathMoveToIdx].p1 = currentPt;
 	}
 
 	mOutput.closePath();
 	mHasPending = false;
+	mPendingIsLine = false;
 	mHaveFirst = false;
 }
 
@@ -3253,6 +3186,7 @@ void OffsetContext::processElement( const PathEl& el )
 			mSubpathStart = el.p1;
 			mCurrentPt = el.p1;
 			mHasPending = false;
+			mPendingIsLine = false;
 			mHaveFirst = false;
 			break;
 
@@ -3264,23 +3198,22 @@ void OffsetContext::processElement( const PathEl& el )
 				double	   tanLen = glm::length( tangent );
 				if( ! std::isfinite( tanLen ) || tanLen < 1e-9 )
 					break;
+				glm::dvec2 unitTan = tangent / tanLen;
 
 				if( ! mHaveFirst ) {
-					// First segment - emit moveTo at natural offset start
-					mOutput.moveTo( offsetPoint( mCurrentPt, tangent ) );
-					mFirstTan = tangent;
+					mSubpathMoveToIdx = mOutput.size();
+					mOutput.moveTo( offsetPointUnit( mCurrentPt, unitTan ) );
+					mFirstTan = unitTan;
 					mHaveFirst = true;
 				}
 				else {
-					// Flush previous segment with this tangent
-					flushPending( tangent );
+					flushPending( unitTan );
 				}
 
-				// Store this line as pending
 				mHasPending = true;
-				mPendingCubicOffset.clear();
+				mPendingIsLine = true;
 				mPendingEndPt = el.p1;
-				mPendingTan = tangent;
+				mPendingTan = unitTan;
 				mCurrentPt = el.p1;
 				break;
 			}
@@ -3300,18 +3233,19 @@ void OffsetContext::processElement( const PathEl& el )
 				glm::dvec2 endTan = endTangent( cubic );
 
 				if( ! mHaveFirst ) {
-					mOutput.moveTo( offsetPoint( mCurrentPt, tan0 ) );
+					mSubpathMoveToIdx = mOutput.size();
+					mOutput.moveTo( offsetPointUnit( mCurrentPt, tan0 ) );
 					mFirstTan = tan0;
 					mHaveFirst = true;
 				}
-				else
+				else {
 					flushPending( tan0 );
+				}
 
-				// Compute and store cubic offset
-				mPendingCubicOffset.clear();
-				offsetCubic( cubic, mDistance, mTolerance, mPendingCubicOffset );
+				offsetCubicAppend( cubic, mDistance, mTolerance, mOutput );
 
 				mHasPending = true;
+				mPendingIsLine = false;
 				mPendingEndPt = el.p2;
 				mPendingTan = endTan;
 				mCurrentPt = el.p2;
@@ -3330,18 +3264,19 @@ void OffsetContext::processElement( const PathEl& el )
 				glm::dvec2 endTan = endTangent( cubic );
 
 				if( ! mHaveFirst ) {
-					mOutput.moveTo( offsetPoint( mCurrentPt, tan0 ) );
+					mSubpathMoveToIdx = mOutput.size();
+					mOutput.moveTo( offsetPointUnit( mCurrentPt, tan0 ) );
 					mFirstTan = tan0;
 					mHaveFirst = true;
 				}
-				else
+				else {
 					flushPending( tan0 );
+				}
 
-				// Compute and store cubic offset
-				mPendingCubicOffset.clear();
-				offsetCubic( cubic, mDistance, mTolerance, mPendingCubicOffset );
+				offsetCubicAppend( cubic, mDistance, mTolerance, mOutput );
 
 				mHasPending = true;
+				mPendingIsLine = false;
 				mPendingEndPt = el.p3;
 				mPendingTan = endTan;
 				mCurrentPt = el.p3;
@@ -3356,41 +3291,20 @@ void OffsetContext::processElement( const PathEl& el )
 
 void OffsetContext::finish()
 {
-	// For open paths, just emit the pending segment to its natural endpoint
 	if( ! mHasPending )
 		return;
 
-	if( mPendingCubicOffset.empty() ) {
-		// Line
-		mOutput.lineTo( offsetPoint( mPendingEndPt, mPendingTan ) );
-	}
-	else {
-		// Cubic
-		bool first = true;
-		for( const auto& el : mPendingCubicOffset ) {
-			if( first && el.type == Path2d::MOVETO ) {
-				first = false;
-				continue;
-			}
-			switch( el.type ) {
-				case Path2d::LINETO:
-					mOutput.lineTo( el.p1 );
-					break;
-				case Path2d::CUBICTO:
-					mOutput.curveTo( el.p1, el.p2, el.p3 );
-					break;
-				default:
-					break;
-			}
-		}
+	if( mPendingIsLine ) {
+		mOutput.lineTo( offsetPointUnit( mPendingEndPt, mPendingTan ) );
 	}
 	mHasPending = false;
+	mPendingIsLine = false;
 	mHaveFirst = false;
 }
 
 Path2d Path2d::calcOffset( float distance, Join join, float miterLimit, float tolerance, bool removeSelfIntersections ) const
 {
-	if( ! std::isfinite( distance ) )
+	if( ! std::isfinite( distance ) || mPoints.empty() )
 		return Path2d();
 
 	for( const auto& pt : mPoints ) {
@@ -3401,17 +3315,13 @@ Path2d Path2d::calcOffset( float distance, Join join, float miterLimit, float to
 	double safeTolerance = ( std::isfinite( tolerance ) && tolerance > 0.0f ) ? static_cast<double>( tolerance ) : 0.25;
 	double safeMiterLimit = std::isfinite( miterLimit ) ? static_cast<double>( miterLimit ) : 4.0;
 
-	BezPathD bezPath = toDoublePrecision( *this );
-
-	OffsetContext ctx( static_cast<double>( distance ), join, safeMiterLimit, safeTolerance );
-	for( const auto& el : bezPath )
-		ctx.processElement( el );
+	OffsetContext ctx( static_cast<double>( distance ), join, safeMiterLimit, safeTolerance, mSegments.size() + 1 );
+	forEachPathEl( *this, [&]( const PathEl& el ) { ctx.processElement( el ); } );
 	ctx.finish();
 
-	if( ! allElementsFiniteFloatRange( ctx.output() ) )
-		return Path2d();
-
-	Path2d result = bezPathToPath2d( ctx.output() );
+	Path2d result = bezPathToPath2dChecked( ctx.output() );
+	if( result.empty() )
+		return result;
 
 	if( removeSelfIntersections ) {
 		result = result.removeSelfIntersections();
@@ -3426,15 +3336,17 @@ Path2d Path2d::calcOffset( float distance, Join join, float miterLimit, float to
 
 Shape2d Path2d::calcStroke( const StrokeStyle& style, float tolerance ) const
 {
+	if( mPoints.empty() ) {
+		return Shape2d();
+	}
+
 	for( const auto& pt : mPoints ) {
 		if( ! std::isfinite( pt.x ) || ! std::isfinite( pt.y ) ) {
 			return Shape2d();
 		}
 	}
 
-	BezPathD bezPath = toDoublePrecision( *this );
-
-	BezPathD result = strokeInternal( bezPath, style, static_cast<double>( tolerance ) );
+	BezPathD result = strokePathDirect( *this, style, static_cast<double>( tolerance ) );
 
 	return bezPathToShape2d( result );
 }
@@ -3456,8 +3368,10 @@ Shape2d Path2d::calcDashed( float dashOffset, const std::vector<float>& pattern 
 Shape2d Shape2d::calcOffset( float distance, Join join, float miterLimit, float tolerance, bool removeSelfIntersections ) const
 {
 	Shape2d result;
+	auto&	outContours = result.getContours();
+	outContours.reserve( mContours.size() );
 	for( const auto& contour : mContours )
-		result.appendContour( contour.calcOffset( distance, join, miterLimit, tolerance, removeSelfIntersections ) );
+		outContours.emplace_back( contour.calcOffset( distance, join, miterLimit, tolerance, removeSelfIntersections ) );
 
 	return result;
 }
@@ -3465,9 +3379,14 @@ Shape2d Shape2d::calcOffset( float distance, Join join, float miterLimit, float 
 Shape2d Shape2d::calcStroke( const StrokeStyle& style, float tolerance ) const
 {
 	Shape2d result;
+	auto&	outContours = result.getContours();
+	outContours.reserve( mContours.size() );
 	for( const auto& contour : mContours ) {
 		Shape2d strokeContour = contour.calcStroke( style, tolerance );
-		result.append( strokeContour );
+		auto&	srcContours = strokeContour.getContours();
+		for( auto& c : srcContours ) {
+			outContours.emplace_back( std::move( c ) );
+		}
 	}
 	return result;
 }
@@ -3475,9 +3394,14 @@ Shape2d Shape2d::calcStroke( const StrokeStyle& style, float tolerance ) const
 Shape2d Shape2d::calcDashed( float dashOffset, const std::vector<float>& pattern ) const
 {
 	Shape2d result;
+	auto&	outContours = result.getContours();
+	outContours.reserve( mContours.size() );
 	for( const auto& contour : mContours ) {
 		Shape2d dashContour = contour.calcDashed( dashOffset, pattern );
-		result.append( dashContour );
+		auto&	srcContours = dashContour.getContours();
+		for( auto& c : srcContours ) {
+			outContours.emplace_back( std::move( c ) );
+		}
 	}
 	return result;
 }
