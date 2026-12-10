@@ -23,6 +23,7 @@
 */
 
 #include "cinder/Cinder.h"
+#include <mutex>
 
 #if defined( __ANDROID__ ) && defined( __clang__ )
  	#if defined( __GNUC__ )
@@ -129,8 +130,28 @@ void AppBase::Settings::setShouldQuit( bool shouldQuit )
 	mShouldQuit = shouldQuit;
 }
 
+namespace {
+
+std::mutex						sAppIoRegistryMutex;
+std::weak_ptr<asio::io_context>	sActiveAppIo;
+bool							sAppIoExisted = false;
+bool							sAppIoShuttingDown = false;
+
+} // anonymous namespace
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // AppBase
+
+// static
+std::weak_ptr<asio::io_context> AppBase::getActiveIoContext( bool *outAppExisted, bool *outShuttingDown )
+{
+	std::lock_guard<std::mutex> lock( sAppIoRegistryMutex );
+	if( outAppExisted )
+		*outAppExisted = sAppIoExisted;
+	if( outShuttingDown )
+		*outShuttingDown = sAppIoShuttingDown;
+	return sActiveAppIo;
+}
 
 AppBase::AppBase()
 	: mFrameCount( 0 ), mAverageFps( 0 ), mFpsSampleInterval( 1 ), mTimer( true ), mTimeline( Timeline::create() ),
@@ -146,6 +167,13 @@ AppBase::AppBase()
 	mIoWork = shared_ptr<asio::executor_work_guard<asio::io_context::executor_type>>(
 		new asio::executor_work_guard<asio::io_context::executor_type>( asio::make_work_guard( *mIo ) ) );
 
+	{
+		std::lock_guard<std::mutex> lock( sAppIoRegistryMutex );
+		sActiveAppIo = mIo;
+		sAppIoExisted = true;
+		sAppIoShuttingDown = false;
+	}
+
 	// due to an issue with boost::filesystem's static initialization on Windows, 
 	// it's necessary to create a fs::path here in case of secondary threads doing the same thing simultaneously
 #if defined( CINDER_MSW )
@@ -155,6 +183,11 @@ AppBase::AppBase()
 
 AppBase::~AppBase()
 {
+	{
+		std::lock_guard<std::mutex> lock( sAppIoRegistryMutex );
+		sAppIoShuttingDown = true;
+		sActiveAppIo.reset();
+	}
 	if( mIo )
 		mIo->stop();
 	mIoWork.reset();
@@ -262,6 +295,11 @@ void AppBase::privateUpdate__()
 
 void AppBase::emitCleanup()
 {
+	{
+		std::lock_guard<std::mutex> lock( sAppIoRegistryMutex );
+		sAppIoShuttingDown = true;
+		sActiveAppIo.reset();
+	}
 	mQuitRequested = true;
 	if( mIo )
 		mIo->stop();

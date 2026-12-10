@@ -30,72 +30,61 @@
 #include "cinder/Noncopyable.h"
 #include "cinder/Export.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <map>
+#include <mutex>
 #include <vector>
 
 namespace cinder { namespace signals {
 
 namespace detail {
 
-//! Base class for signal links, which manages reference counting and provides a concrete type to be passed to Connection
+//! Base class for signal links, which tracks connection and enabled state and provides a concrete type to be passed to Connection
 struct SignalLinkBase {
   public:
 	SignalLinkBase()
-		: mRefCount( 1 ), mEnabled( true )
+		: mEnabled( true ), mConnected( true )
 	{}
-	virtual ~SignalLinkBase()
-	{
-		CI_ASSERT( mRefCount == 0 );
-	}
+	virtual ~SignalLinkBase() = default;
 
-	virtual bool removeSibling( SignalLinkBase *link ) = 0;
-
-	void incrRef()
-	{
-		mRefCount++;
-		CI_ASSERT( mRefCount > 0 );
-	}
-
-	void decrRef()
-	{
-		mRefCount--;
-		if( ! mRefCount )
-			delete this;
-		else
-			CI_ASSERT( mRefCount > 0 );
-	}
-
-	int getRefCount() const
-	{
-		return mRefCount;
-	}
+	virtual bool removeSibling( const std::shared_ptr<SignalLinkBase> &link, std::shared_ptr<void> &detached ) = 0;
 
 	void enable()
 	{
-		mEnabled = true;
+		mEnabled.store( true, std::memory_order_release );
 	}
 
 	void disable()
 	{
-		mEnabled = false;
+		mEnabled.store( false, std::memory_order_release );
 	}
 
 	bool isEnabled() const
 	{
-		return mEnabled;
+		return mEnabled.load( std::memory_order_acquire );
+	}
+
+	bool isConnected() const
+	{
+		return mConnected.load( std::memory_order_acquire );
+	}
+
+	void markDisconnected()
+	{
+		mConnected.store( false, std::memory_order_release );
 	}
 
   private:
-	int		mRefCount;
-	bool	mEnabled;
+	std::atomic<bool>	mEnabled;
+	std::atomic<bool>	mConnected;
 };
 
 //! Base Signal class, which provides a concrete type that can be stored by the Disconnector
 struct SignalBase : private Noncopyable {
 	//! abstract method to disconnect \a link from the callback chain, which resides in the priority group \a priority.
-	virtual bool disconnect( SignalLinkBase *link, int priority ) = 0;
+	virtual bool disconnect( const std::shared_ptr<SignalLinkBase> &link, int priority, std::shared_ptr<void> &detached ) = 0;
 
 	friend struct Disconnector;
 };
@@ -105,10 +94,17 @@ struct CI_API Disconnector : private Noncopyable {
 	//! Constructs a new Disconnector, which is owned by \a signal.
 	Disconnector( SignalBase *signal );
 	//! Instructs the owning signal to disconnect \a link, which resides within priority group \a priority.
-	bool disconnect( SignalLinkBase *link, int priority );
+	bool disconnect( const std::shared_ptr<SignalLinkBase> &link, int priority );
+	//! Marks the owning signal as destroyed so future disconnect attempts safely no-op.
+	void invalidate();
+	//! Returns true if the owning signal has not been destroyed. Caller should hold getMutex().
+	bool isValid() const					{ return mSignal != nullptr; }
+	//! Mutex synchronizing signal mutation, disconnection, and emission traversal.
+	std::recursive_mutex& getMutex() const	{ return mMutex; }
 
   private:
-	SignalBase*	mSignal;
+	mutable std::recursive_mutex	mMutex;
+	SignalBase*						mSignal;
 };
 
 } // namespace detail
@@ -121,7 +117,7 @@ struct CI_API Disconnector : private Noncopyable {
 class CI_API Connection {
   public:
 	Connection();
-	Connection( const std::shared_ptr<detail::Disconnector> &disconnector, detail::SignalLinkBase *link, int priority );
+	Connection( const std::shared_ptr<detail::Disconnector> &disconnector, const std::shared_ptr<detail::SignalLinkBase> &link, int priority );
 	Connection( const Connection &other );
 	Connection( Connection &&other ) noexcept;
 	Connection& operator=( const Connection &rhs );
@@ -141,7 +137,7 @@ class CI_API Connection {
 
   private:
 	std::weak_ptr<detail::Disconnector>		mDisconnector;
-	detail::SignalLinkBase*					mLink;
+	std::weak_ptr<detail::SignalLinkBase>	mLink;
 	int										mPriority;
 };
 
@@ -219,7 +215,7 @@ struct CollectorDefault<void> {
 template<class Collector, class R, class... Args>
 struct CollectorInvocation<Collector, R ( Args... )> : public SignalBase {
 
-	bool invoke( Collector &collector, const std::function<R ( Args... )> &callback, Args... args )
+	static bool invoke( Collector &collector, const std::function<R ( Args... )> &callback, Args... args )
 	{
 		return collector( callback( args... ) );
 	}
@@ -229,7 +225,7 @@ struct CollectorInvocation<Collector, R ( Args... )> : public SignalBase {
 template<class Collector, class... Args>
 struct CollectorInvocation<Collector, void( Args... )> : public SignalBase {
 
-	bool invoke( Collector &collector, const std::function<void( Args... )> &callback, Args... args )
+	static bool invoke( Collector &collector, const std::function<void( Args... )> &callback, Args... args )
 	{
 		callback( args... );
 		return collector();
@@ -257,17 +253,43 @@ class SignalProto<R ( Args... ), Collector> : private CollectorInvocation<Collec
 	//! Destructor releases all resources associated with this signal.
 	~SignalProto()
 	{
-		for( auto &lp : mLinks ) {
-			SignalLink *link = lp.second;
-			if( link ) {
-				while( link->mNext != link )
-					link->mNext->unlink();
+		std::shared_ptr<SignalLink> teardownList;
+		{
+			std::lock_guard<std::recursive_mutex> lock( mDisconnector->getMutex() );
+			mDisconnector->invalidate();
 
-				CI_ASSERT( link->getRefCount() >= 2 );
-
-				link->decrRef();
-				link->decrRef();
+			// Mark every slot disconnected and move ownership onto an intrusive teardown list
+			// (zero heap allocation, noexcept) so callbacks are destroyed AFTER unlocking.
+			for( auto &lp : mLinks ) {
+				auto head = std::move( lp.second );
+				if( ! head )
+					continue;
+				for( SignalLink *link = head->mNext; link && link != head.get(); ) {
+					SignalLink *next = link->mNext;
+					link->markDisconnected();
+					link->mNext = nullptr;
+					link->mPrev = nullptr;
+					auto selfRef = std::move( link->mSelfRef );
+					if( selfRef ) {
+						selfRef->mTeardownNext = std::move( teardownList );
+						teardownList = std::move( selfRef );
+					}
+					link = next;
+				}
+				head->markDisconnected();
+				head->mNext = nullptr;
+				head->mPrev = nullptr;
+				head->mSelfRef.reset();
+				head->mTeardownNext = std::move( teardownList );
+				teardownList = std::move( head );
 			}
+			mLinks.clear();
+		}
+		// Destroy callbacks and link nodes iteratively outside mDisconnector->getMutex().
+		while( teardownList ) {
+			auto node = std::move( teardownList );
+			teardownList = std::move( node->mTeardownNext );
+			node->mCallbackFn.reset();
 		}
 	}
 
@@ -280,9 +302,19 @@ class SignalProto<R ( Args... ), Collector> : private CollectorInvocation<Collec
 	//! Connects \a callback to the signal, assigned to the priority group \a priority. \return a Connection, which can be used to disconnect this callback slot.
 	Connection connect( int priority, const CallbackFn &callback )
 	{
-		auto head = ensureLinkGroup( priority );
-		auto link = head->addBefore( callback );
-		return Connection( mDisconnector, link, priority );
+		// Retain mDisconnector and allocate both callback storage and SignalLink BEFORE acquiring the mutex
+		// so a callable's copy constructor or destructor (on allocation failure) never runs under the mutex.
+		auto disconnector = mDisconnector;
+		auto callbackRef = callback ? std::make_shared<CallbackFn>( callback ) : std::shared_ptr<CallbackFn>();
+		auto link = std::make_shared<SignalLink>( std::move( callbackRef ) );
+		{
+			std::lock_guard<std::recursive_mutex> lock( disconnector->getMutex() );
+			if( ! disconnector->isValid() )
+				return Connection();
+			auto head = ensureLinkGroup( priority );
+			head->insertBefore( link );
+			return Connection( disconnector, link, priority );
+		}
 	}
 
 	//! Emit a signal, i.e. invoke all its callbacks and collect return types with Collector. \return the CollectorResult from the collector.
@@ -296,50 +328,52 @@ class SignalProto<R ( Args... ), Collector> : private CollectorInvocation<Collec
 	//! Emit a signal, i.e. invoke all its callbacks and collect return types with \a collector.
 	void emit( Collector &collector, Args... args )
 	{
-		bool continueEmission = true;
-		for( auto &lp : mLinks ) {
-			SignalLink *link = lp.second;
-			link->incrRef();
-			struct LinkRefGuard {
-				SignalLink *&mLink;
-				~LinkRefGuard() { if( mLink ) mLink->decrRef(); }
-			} linkGuard{ link };
-			do {
-				if( link->mCallbackFn && link->isEnabled() ) {
-					continueEmission = this->invoke( collector, link->mCallbackFn, args... );
-					if( ! continueEmission ) {
-						break;
-					}
+		using Invocation = CollectorInvocation<Collector, R ( Args... )>;
+
+		auto disconnector = mDisconnector;
+		std::vector<std::shared_ptr<SignalLink>> snapshot;
+		{
+			std::lock_guard<std::recursive_mutex> lock( disconnector->getMutex() );
+			if( ! disconnector->isValid() )
+				return;
+
+			for( auto &lp : mLinks ) {
+				SignalLink *head = lp.second.get();
+				for( SignalLink *link = head->mNext; link != head; link = link->mNext ) {
+					if( link->mCallbackFn && link->mSelfRef )
+						snapshot.push_back( link->mSelfRef );
 				}
-
-				SignalLink *old = link;
-				link = old->mNext;
-
-				link->incrRef();
-				old->decrRef();
 			}
-			while( link != lp.second );
+		}
 
-			if( ! continueEmission )
-				break;
+		for( const auto &link : snapshot ) {
+			std::shared_ptr<CallbackFn> cb;
+			{
+				std::lock_guard<std::recursive_mutex> lock( disconnector->getMutex() );
+				if( ! disconnector->isValid() )
+					break;
+				if( link->isConnected() && link->mCallbackFn && link->isEnabled() )
+					cb = link->mCallbackFn;
+			}
+			if( cb ) {
+				if( ! Invocation::invoke( collector, *cb, args... ) )
+					break;
+			}
 		}
 	}
 
 	//! Returns the number of connected slots.
 	size_t getNumSlots() const
 	{
+		std::lock_guard<std::recursive_mutex> lock( mDisconnector->getMutex() );
 		size_t count = 0;
 
-		for( auto &lp : mLinks ) {
-			SignalLink *link = lp.second;
-			do {
+		for( const auto &lp : mLinks ) {
+			SignalLink *head = lp.second.get();
+			for( SignalLink *link = head->mNext; link != head; link = link->mNext ) {
 				if( link->mCallbackFn )
 					count++;
-
-				SignalLink *old = link;
-				link = old->mNext;
 			}
-			while( link != lp.second );
 		}
 
 		return count;
@@ -347,81 +381,90 @@ class SignalProto<R ( Args... ), Collector> : private CollectorInvocation<Collec
 
   private:
 
-	//! implements a doubly-linked ring with ref-counted nodes containing the signal handlers.
+	//! implements a doubly-linked ring with shared_ptr-owned nodes containing the signal handlers.
 	struct SignalLink : public SignalLinkBase {
-		explicit SignalLink( const CallbackFn &callback )
-			: mNext( nullptr ), mPrev( nullptr ), mCallbackFn( callback )
+		explicit SignalLink( std::shared_ptr<CallbackFn> callback )
+			: mNext( nullptr ), mPrev( nullptr ), mCallbackFn( std::move( callback ) )
 		{}
 
-		void unlink()
+		struct DetachedLink {
+			std::shared_ptr<CallbackFn>	callback;
+			std::shared_ptr<SignalLink>	selfRef;
+		};
+
+		DetachedLink unlink()
 		{
-			mCallbackFn = nullptr;
+			markDisconnected();
+			DetachedLink detached;
+			detached.callback = std::move( mCallbackFn );
 			if( mNext )
 				mNext->mPrev = mPrev;
 			if( mPrev )
 				mPrev->mNext = mNext;
+			mNext = nullptr;
+			mPrev = nullptr;
 
-			decrRef();
-			// leave intact ->mNext, ->mPrev for stale iterators
+			detached.selfRef = std::move( mSelfRef );
+			return detached;
 		}
 
-		SignalLink* addBefore( const CallbackFn &callback )
+		void insertBefore( const std::shared_ptr<SignalLink> &link ) noexcept
 		{
-			SignalLink *link = new SignalLink( callback );
+			link->mSelfRef = link;
 
 			link->mPrev = mPrev; // link to last
 			link->mNext = this;
-			mPrev->mNext = link; // link from last
-			mPrev = link;
-
-			return link;
+			mPrev->mNext = link.get(); // link from last
+			mPrev = link.get();
 		}
 
-
-		bool removeSibling( SignalLinkBase *sibling ) override
+		bool removeSibling( const std::shared_ptr<SignalLinkBase> &sibling, std::shared_ptr<void> &detached ) override
 		{
 			for( SignalLink *link = this->mNext ? this->mNext : this; link != this; link = link->mNext ) {
-				if( sibling == link ) {
-					link->unlink();		// deactivate and unlink sibling
+				if( sibling.get() == link ) {
+					auto d = link->unlink();		// deactivate and unlink sibling
+					detached = std::move( d.callback );
 					return true;
 				}
 			}
 			return false;
 		}
 
-		SignalLink*		mNext;
-		SignalLink*		mPrev;
-		CallbackFn		mCallbackFn;
+		SignalLink*					mNext;
+		SignalLink*					mPrev;
+		std::shared_ptr<CallbackFn>	mCallbackFn;
+		std::shared_ptr<SignalLink>	mSelfRef;
+		std::shared_ptr<SignalLink>	mTeardownNext;
 	};
 
-	bool disconnect( SignalLinkBase *link, int priority ) override
+	bool disconnect( const std::shared_ptr<SignalLinkBase> &link, int priority, std::shared_ptr<void> &detached ) override
 	{
 		auto it = mLinks.find( priority );
 		if( it == mLinks.end() )
 			return false;
 
-		return it->second->removeSibling( link );
+		return it->second->removeSibling( link, detached );
 	}
 
 	//! returns the head link for this priority group
-	SignalLink* ensureLinkGroup( int priority )
+	std::shared_ptr<SignalLink> ensureLinkGroup( int priority )
 	{
 		auto it = mLinks.find( priority );
 		if( it != mLinks.end() )
 			return it->second;
 		else {
-			auto head = new SignalLink( CallbackFn() ); // ref count = 1
-			head->incrRef(); // ref count = 2, head of ring, can be deactivated but not removed
-			head->mNext = head; // ring head initialization
-			head->mPrev = head; // ring tail initialization
-
-			mLinks.insert( { priority, head } );
+			auto head = std::make_shared<SignalLink>( std::shared_ptr<CallbackFn>() );
+			// Insert into mLinks BEFORE creating the mSelfRef cycle so a map-node bad_alloc never leaks head.
+			mLinks.emplace( priority, head );
+			head->mSelfRef = head;
+			head->mNext = head.get(); // ring head initialization
+			head->mPrev = head.get(); // ring tail initialization
 			return head;
 		}
 	}
 
-	std::map<int, SignalLink*, std::greater<int> >	mLinks;			// groups of callback nodes, which are stored in a reference counted linked list. Each group represents priority, greater int means fires first.
-	std::shared_ptr<Disconnector>					mDisconnector;	// Connection holds a weak_ptr to this to make disconnections.
+	std::map<int, std::shared_ptr<SignalLink>, std::greater<int> >	mLinks;			// groups of callback nodes, which are stored in a doubly-linked ring. Each group represents priority, greater int means fires first.
+	std::shared_ptr<Disconnector>									mDisconnector;	// Connection holds a weak_ptr to this to make disconnections.
 };
 
 } // cinder::detail
