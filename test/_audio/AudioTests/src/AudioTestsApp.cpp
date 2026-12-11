@@ -104,7 +104,8 @@ void AudioTestsApp::setup()
 #endif
 #if TEST_LOW_LATENCY
 	auto lineOut = ctx->createOutputDeviceNode();
-	lineOut->getDevice()->updateFormat( audio::Device::Format().framesPerBlock( 64 ) );
+	if( auto dev = lineOut->getDevice() )
+		dev->updateFormat( audio::Device::Format().framesPerBlock( 64 ) );
 	ctx->setOutput( lineOut );
 #endif
 
@@ -136,6 +137,10 @@ void AudioTestsApp::reload()
 void AudioTestsApp::printDefaultOutput()
 {
 	audio::DeviceRef device = audio::Device::getDefaultOutput();
+	if( ! device ) {
+		CI_LOG_W( "No default output device available." );
+		return;
+	}
 
 	CI_LOG_I( "device name: " << device->getName() );
 	console() << "\t input channels: " << device->getNumInputChannels() << endl;
@@ -169,7 +174,10 @@ void AudioTestsApp::keyDown( app::KeyEvent event )
 	}
 	else if( event.getCode() == app::KeyEvent::KEY_SLASH ) {
 		try {
-			audio::master()->setEnabled( ! audio::master()->isEnabled() );
+			auto *ctx = audio::master();
+			auto outDev = dynamic_pointer_cast<audio::OutputDeviceNode>( ctx->getOutputSnapshot() );
+			const bool enabledOrPending = ctx->isEnabled() || ( outDev && outDev->isPendingResume() );
+			ctx->setEnabled( ! enabledOrPending );
 		}
 		catch( const std::exception &exc ) {
 			CI_LOG_E( "Context::setEnabled() failed: " << exc.what() );
@@ -406,10 +414,12 @@ void AudioTestsApp::updateImGui()
 		im::Separator();
 		im::Text( "Audio" );
 
-		bool audioEnabled = audio::master()->isEnabled();
+		auto *ctx = audio::master();
+		auto outDev = dynamic_pointer_cast<audio::OutputDeviceNode>( ctx->getOutputSnapshot() );
+		bool audioEnabled = ctx->isEnabled() || ( outDev && outDev->isPendingResume() );
 		if( im::Checkbox( "enabled ('/')", &audioEnabled ) ) {
 			try {
-				audio::master()->setEnabled( audioEnabled );
+				ctx->setEnabled( audioEnabled );
 			}
 			catch( const std::exception &exc ) {
 				CI_LOG_E( "Context::setEnabled() failed: " << exc.what() );

@@ -84,21 +84,23 @@ DeviceTest::DeviceTest()
 		mSysDefaultOutput = devMgr->getDefaultOutput();
 		mSysDefaultInput = devMgr->getDefaultInput();
 #endif
-		mDevicesChangedConn = devMgr->getSignalDevicesChanged().connect( [this]() {
+		mDevicesChangedConn = devMgr->getSignalDevicesChanged().connect( -1, [this]() {
 			const auto &devs = audio::Device::getDevices();
 #if defined( CINDER_MSW )
 			mSysDefaultOutput = audio::Device::getDefaultOutput();
 			mSysDefaultInput = audio::Device::getDefaultInput();
 #endif
+			connectOutputDeviceParamSignals();
 			logDeviceEvent( "DevicesChanged (" + to_string( devs.size() ) + " active)" );
 		} );
-		mDefaultOutputChangedConn = devMgr->getSignalDefaultOutputChanged().connect( [this]( const audio::DeviceRef &dev ) {
+		mDefaultOutputChangedConn = devMgr->getSignalDefaultOutputChanged().connect( -1, [this]( const audio::DeviceRef &dev ) {
 #if defined( CINDER_MSW )
 			mSysDefaultOutput = dev;
 #endif
+			connectOutputDeviceParamSignals();
 			logDeviceEvent( "DefaultOutputChanged -> " + ( dev ? dev->getName() : string( "(none)" ) ) );
 		} );
-		mDefaultInputChangedConn = devMgr->getSignalDefaultInputChanged().connect( [this]( const audio::DeviceRef &dev ) {
+		mDefaultInputChangedConn = devMgr->getSignalDefaultInputChanged().connect( -1, [this]( const audio::DeviceRef &dev ) {
 #if defined( CINDER_MSW )
 			mSysDefaultInput = dev;
 #endif
@@ -113,11 +115,8 @@ DeviceTest::DeviceTest()
 
 	mGain->connect( mMonitor );
 
-	setOutputDevice( audio::Device::getDefaultOutput() );
-//	setOutputDevice( audio::Device::getDefaultOutput(), 1 );
-	//setOutputDevice( audio::Device::findOutputByName( "1-2 (OCTA-CAPTURE)" ) );
-
-	setInputDevice( audio::Device::getDefaultInput() );
+	setDefaultFollowingOutput();
+	setDefaultFollowingInput();
 	//setInputDevice( audio::Device::getDefaultInput(), 1 );
 	//setupRolandOctaCaptureInputMonitoring();
 
@@ -132,6 +131,94 @@ DeviceTest::DeviceTest()
 
 	//setupInputPulled();
 	//setupIOClean();
+}
+
+void DeviceTest::connectOutputDeviceParamSignals()
+{
+	mParamsWillChangeConn.disconnect();
+	mParamsDidChangeConn.disconnect();
+
+	if( ! mOutputDeviceNode || ! mOutputDeviceNode->getDevice() )
+		return;
+
+	auto dev = mOutputDeviceNode->getDevice();
+	mParamsWillChangeConn = dev->getSignalParamsWillChange().connect( -1,
+		[this] {
+			if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
+				auto d = mOutputDeviceNode->getDevice();
+				logDeviceEvent( "ParamsWillChange: " + d->getName() + " (" + to_string( d->getSampleRate() ) + " Hz, " + to_string( d->getFramesPerBlock() ) + " fpb)" );
+			}
+		} );
+	mParamsDidChangeConn = dev->getSignalParamsDidChange().connect( -1,
+		[this] {
+			CI_LOG_I( "OutputDeviceNode params changed:" );
+			if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
+				auto d = mOutputDeviceNode->getDevice();
+				printDeviceDetails( d );
+				logDeviceEvent( "ParamsDidChange:  " + d->getName() + " (" + to_string( d->getSampleRate() ) + " Hz, " + to_string( d->getFramesPerBlock() ) + " fpb)" );
+			}
+		} );
+}
+
+void DeviceTest::setDefaultFollowingOutput( size_t numChannels )
+{
+	auto ctx = audio::master();
+	ctx->uninitializeAllNodes();
+
+	audio::Node::Format format;
+	if( numChannels )
+		format.channels( numChannels );
+
+	mOutputDeviceNode = ctx->createOutputDeviceNode( format );
+	connectOutputDeviceParamSignals();
+
+	ctx->setOutput( mOutputDeviceNode );
+	mMonitor->connect( mOutputDeviceNode );
+	ctx->initializeAllNodes();
+
+	if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
+		CI_LOG_I( "OutputDeviceNode (following default) device properties: " );
+		printDeviceDetails( mOutputDeviceNode->getDevice() );
+	}
+	else {
+		CI_LOG_W( "OutputDeviceNode (following default) started suspended with no output device." );
+	}
+}
+
+void DeviceTest::setDefaultFollowingInput( size_t numChannels )
+{
+	audio::ScopedEnableNode enableNodeScope( mInputDeviceNode, false );
+
+	if( mInputDeviceNode )
+		mInputDeviceNode->disconnectAllOutputs();
+
+	auto format = audio::Node::Format().autoEnable();
+	if( numChannels )
+		format.channels( numChannels );
+
+	auto mgr = audio::Context::deviceManager();
+	if( ! audio::Device::getDefaultInput() && ( ! mgr || ! mgr->supportsDeviceChangeNotifications() ) ) {
+		mInputDeviceNode.reset();
+		CI_LOG_W( "No default input Device available on this backend." );
+		return;
+	}
+
+	try {
+		mInputDeviceNode = audio::master()->createInputDeviceNode( format );
+	}
+	catch( const audio::AudioDeviceExc &exc ) {
+		mInputDeviceNode.reset();
+		CI_LOG_W( "Could not create default input device node: " << exc.what() );
+		return;
+	}
+
+	if( mInputDeviceNode && mInputDeviceNode->getDevice() ) {
+		CI_LOG_I( "InputDeviceNode (following default) device properties: " );
+		printDeviceDetails( mInputDeviceNode->getDevice() );
+	}
+	else {
+		CI_LOG_W( "InputDeviceNode (following default) started suspended with no input device." );
+	}
 }
 
 void DeviceTest::setOutputDevice( const audio::DeviceRef &device, size_t numChannels )
@@ -156,24 +243,7 @@ void DeviceTest::setOutputDevice( const audio::DeviceRef &device, size_t numChan
 		format.channels( numChannels );
 
 	mOutputDeviceNode = ctx->createOutputDeviceNode( dev, format );
-
-	mParamsWillChangeConn = mOutputDeviceNode->getDevice()->getSignalParamsWillChange().connect( -1,
-							[this] {
-								if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
-									auto d = mOutputDeviceNode->getDevice();
-									logDeviceEvent( "ParamsWillChange: " + d->getName() + " (" + to_string( d->getSampleRate() ) + " Hz, " + to_string( d->getFramesPerBlock() ) + " fpb)" );
-								}
-							} );
-	mParamsDidChangeConn = mOutputDeviceNode->getDevice()->getSignalParamsDidChange().connect( -1,
-							[this] {
-								CI_LOG_I( "OutputDeviceNode params changed:" );
-								if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
-									auto d = mOutputDeviceNode->getDevice();
-									printDeviceDetails( d );
-									logDeviceEvent( "ParamsDidChange:  " + d->getName() + " (" + to_string( d->getSampleRate() ) + " Hz, " + to_string( d->getFramesPerBlock() ) + " fpb)" );
-								}
-							} );
-
+	connectOutputDeviceParamSignals();
 
 	// TODO: if this call is moved to after the mMonitor->connect(), there is a chance that initialization can
 	// take place with samplerate / frames-per-block derived from the default OutputNode (ses default Device)
@@ -880,8 +950,8 @@ void DeviceTest::startLoopbackCheck()
 	if( mLoopbackCheckActive )
 		return;
 
-	if( ! mOutputDeviceNode || ! mInputDeviceNode ) {
-		mStatusMessage = "Loopback check requires both an output and a loopback input (e.g. What U Hear).";
+	if( ! mOutputDeviceNode || ! mOutputDeviceNode->getDevice() || ! mInputDeviceNode || ! mInputDeviceNode->getDevice() ) {
+		mStatusMessage = "Loopback check requires both an active output and a loopback input (e.g. What U Hear).";
 		return;
 	}
 
@@ -974,34 +1044,48 @@ void DeviceTest::updateUI()
 	auto *wasapiMgr = dynamic_cast<audio::msw::DeviceManagerWasapi *>( audio::Context::deviceManager() );
 #endif
 
-	if( mOutputDeviceNode && mOutputDeviceNode->getDevice() ) {
-		auto dev = mOutputDeviceNode->getDevice();
-		const char *activeTag = "";
+	if( mOutputDeviceNode ) {
+		const char *followTag = mOutputDeviceNode->isFollowingDefaultDevice() ? "following default" : "pinned";
+		const char *stateTag = mOutputDeviceNode->isEnabled() ? "enabled"
+			: ( mOutputDeviceNode->isPendingResume() ? "suspended - will resume" : "disabled" );
+		if( auto dev = mOutputDeviceNode->getDevice() ) {
+			const char *activeTag = "";
 #if defined( CINDER_MSW )
-		if( wasapiMgr )
-			activeTag = wasapiMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
+			if( wasapiMgr )
+				activeTag = wasapiMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
 #endif
-		im::Text( "Output: %s (%zuch, %zu Hz, %zu fpb, %s%s)",
-			dev->getName().c_str(), mOutputDeviceNode->getNumChannels(),
-			dev->getSampleRate(), dev->getFramesPerBlock(),
-			mOutputDeviceNode->isEnabled() ? "enabled" : "disabled", activeTag );
+			im::Text( "Output: %s (%zuch, %zu Hz, %zu fpb, %s, %s%s)",
+				dev->getName().c_str(), mOutputDeviceNode->getNumChannels(),
+				dev->getSampleRate(), dev->getFramesPerBlock(),
+				stateTag, followTag, activeTag );
+		}
+		else {
+			im::Text( "Output: (No Device, %s, %s)", followTag, mOutputDeviceNode->isPendingResume() ? "suspended - will resume" : "suspended" );
+		}
 	}
 	else {
 		im::Text( "Output: (none)" );
 	}
 
-	if( mInputDeviceNode && mInputDeviceNode->getDevice() ) {
-		auto dev = mInputDeviceNode->getDevice();
-		const char *activeTag = "";
+	if( mInputDeviceNode ) {
+		const char *followTag = mInputDeviceNode->isFollowingDefaultDevice() ? "following default" : "pinned";
+		const char *stateTag = mInputDeviceNode->isEnabled() ? "enabled"
+			: ( mInputDeviceNode->isPendingResume() ? "suspended - will resume" : "disabled" );
+		if( auto dev = mInputDeviceNode->getDevice() ) {
+			const char *activeTag = "";
 #if defined( CINDER_MSW )
-		if( wasapiMgr )
-			activeTag = wasapiMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
+			if( wasapiMgr )
+				activeTag = wasapiMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
 #endif
-		im::Text( "Input:  %s (%zuch, %zu Hz, %s%s, xruns: %llu/%llu)",
-			dev->getName().c_str(), mInputDeviceNode->getNumChannels(),
-			dev->getSampleRate(),
-			mInputDeviceNode->isEnabled() ? "enabled" : "disabled", activeTag,
-			(unsigned long long)mUnderrunCount, (unsigned long long)mOverrunCount );
+			im::Text( "Input:  %s (%zuch, %zu Hz, %s, %s%s, xruns: %llu/%llu)",
+				dev->getName().c_str(), mInputDeviceNode->getNumChannels(),
+				dev->getSampleRate(),
+				stateTag, followTag, activeTag,
+				(unsigned long long)mUnderrunCount, (unsigned long long)mOverrunCount );
+		}
+		else {
+			im::Text( "Input:  (No Device, %s, %s)", followTag, mInputDeviceNode->isPendingResume() ? "suspended - will resume" : "suspended" );
+		}
 	}
 	else {
 		im::Text( "Input:  (none)" );
@@ -1023,23 +1107,47 @@ void DeviceTest::updateUI()
 		mGain->setValue( gain );
 	}
 
+	if( mOutputDeviceNode ) {
+		bool followOut = mOutputDeviceNode->isFollowingDefaultDevice();
+		if( im::Checkbox( "Follow default output", &followOut ) ) {
+			mOutputDeviceNode->setFollowsDefaultDevice( followOut );
+			connectOutputDeviceParamSignals();
+		}
+	}
+	if( mInputDeviceNode ) {
+		bool followIn = mInputDeviceNode->isFollowingDefaultDevice();
+		im::SameLine();
+		if( im::Checkbox( "Follow default input", &followIn ) ) {
+			mInputDeviceNode->setFollowsDefaultDevice( followIn );
+		}
+	}
+
 #if defined( CINDER_MSW )
 	if( auto *ctxWasapi = dynamic_cast<audio::msw::ContextWasapi *>( ctx ) ) {
 		bool exclusive = ctxWasapi->isExclusiveModeEnabled();
 		if( im::Checkbox( "WASAPI exclusive mode", &exclusive ) ) {
-			const bool wasEnabled = ctx->isEnabled();
+			const bool wasEnabled = ctx->isEnabled() || ( mOutputDeviceNode && mOutputDeviceNode->isPendingResume() );
+			const bool wasFollowingOut = mOutputDeviceNode ? mOutputDeviceNode->isFollowingDefaultDevice() : true;
+			const bool wasFollowingIn = mInputDeviceNode ? mInputDeviceNode->isFollowingDefaultDevice() : true;
 			auto outDev = mOutputDeviceNode ? mOutputDeviceNode->getDevice() : audio::Device::getDefaultOutput();
 			auto inDev = mInputDeviceNode ? mInputDeviceNode->getDevice() : audio::Device::getDefaultInput();
 			ctx->disable();
 			ctxWasapi->setExclusiveModeEnabled( exclusive );
-			try {
-				if( outDev )
+			auto rebuildNodes = [&]() {
+				if( wasFollowingOut )
+					setDefaultFollowingOutput();
+				else if( outDev )
 					setOutputDevice( outDev );
-				if( inDev )
+				if( wasFollowingIn )
+					setDefaultFollowingInput();
+				else if( inDev )
 					setInputDevice( inDev );
 				setupSubTest( mSubTests[mCurrentSubTest] );
+			};
+			try {
+				rebuildNodes();
 				ctx->setEnabled( wasEnabled );
-				if( wasEnabled && ! ctx->isEnabled() )
+				if( wasEnabled && ! ctx->isEnabled() && ! ( mOutputDeviceNode && mOutputDeviceNode->isPendingResume() ) )
 					throw std::runtime_error( "Context failed to start after switching mode" );
 				mStatusMessage = string( "WASAPI exclusive mode: " ) + ( exclusive ? "ON" : "OFF" );
 			}
@@ -1048,13 +1156,9 @@ void DeviceTest::updateUI()
 				CI_LOG_E( "Exclusive mode toggle failed: " << toggleErr );
 				ctxWasapi->setExclusiveModeEnabled( ! exclusive );
 				try {
-					if( outDev )
-						setOutputDevice( outDev );
-					if( inDev )
-						setInputDevice( inDev );
-					setupSubTest( mSubTests[mCurrentSubTest] );
+					rebuildNodes();
 					ctx->setEnabled( wasEnabled );
-					if( wasEnabled && ! ctx->isEnabled() )
+					if( wasEnabled && ! ctx->isEnabled() && ! ( mOutputDeviceNode && mOutputDeviceNode->isPendingResume() ) )
 						throw std::runtime_error( "Context failed to restart" );
 					mStatusMessage = string( "Exclusive mode toggle failed (reverted): " ) + toggleErr;
 				}

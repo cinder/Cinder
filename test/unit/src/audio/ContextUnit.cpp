@@ -1,10 +1,17 @@
 #include "catch.hpp"
 
 #include "cinder/audio/Context.h"
+#include "cinder/audio/DelayNode.h"
 #include "cinder/audio/Device.h"
+#include "cinder/audio/FilterNode.h"
+#include "cinder/audio/GainNode.h"
+#include "cinder/audio/GenNode.h"
+#include "cinder/audio/InputNode.h"
+#include "cinder/audio/MonitorNode.h"
 #include "cinder/audio/Node.h"
 #include "cinder/audio/NodeMath.h"
 #include "cinder/audio/OutputNode.h"
+#include "cinder/audio/SampleRecorderNode.h"
 
 #if defined( CINDER_MSW )
 	#include "cinder/audio/msw/DeviceManagerWasapi.h"
@@ -155,6 +162,9 @@ class MockOutputNode : public OutputNode {
 
 class MockContext : public Context {
   public:
+	using Context::createOutputDeviceNode;
+	using Context::createInputDeviceNode;
+
 	OutputDeviceNodeRef createOutputDeviceNode( const DeviceRef & /*device*/, const Node::Format & /*format*/ ) override
 	{
 		return nullptr;
@@ -172,9 +182,9 @@ class MockContext : public Context {
 		return Context::getOutput();
 	}
 
-	bool callTryDisableOutput( const OutputNode *output, bool *outDidDisable = nullptr )
+	bool callTryDisableOutput( const OutputNode *output, bool *outDidDisable = nullptr, bool markPendingResumeOnDisable = false )
 	{
-		return tryDisableOutput( output, outDidDisable );
+		return tryDisableOutput( output, outDidDisable, markPendingResumeOnDisable );
 	}
 
 	void callRegisterAudioThreadId( const OutputNode *output, std::thread::id id )
@@ -1618,6 +1628,798 @@ TEST_CASE( "audio/DeviceManager" )
 
 		CHECK_FALSE( failed.load() );
 		CHECK( concurrentDevicesChanged == 8 );
+	}
+#endif
+}
+
+namespace {
+
+class RecoveryDeviceManager : public DeviceManager {
+  public:
+	struct Entry {
+		DeviceRef	mDevice;
+		string		mName;
+		size_t		mInChannels = 0;
+		size_t		mOutChannels = 0;
+		size_t		mSampleRate = 48000;
+		size_t		mFramesPerBlock = 512;
+		bool		mActive = true;
+	};
+
+	bool supportsDeviceChangeNotifications() const override { return true; }
+
+	bool isDeviceActive( const DeviceRef &device ) override
+	{
+		if( ! device )
+			return false;
+		auto it = mEntries.find( device->getKey() );
+		return it != mEntries.end() && it->second.mDevice == device && it->second.mActive;
+	}
+
+	const vector<DeviceRef>& getDevices() override
+	{
+		mActiveCache.clear();
+		for( const auto &kv : mEntries ) {
+			if( kv.second.mActive )
+				mActiveCache.push_back( kv.second.mDevice );
+		}
+		return mActiveCache;
+	}
+
+	DeviceRef getDefaultOutput() override
+	{
+		return ( mDefaultOutput && isDeviceActive( mDefaultOutput ) ) ? mDefaultOutput : DeviceRef();
+	}
+
+	DeviceRef getDefaultInput() override
+	{
+		return ( mDefaultInput && isDeviceActive( mDefaultInput ) ) ? mDefaultInput : DeviceRef();
+	}
+
+	string getName( const DeviceRef &device ) override
+	{
+		auto *e = findEntry( device );
+		return e ? e->mName : string();
+	}
+
+	size_t getNumInputChannels( const DeviceRef &device ) override
+	{
+		auto *e = findEntry( device );
+		return e ? e->mInChannels : 0;
+	}
+
+	size_t getNumOutputChannels( const DeviceRef &device ) override
+	{
+		auto *e = findEntry( device );
+		return e ? e->mOutChannels : 0;
+	}
+
+	size_t getSampleRate( const DeviceRef &device ) override
+	{
+		auto *e = findEntry( device );
+		return e ? e->mSampleRate : 0;
+	}
+
+	size_t getFramesPerBlock( const DeviceRef &device ) override
+	{
+		auto *e = findEntry( device );
+		return e ? e->mFramesPerBlock : 0;
+	}
+
+	void setSampleRate( const DeviceRef &device, size_t sampleRate ) override
+	{
+		if( auto *e = findEntry( device ) ) {
+			e->mSampleRate = sampleRate;
+			clearCachedValues( device );
+		}
+	}
+
+	void setFramesPerBlock( const DeviceRef &device, size_t framesPerBlock ) override
+	{
+		if( auto *e = findEntry( device ) ) {
+			e->mFramesPerBlock = framesPerBlock;
+			clearCachedValues( device );
+		}
+	}
+
+	DeviceRef addFakeDevice( const string &key, const string &name, size_t inCh, size_t outCh, size_t sr, size_t fpb, bool active = true )
+	{
+		DeviceRef dev = createDevice( key, name );
+		mEntries[key] = Entry{ dev, name, inCh, outCh, sr, fpb, active };
+		return dev;
+	}
+
+	void setDeviceActive( const DeviceRef &device, bool active )
+	{
+		if( auto *e = findEntry( device ) )
+			e->mActive = active;
+	}
+
+	void setDefaultOutputDevice( const DeviceRef &device )
+	{
+		mDefaultOutput = device;
+	}
+
+	void setDefaultInputDevice( const DeviceRef &device )
+	{
+		mDefaultInput = device;
+	}
+
+	void notifyDevicesChanged()
+	{
+		mSignalDevicesChanged->emit();
+	}
+
+	void notifyDefaultOutputChanged()
+	{
+		mSignalDefaultOutputChanged->emit( getDefaultOutput() );
+	}
+
+	void notifyDefaultInputChanged()
+	{
+		mSignalDefaultInputChanged->emit( getDefaultInput() );
+	}
+
+	void simulateFormatChange( const DeviceRef &device, size_t newSr, size_t newFpb )
+	{
+		emitDeviceParamsWillChange( device );
+		if( auto *e = findEntry( device ) ) {
+			e->mSampleRate = newSr;
+			e->mFramesPerBlock = newFpb;
+			clearCachedValues( device );
+		}
+		emitDeviceParamsDidChange( device );
+	}
+
+  private:
+	Entry* findEntry( const DeviceRef &device )
+	{
+		if( ! device )
+			return nullptr;
+		auto it = mEntries.find( device->getKey() );
+		if( it == mEntries.end() || it->second.mDevice != device )
+			return nullptr;
+		return &it->second;
+	}
+
+	map<string, Entry>	mEntries;
+	vector<DeviceRef>	mActiveCache;
+	DeviceRef			mDefaultOutput;
+	DeviceRef			mDefaultInput;
+};
+
+class RecoveryOutputDeviceNode : public OutputDeviceNode {
+  public:
+	explicit RecoveryOutputDeviceNode( const DeviceRef &device, const Format &format = Format() )
+		: OutputDeviceNode( device, format )
+	{}
+
+	bool renderOneBlock()
+	{
+		auto ctx = getContext();
+		if( ! ctx || ! isDeviceClientHealthy() )
+			return false;
+
+		lock_guard<mutex> lock( ctx->getMutex() );
+		ctx->preProcess();
+		auto buf = getInternalBuffer();
+		if( ! buf || buf->isEmpty() ) {
+			ctx->abortProcess();
+			return false;
+		}
+		buf->zero();
+		pullInputs( buf );
+		mLastSample = buf->getChannel( 0 )[0];
+		ctx->postProcess();
+		return true;
+	}
+
+	void simulateClientLoss()
+	{
+		mClientLost.store( true );
+		if( auto ctx = getContext() )
+			ctx->disable();
+		markPendingResume();
+	}
+
+	atomic<bool>	mClientLost{ false };
+	atomic<int>		mInitCount{ 0 };
+	atomic<int>		mEnableCount{ 0 };
+	float			mLastSample = 0.0f;
+
+  protected:
+	bool supportsProcessInPlace() const override { return false; }
+	bool isDeviceClientHealthy() const override
+	{
+		auto dev = getDevice();
+		auto mgr = Context::getDeviceManagerShared();
+		return dev != nullptr && ( ! mgr || mgr->isDeviceActive( dev ) ) && isInitialized() && ! mClientLost.load();
+	}
+
+	void initialize() override
+	{
+		auto dev = getDevice();
+		auto mgr = Context::getDeviceManagerShared();
+		if( ! dev || ( mgr && ! mgr->isDeviceActive( dev ) ) ) {
+			mClientLost.store( true );
+			return;
+		}
+		mClientLost.store( false );
+		mInitCount.fetch_add( 1 );
+	}
+
+	void uninitialize() override
+	{
+		mClientLost.store( true );
+	}
+
+	void enableProcessing() override
+	{
+		if( ! isDeviceClientHealthy() ) {
+			markPendingResume();
+			clearEnabledState();
+			return;
+		}
+		mEnableCount.fetch_add( 1 );
+	}
+
+	void disableProcessing() override {}
+};
+
+class RecoveryInputDeviceNode : public InputDeviceNode {
+  public:
+	explicit RecoveryInputDeviceNode( const DeviceRef &device, const Format &format = Format() )
+		: InputDeviceNode( device, format )
+	{}
+
+	void simulateClientLoss()
+	{
+		mClientLost.store( true );
+		disable();
+		markPendingResume();
+	}
+
+	atomic<bool>	mClientLost{ false };
+	atomic<int>		mInitCount{ 0 };
+	atomic<int>		mEnableCount{ 0 };
+	size_t			mForcedNegotiatedChannels = 0;
+
+  protected:
+	bool supportsProcessInPlace() const override { return false; }
+	bool isDeviceClientHealthy() const override
+	{
+		auto dev = getDevice();
+		auto mgr = Context::getDeviceManagerShared();
+		return dev != nullptr && ( ! mgr || mgr->isDeviceActive( dev ) ) && isInitialized() && ! mClientLost.load();
+	}
+
+	void initialize() override
+	{
+		auto dev = getDevice();
+		auto mgr = Context::getDeviceManagerShared();
+		if( ! dev || ( mgr && ! mgr->isDeviceActive( dev ) ) ) {
+			mClientLost.store( true );
+			return;
+		}
+		mClientLost.store( false );
+		mInitCount.fetch_add( 1 );
+		if( mForcedNegotiatedChannels > 0 && mForcedNegotiatedChannels != getNumChannels() ) {
+			setNumChannels( mForcedNegotiatedChannels );
+			setupProcessWithSumming();
+		}
+	}
+
+	void uninitialize() override
+	{
+		mClientLost.store( true );
+	}
+
+	void enableProcessing() override
+	{
+		if( ! isDeviceClientHealthy() ) {
+			markPendingResume();
+			clearEnabledState();
+			return;
+		}
+		mEnableCount.fetch_add( 1 );
+	}
+
+	void disableProcessing() override {}
+	void process( Buffer *buffer ) override { buffer->zero(); }
+};
+
+class RecoveryContext : public Context {
+  public:
+	using Context::createOutputDeviceNode;
+	using Context::createInputDeviceNode;
+
+	OutputDeviceNodeRef createOutputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() ) override
+	{
+		return makeNode( new RecoveryOutputDeviceNode( device, format ) );
+	}
+
+	InputDeviceNodeRef createInputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() ) override
+	{
+		return makeNode( new RecoveryInputDeviceNode( device, format ) );
+	}
+
+	bool callTryDisableOutput( const OutputNode *output, bool *outDidDisable = nullptr, bool markPendingResumeOnDisable = false )
+	{
+		return tryDisableOutput( output, outDidDisable, markPendingResumeOnDisable );
+	}
+};
+
+struct ScopedMasterOverride {
+	RecoveryContext*		mCtx = nullptr;
+	RecoveryDeviceManager*	mMgr = nullptr;
+
+	ScopedMasterOverride()
+	{
+		mCtx = new RecoveryContext();
+		mMgr = new RecoveryDeviceManager();
+		Context::setMaster( mCtx, mMgr );
+	}
+
+	~ScopedMasterOverride()
+	{
+		Context::setMaster( nullptr, nullptr );
+	}
+};
+
+} // anonymous namespace
+
+TEST_CASE( "audio/DeviceRecovery" )
+{
+	SECTION( "default-following output switches A -> B -> none -> B with continuous processed seconds" )
+	{
+		ScopedMasterOverride env;
+		auto devA = env.mMgr->addFakeDevice( "out-a", "Headphones A", 0, 2, 48000, 480 );
+		auto devB = env.mMgr->addFakeDevice( "out-b", "Monitor B", 0, 2, 44100, 441 );
+		env.mMgr->setDefaultOutputDevice( devA );
+
+		auto out = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode() );
+		REQUIRE( out );
+		CHECK( out->isFollowingDefaultDevice() );
+		CHECK( out->getDevice() == devA );
+
+		auto osc = env.mCtx->makeNode( new GenSineNode( 440.0f, Node::Format().autoEnable() ) );
+		osc >> out;
+		env.mCtx->setOutput( out );
+		env.mCtx->enable();
+
+		REQUIRE( env.mCtx->isEnabled() );
+		REQUIRE( env.mCtx->getSampleRate() == 48000 );
+		REQUIRE( out->renderOneBlock() ); // +0.01s
+		CHECK( env.mCtx->getNumProcessedSeconds() == Approx( 0.01 ).margin( 1e-6 ) );
+
+		// Switch default to devB (44.1 kHz, 441 fpb)
+		env.mMgr->setDefaultOutputDevice( devB );
+		env.mMgr->notifyDefaultOutputChanged();
+
+		CHECK( out->getDevice() == devB );
+		CHECK( env.mCtx->isEnabled() );
+		CHECK( env.mCtx->getSampleRate() == 44100 );
+		CHECK( env.mCtx->getFramesPerBlock() == 441 );
+
+		// Schedule event 0.01s from now at 44.1 kHz and verify continuous seconds
+		int fired = 0;
+		env.mCtx->scheduleEvent( env.mCtx->getNumProcessedSeconds() + 0.01, out, true, [&]() { fired++; } );
+		REQUIRE( out->renderOneBlock() ); // +0.01s -> 0.02s
+		CHECK( env.mCtx->getNumProcessedSeconds() == Approx( 0.02 ).margin( 1e-6 ) );
+		REQUIRE( out->renderOneBlock() ); // fires scheduled event
+		CHECK( fired == 1 );
+		CHECK( env.mCtx->getNumProcessedSeconds() == Approx( 0.03 ).margin( 1e-6 ) );
+
+		// Unplug all outputs -> suspended with pending resume; printGraphToString() must not crash
+		env.mMgr->setDeviceActive( devA, false );
+		env.mMgr->setDeviceActive( devB, false );
+		env.mMgr->setDefaultOutputDevice( nullptr );
+		env.mMgr->notifyDevicesChanged();
+		env.mMgr->notifyDefaultOutputChanged();
+
+		CHECK_FALSE( env.mCtx->isEnabled() );
+		CHECK( out->isSuspended() );
+		CHECK( out->isPendingResume() );
+		CHECK_NOTHROW( env.mCtx->printGraphToString() );
+
+		// Replug devB -> auto-resumes
+		env.mMgr->setDeviceActive( devB, true );
+		env.mMgr->setDefaultOutputDevice( devB );
+		env.mMgr->notifyDevicesChanged();
+		env.mMgr->notifyDefaultOutputChanged();
+
+		CHECK( env.mCtx->isEnabled() );
+		CHECK_FALSE( out->isSuspended() );
+		CHECK_FALSE( out->isPendingResume() );
+		CHECK( out->getDevice() == devB );
+	}
+
+	SECTION( "zero-device suspended startup auto-resumes on hot-plug and honors explicit disable" )
+	{
+		ScopedMasterOverride env;
+
+		auto out = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode() );
+		REQUIRE( out );
+		CHECK( out->getDevice() == nullptr );
+		CHECK( out->isSuspended() );
+
+		env.mCtx->setOutput( out );
+		env.mCtx->enable();
+		CHECK_FALSE( env.mCtx->isEnabled() );
+		CHECK( out->isPendingResume() );
+
+		// Explicit disable while suspended cancels auto-resume
+		env.mCtx->disable();
+		CHECK_FALSE( out->isPendingResume() );
+
+		auto devA = env.mMgr->addFakeDevice( "out-hot", "USB DAC", 0, 2, 48000, 480 );
+		env.mMgr->setDefaultOutputDevice( devA );
+		env.mMgr->notifyDevicesChanged();
+		env.mMgr->notifyDefaultOutputChanged();
+
+		CHECK( out->getDevice() == devA );
+		CHECK_FALSE( env.mCtx->isEnabled() );
+
+		// Now enable, unplug, and replug -> auto-resumes because user did not disable
+		env.mCtx->enable();
+		REQUIRE( env.mCtx->isEnabled() );
+
+		env.mMgr->setDeviceActive( devA, false );
+		env.mMgr->setDefaultOutputDevice( nullptr );
+		env.mMgr->notifyDevicesChanged();
+		CHECK_FALSE( env.mCtx->isEnabled() );
+		CHECK( out->isPendingResume() );
+
+		env.mMgr->setDeviceActive( devA, true );
+		env.mMgr->setDefaultOutputDevice( devA );
+		env.mMgr->notifyDevicesChanged();
+		CHECK( env.mCtx->isEnabled() );
+		CHECK_FALSE( out->isPendingResume() );
+	}
+
+	SECTION( "pinned output ignores unrelated default changes and recovers on DevicesChanged" )
+	{
+		ScopedMasterOverride env;
+		auto devA = env.mMgr->addFakeDevice( "pin-a", "Pinned A", 0, 2, 48000, 480 );
+		auto devB = env.mMgr->addFakeDevice( "pin-b", "Other B", 0, 2, 48000, 480 );
+		env.mMgr->setDefaultOutputDevice( devA );
+
+		auto out = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode( devA ) );
+		REQUIRE( out );
+		CHECK_FALSE( out->isFollowingDefaultDevice() );
+		env.mCtx->setOutput( out );
+		env.mCtx->enable();
+		REQUIRE( env.mCtx->isEnabled() );
+
+		// Changing default to B does not move pinned output A
+		env.mMgr->setDefaultOutputDevice( devB );
+		env.mMgr->notifyDefaultOutputChanged();
+		CHECK( out->getDevice() == devA );
+		CHECK( env.mCtx->isEnabled() );
+
+		// Simulate transient WASAPI client loss while A is still active -> recovers on next DevicesChanged
+		out->simulateClientLoss();
+		CHECK( out->isPendingResume() );
+		CHECK( out->isSuspended() );
+
+		env.mMgr->notifyDevicesChanged();
+		CHECK( env.mCtx->isEnabled() );
+		CHECK_FALSE( out->isSuspended() );
+		CHECK( out->getDevice() == devA );
+	}
+
+	SECTION( "default-following input stays closed when idle and rebuilds graph cleanly on switch or loss" )
+	{
+		ScopedMasterOverride env;
+		auto outDev = env.mMgr->addFakeDevice( "out-main", "Speakers", 0, 2, 48000, 480 );
+		auto inA = env.mMgr->addFakeDevice( "in-a", "Mic A", 1, 0, 48000, 480 );
+		auto inB = env.mMgr->addFakeDevice( "in-b", "Interface B", 2, 0, 48000, 480 );
+		env.mMgr->setDefaultOutputDevice( outDev );
+		env.mMgr->setDefaultInputDevice( inA );
+
+		auto out = env.mCtx->createOutputDeviceNode();
+		env.mCtx->setOutput( out );
+
+		auto in = dynamic_pointer_cast<RecoveryInputDeviceNode>( env.mCtx->createInputDeviceNode() );
+		REQUIRE( in );
+		CHECK( in->isFollowingDefaultDevice() );
+		CHECK( in->getDevice() == inA );
+		CHECK( in->mInitCount.load() == 0 );
+
+		// While idle (never initialized/enabled), switching default rebinds without opening hardware
+		env.mMgr->setDefaultInputDevice( inB );
+		env.mMgr->notifyDefaultInputChanged();
+		CHECK( in->getDevice() == inB );
+		CHECK( in->mInitCount.load() == 0 );
+
+		// Connect downstream node, enable output + input, and verify negotiated channels
+		auto monitor = env.mCtx->makeNode( new MonitorNode( MonitorNode::Format().windowSize( 256 ) ) );
+		in->mForcedNegotiatedChannels = 1; // simulate driver negotiating mono
+		in >> monitor >> out;
+		env.mCtx->enable();
+		in->enable();
+		REQUIRE( env.mCtx->isEnabled() );
+		REQUIRE( in->isEnabled() );
+		CHECK( in->getNumChannels() == 1 );
+
+		// Unplug inB with inA active -> rebuilds graph onto inA and keeps output playing
+		env.mMgr->setDeviceActive( inB, false );
+		env.mMgr->setDefaultInputDevice( inA );
+		env.mMgr->notifyDevicesChanged();
+		env.mMgr->notifyDefaultInputChanged();
+		CHECK( in->getDevice() == inA );
+		CHECK( in->isEnabled() );
+		CHECK( env.mCtx->isEnabled() );
+
+		// Simulate client loss -> DevicesChanged rebuilds and resumes
+		in->simulateClientLoss();
+		CHECK( in->isPendingResume() );
+		env.mMgr->notifyDevicesChanged();
+		CHECK( in->isEnabled() );
+		CHECK_FALSE( in->isSuspended() );
+		CHECK( env.mCtx->isEnabled() );
+	}
+
+	SECTION( "format change rebuilds DSP nodes cleanly without duplicate buffers or crashes" )
+	{
+		ScopedMasterOverride env;
+		auto devA = env.mMgr->addFakeDevice( "fmt-a", "DAC", 0, 2, 48000, 480 );
+		env.mMgr->setDefaultOutputDevice( devA );
+
+		auto out = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode() );
+		auto osc = env.mCtx->makeNode( new GenSineNode( 440.0f, Node::Format().autoEnable() ) );
+		auto lpf = env.mCtx->makeNode( new FilterLowPassNode( Node::Format().autoEnable() ) );
+		lpf->setCutoffFreq( 1000.0f );
+		auto delay = env.mCtx->makeNode( new DelayNode( Node::Format().autoEnable() ) );
+		delay->setMaxDelaySeconds( 0.5f );
+		delay->setDelaySeconds( 0.1f );
+		auto monitor = env.mCtx->makeNode( new MonitorNode() );
+
+		osc >> lpf >> delay >> monitor >> out;
+		env.mCtx->setOutput( out );
+		env.mCtx->enable();
+
+		REQUIRE( out->renderOneBlock() );
+		CHECK( monitor->getWindowSize() == 480 );
+
+		// Change sample rate and block size from 48 kHz / 480 fpb -> 96 kHz / 960 fpb
+		auto mod = env.mCtx->makeNode( new GenSineNode( 200.0f, Node::Format().autoEnable() ) );
+		auto modGain = env.mCtx->makeNode( new GainNode( Node::Format().autoEnable() ) );
+		modGain->getParam()->setProcessor( mod );
+		monitor >> modGain >> out;
+
+		env.mMgr->simulateFormatChange( devA, 96000, 960 );
+
+		CHECK( env.mCtx->isEnabled() );
+		CHECK( env.mCtx->getSampleRate() == 96000 );
+		CHECK( env.mCtx->getFramesPerBlock() == 960 );
+		CHECK( mod->isInitialized() );
+		CHECK( out->renderOneBlock() );
+		CHECK( monitor->getBuffer().getNumChannels() == 1 );
+		CHECK( monitor->getWindowSize() == 960 );
+
+		// Shrink block size 960 -> 240 with a pending scheduled event: frame range must stay bounded without underflow
+		int shrunkFired = 0;
+		env.mCtx->scheduleEvent( env.mCtx->getNumProcessedSeconds() + 0.005, out, true, [&]() { shrunkFired++; } );
+		env.mMgr->simulateFormatChange( devA, 96000, 240 );
+		REQUIRE( out->renderOneBlock() ); // +0.0025s
+		REQUIRE( out->renderOneBlock() ); // +0.005s
+		REQUIRE( out->renderOneBlock() ); // fires scheduled event
+		CHECK( shrunkFired == 1 );
+	}
+
+	SECTION( "USB headset: mic change while output is suspended preserves output pending-resume" )
+	{
+		ScopedMasterOverride env;
+		auto headsetOut = env.mMgr->addFakeDevice( "usb-out", "USB Headset Out", 0, 2, 48000, 480 );
+		auto headsetIn = env.mMgr->addFakeDevice( "usb-in", "USB Headset Mic", 1, 0, 48000, 480 );
+		auto otherIn = env.mMgr->addFakeDevice( "desk-in", "Desk Mic", 1, 0, 48000, 480 );
+		env.mMgr->setDefaultOutputDevice( headsetOut );
+		env.mMgr->setDefaultInputDevice( headsetIn );
+
+		auto out = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode() );
+		auto in = dynamic_pointer_cast<RecoveryInputDeviceNode>( env.mCtx->createInputDeviceNode() );
+		env.mCtx->setOutput( out );
+		in >> out;
+		env.mCtx->enable();
+		in->enable();
+		REQUIRE( env.mCtx->isEnabled() );
+		REQUIRE( in->isEnabled() );
+
+		// 1. Output disappears first -> output becomes suspended & pending resume
+		env.mMgr->setDeviceActive( headsetOut, false );
+		env.mMgr->setDefaultOutputDevice( nullptr );
+		env.mMgr->notifyDevicesChanged();
+		env.mMgr->notifyDefaultOutputChanged();
+		REQUIRE_FALSE( env.mCtx->isEnabled() );
+		REQUIRE( out->isPendingResume() );
+
+		// 2. Mic switches to desk mic while output is suspended -> must NOT cancel output's pending-resume
+		env.mMgr->setDeviceActive( headsetIn, false );
+		env.mMgr->setDefaultInputDevice( otherIn );
+		env.mMgr->notifyDevicesChanged();
+		env.mMgr->notifyDefaultInputChanged();
+		CHECK( in->getDevice() == otherIn );
+		CHECK( out->isPendingResume() );
+
+		// 3. Reconnect headset output -> playback automatically resumes
+		env.mMgr->setDeviceActive( headsetOut, true );
+		env.mMgr->setDefaultOutputDevice( headsetOut );
+		env.mMgr->notifyDevicesChanged();
+		env.mMgr->notifyDefaultOutputChanged();
+		CHECK( env.mCtx->isEnabled() );
+		CHECK_FALSE( out->isPendingResume() );
+	}
+
+	SECTION( "invalidating an explicitly disabled output does not auto-restart playback" )
+	{
+		ScopedMasterOverride env;
+		auto devA = env.mMgr->addFakeDevice( "out-a", "Speakers", 0, 2, 48000, 480 );
+		env.mMgr->setDefaultOutputDevice( devA );
+
+		auto out = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode() );
+		env.mCtx->setOutput( out );
+		env.mCtx->enable();
+		REQUIRE( env.mCtx->isEnabled() );
+
+		// User explicitly disables playback
+		env.mCtx->disable();
+		REQUIRE_FALSE( env.mCtx->isEnabled() );
+		REQUIRE_FALSE( out->isPendingResume() );
+
+		// Stopped client is invalidated later (simulating render thread WAIT_TIMEOUT polling GetCurrentPadding)
+		bool didDisable = true;
+		out->mClientLost.store( true );
+		CHECK( env.mCtx->callTryDisableOutput( out.get(), &didDisable, /*markPendingResumeOnDisable=*/true ) );
+		CHECK_FALSE( didDisable );
+		CHECK_FALSE( out->isPendingResume() );
+
+		// Subsequent DevicesChanged must leave playback disabled
+		env.mMgr->notifyDevicesChanged();
+		CHECK_FALSE( env.mCtx->isEnabled() );
+		CHECK_FALSE( out->isPendingResume() );
+	}
+
+	SECTION( "setOutput replacement while enabled transitions cleanly to new output" )
+	{
+		ScopedMasterOverride env;
+		auto devA = env.mMgr->addFakeDevice( "out-a", "Speakers A", 0, 2, 48000, 480 );
+		auto devB = env.mMgr->addFakeDevice( "out-b", "Speakers B", 0, 2, 44100, 441 );
+
+		auto outA = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode( devA ) );
+		auto outB = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode( devB ) );
+		env.mCtx->setOutput( outA );
+		env.mCtx->enable();
+		REQUIRE( env.mCtx->isEnabled() );
+		REQUIRE( outA->isEnabled() );
+
+		// Directly replace active output with a normal (non-autoEnable) output without calling disable() first
+		env.mCtx->setOutput( outB );
+		CHECK_FALSE( outA->isEnabled() );
+		CHECK( outB->isEnabled() );
+		CHECK( env.mCtx->isEnabled() );
+		CHECK( env.mCtx->getSampleRate() == 44100 );
+		CHECK( outB->renderOneBlock() );
+
+		env.mCtx->disable();
+		CHECK_FALSE( env.mCtx->isEnabled() );
+		CHECK_FALSE( outB->isEnabled() );
+	}
+
+	SECTION( "uninitializeAllNodes uninitializes output before upstream nodes" )
+	{
+		vector<string> order;
+
+		class TrackedOut : public MockOutputNode {
+		  public:
+			explicit TrackedOut( vector<string> &o ) : mOrder( o ) {}
+			vector<string> &mOrder;
+		  protected:
+			void uninitialize() override { mOrder.push_back( "output" ); MockOutputNode::uninitialize(); }
+		};
+		class TrackedUpstream : public Node {
+		  public:
+			explicit TrackedUpstream( vector<string> &o ) : Node( Format().autoEnable() ), mOrder( o ) {}
+			vector<string> &mOrder;
+		  protected:
+			void uninitialize() override { mOrder.push_back( "upstream" ); }
+		};
+
+		auto ctx = make_shared<MockContext>();
+		auto out = ctx->makeNode( new TrackedOut( order ) );
+		auto up = ctx->makeNode( new TrackedUpstream( order ) );
+		ctx->setOutput( out );
+		up >> out;
+		ctx->initializeAllNodes();
+
+		ctx->uninitializeAllNodes();
+		REQUIRE( order.size() == 2 );
+		CHECK( order[0] == "output" );
+		CHECK( order[1] == "upstream" );
+	}
+
+	SECTION( "rebuild preserves BufferRecorderNode audio, custom GenTableNode wavetable, and chained Param subgraphs" )
+	{
+		ScopedMasterOverride env;
+		auto devA = env.mMgr->addFakeDevice( "dsp-a", "DAC", 0, 2, 48000, 480 );
+		env.mMgr->setDefaultOutputDevice( devA );
+
+		auto out = dynamic_pointer_cast<RecoveryOutputDeviceNode>( env.mCtx->createOutputDeviceNode() );
+		auto tableNode = env.mCtx->makeNode( new GenTableNode( 440.0f, Node::Format().autoEnable() ) );
+		auto customTable = make_shared<WaveTable>( 48000, 256 );
+		customTable->fillSine();
+		vector<float> customSamples( 256, 0.75f );
+		customTable->copyFrom( customSamples.data() );
+		tableNode->setWaveTable( customTable );
+
+		// Chained Param modulation: lfo -> lfoGain -> carrierGain's Param
+		auto lfo = env.mCtx->makeNode( new GenSineNode( 5.0f, Node::Format().autoEnable() ) );
+		auto lfoGain = env.mCtx->makeNode( new GainNode( 0.5f, Node::Format().autoEnable() ) );
+		lfo >> lfoGain;
+
+		auto carrierGain = env.mCtx->makeNode( new GainNode( Node::Format().autoEnable() ) );
+		carrierGain->getParam()->setProcessor( lfoGain );
+
+		auto recorder = env.mCtx->makeNode( new BufferRecorderNode( 4800 ) );
+		tableNode >> carrierGain >> recorder >> out;
+
+		env.mCtx->setOutput( out );
+		env.mCtx->enable();
+		recorder->start();
+		REQUIRE( out->renderOneBlock() );
+		const size_t posBefore = recorder->getWritePosition();
+		REQUIRE( posBefore == 480 );
+		auto copyBefore = recorder->getRecordedCopy();
+		const float firstSampleBefore = copyBefore->getChannel( 0 )[0];
+
+		// Format change 48 kHz / 480 fpb -> 96 kHz / 960 fpb
+		env.mMgr->simulateFormatChange( devA, 96000, 960 );
+
+		// 1. Recorder preserved previously recorded samples and write position
+		CHECK( recorder->getWritePosition() == posBefore );
+		auto copyAfter = recorder->getRecordedCopy();
+		CHECK( copyAfter->getChannel( 0 )[0] == Approx( firstSampleBefore ) );
+
+		// 2. Custom GenTableNode wavetable preserved its user data and updated sample rate
+		CHECK( tableNode->getWaveTable() == customTable );
+		CHECK( customTable->getSampleRate() == 96000 );
+		vector<float> tableOut( 256, 0.0f );
+		customTable->copyTo( tableOut.data() );
+		CHECK( tableOut[0] == Approx( 0.75f ) );
+
+		// 3. Entire chained Param modulation subgraph reinitialized and Param internal buffer pre-resized to 960 before render
+		CHECK( lfo->isInitialized() );
+		CHECK( lfoGain->isInitialized() );
+		CHECK( carrierGain->getParam()->getValueArrayLength() == 960 );
+		CHECK( out->renderOneBlock() );
+	}
+
+#if defined( CINDER_MSW )
+	SECTION( "DeviceManagerWasapi::notifyStreamInvalidated emits DevicesChanged even with identical topology" )
+	{
+		using TestAccess = msw::DeviceManagerWasapiTestAccess;
+		using Usage = TestAccess::DeviceInfo::Usage;
+
+		TestAccess::ScanResult scan;
+		scan.mSucceeded = true;
+		scan.mScannedDevices = {
+			TestAccess::makeEndpoint( "ep-same", L"ep-same", "Same Speakers", Usage::OUTPUT, 2, 48000, 480, 16, 0x3 )
+		};
+		scan.mDefaultOutputKey = "ep-same";
+
+		auto mgr = TestAccess::create( [&]() { return scan; } );
+		int devicesChanged = 0;
+		auto conn = mgr->getSignalDevicesChanged().connect( [&]() { devicesChanged++; } );
+
+		// Prime baseline
+		REQUIRE( mgr->getDevices().size() == 1 );
+		CHECK( devicesChanged == 0 );
+
+		// Simulate rapid unplug+replug inside debounce window where scan returns identical metadata
+		mgr->notifyStreamInvalidated();
+		REQUIRE( TestAccess::waitForPendingDispatch( *mgr ) );
+		mgr->pollNotifications();
+		CHECK( devicesChanged == 1 );
 	}
 #endif
 }
