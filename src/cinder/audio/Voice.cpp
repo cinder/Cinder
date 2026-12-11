@@ -103,8 +103,10 @@ void MixerImpl::addVoice( const VoiceRef &source, const Voice::Options &options 
 
 	source->getInputNode() >> bus.mGain >> bus.mPan;
 
-	if( options.getConnectToMaster() )
-		bus.mPan >> ctx->getOutput();
+	if( options.getConnectToMaster() ) {
+		if( auto out = ctx->getOutputCopy() )
+			bus.mPan >> out;
+	}
 }
 
 void MixerImpl::removeVoice( size_t busId )

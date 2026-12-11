@@ -95,22 +95,26 @@ void SamplePlayerNode::setLoopEndTime( double positionSeconds )
 
 double SamplePlayerNode::getReadPositionTime() const
 {
-	return (double)mReadPos / (double)getSampleRate();
+	const size_t sr = getSampleRate();
+	return sr > 0 ? (double)mReadPos / (double)sr : 0.0;
 }
 
 double SamplePlayerNode::getLoopBeginTime() const
 {
-	return (double)mLoopBegin / (double)getSampleRate();
+	const size_t sr = getSampleRate();
+	return sr > 0 ? (double)mLoopBegin / (double)sr : 0.0;
 }
 
 double SamplePlayerNode::getLoopEndTime() const
 {
-	return (double)mLoopEnd / (double)getSampleRate();
+	const size_t sr = getSampleRate();
+	return sr > 0 ? (double)mLoopEnd / (double)sr : 0.0;
 }
 
 double SamplePlayerNode::getNumSeconds() const
 {
-	return (double)mNumFrames / (double)getSampleRate();
+	const size_t sr = getSampleRate();
+	return sr > 0 ? (double)mNumFrames / (double)sr : 0.0;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -150,14 +154,17 @@ void BufferPlayerNode::seek( size_t readPositionFrames )
 
 void BufferPlayerNode::setBuffer( const BufferRef &buffer )
 {
-	lock_guard<mutex> lock( getContext()->getMutex() );
+	auto ctx = getContext();
+	unique_ptr<Context::ScopedGraphLock> lock;
+	if( ctx )
+		lock = make_unique<Context::ScopedGraphLock>( ctx.get() );
 
 	if( buffer ) {
 		if( getNumChannels() != buffer->getNumChannels() ) {
 			setNumChannels( buffer->getNumChannels() );
 			configureConnections();
 		}
-		
+
 		mNumFrames = buffer->getNumFrames();
 	}
 	else
@@ -172,8 +179,10 @@ void BufferPlayerNode::setBuffer( const BufferRef &buffer )
 
 void BufferPlayerNode::loadBuffer( const SourceFileRef &sourceFile )
 {
+	if( ! sourceFile )
+		return;
 	size_t sampleRate = getSampleRate();
-	if( sampleRate == sourceFile->getSampleRate() )
+	if( sampleRate == 0 || sampleRate == sourceFile->getSampleRate() )
 		setBuffer( sourceFile->loadBuffer() );
 	else {
 		auto sf = sourceFile->cloneWithSampleRate( sampleRate );
@@ -183,6 +192,8 @@ void BufferPlayerNode::loadBuffer( const SourceFileRef &sourceFile )
 
 void BufferPlayerNode::process( Buffer *buffer )
 {
+	if( ! mBuffer )
+		return;
 	const auto &frameRange = getProcessFramesRange();
 
 	size_t readPos = mReadPos;
@@ -243,27 +254,49 @@ FilePlayerNode::~FilePlayerNode()
 
 void FilePlayerNode::initialize()
 {
+	mRingBuffers.clear();
 	if( mSourceFile ) {
-		// Ensure the SourceFile's output samplerate matches ours.
-		size_t sampleRate = getSampleRate();
-		if( mSourceFile->getSampleRate() != sampleRate )
-			mSourceFile = mSourceFile->cloneWithSampleRate( sampleRate );
+		// Ensure the SourceFile's output samplerate matches ours (skip if suspended at 0 Hz).
+		const size_t sampleRate = getSampleRate();
+		if( sampleRate == 0 )
+			return;
 
-		mNumFrames = mSourceFile->getNumFrames();
+		const size_t prevSampleRate = mSourceFile->getSampleRate();
+		if( prevSampleRate != sampleRate ) {
+			mSourceFile = mSourceFile->cloneWithSampleRate( sampleRate );
+			const size_t newNumFrames = mSourceFile->getNumFrames();
+			if( prevSampleRate > 0 ) {
+				const double scale = static_cast<double>( sampleRate ) / static_cast<double>( prevSampleRate );
+				mReadPos.store( std::min<size_t>( newNumFrames, static_cast<size_t>( std::llround( mReadPos.load() * scale ) ) ) );
+				mLoopBegin.store( std::min<size_t>( newNumFrames, static_cast<size_t>( std::llround( mLoopBegin.load() * scale ) ) ) );
+				mLoopEnd.store( std::min<size_t>( newNumFrames, static_cast<size_t>( std::llround( mLoopEnd.load() * scale ) ) ) );
+			}
+			mNumFrames = newNumFrames;
+			mSourceFile->seek( mReadPos.load() );
+		}
+		else {
+			mNumFrames = mSourceFile->getNumFrames();
+			mSourceFile->seek( std::min<size_t>( mReadPos.load(), mNumFrames ) );
+		}
 
 		mIoBuffer.setSize( mSourceFile->getMaxFramesPerRead(), getNumChannels() );
 
+		mRingBuffers.reserve( getNumChannels() );
 		for( size_t i = 0; i < getNumChannels(); i++ )
 			mRingBuffers.emplace_back( mSourceFile->getMaxFramesPerRead() * mRingBufferPaddingFactor );
 
-		mBufferFramesThreshold = mRingBuffers[0].getSize() / 2;
+		mBufferFramesThreshold = mRingBuffers.empty() ? 0 : mRingBuffers[0].getSize() / 2;
 	}
 
-	if( ! mLoopEnd  || mLoopEnd > mNumFrames )
+	if( ! mLoopEnd || mLoopEnd > mNumFrames )
 		mLoopEnd = mNumFrames;
 
-	if( mIsReadAsync ) {
-		mAsyncReadShouldQuit = false;
+	if( mIsReadAsync && mSourceFile && ! mRingBuffers.empty() ) {
+		{
+			lock_guard<mutex> asyncLock( mAsyncReadMutex );
+			mAsyncReadShouldQuit.store( false );
+			mAsyncReadRequested.store( false );
+		}
 		mReadThread = unique_ptr<thread>( new thread( bind( &FilePlayerNode::readAsyncImpl, this ) ) );
 	}
 }
@@ -271,6 +304,11 @@ void FilePlayerNode::initialize()
 void FilePlayerNode::uninitialize()
 {
 	destroyReadThreadImpl();
+	if( ! mRingBuffers.empty() ) {
+		const size_t unread = mRingBuffers[0].getAvailableRead();
+		const size_t curPos = mReadPos.load();
+		mReadPos.store( ( unread <= curPos ) ? ( curPos - unread ) : 0 );
+	}
 	mRingBuffers.clear();
 }
 
@@ -295,13 +333,11 @@ void FilePlayerNode::stop()
 		stopImpl();
 	}
 	else {
-		auto ctx = getContext();
-		if( ! ctx->isAudioThread() ) {
-			lock_guard<mutex> lock( ctx->getMutex() );
+		if( auto ctx = getContext() ) {
+			Context::ScopedGraphLock lock( ctx.get() );
 			stopImpl();
 		}
 		else {
-			// called from audio thread, lock is already held for the duration of this block
 			stopImpl();
 		}
 	}
@@ -314,13 +350,11 @@ void FilePlayerNode::seek( size_t readPositionFrames )
 		seekImpl( readPositionFrames );
 	}
 	else {
-		auto ctx = getContext();
-		if( ! ctx->isAudioThread() ) {
-			lock_guard<mutex> lock( ctx->getMutex() );
+		if( auto ctx = getContext() ) {
+			Context::ScopedGraphLock lock( ctx.get() );
 			seekImpl( readPositionFrames );
 		}
 		else {
-			// called from audio thread, lock is already held for the duration of this block
 			seekImpl( readPositionFrames );
 		}
 	}
@@ -328,14 +362,29 @@ void FilePlayerNode::seek( size_t readPositionFrames )
 
 void FilePlayerNode::setSourceFile( const SourceFileRef &sourceFile )
 {
-	lock_guard<mutex> lock( getContext()->getMutex() );
+	auto ctx = getContext();
+	unique_ptr<Context::ScopedGraphLock> lock;
+	if( ctx )
+		lock = make_unique<Context::ScopedGraphLock>( ctx.get() );
 
 	bool wasEnabled = isEnabled();
 	disable();
 
+	unique_lock<mutex> asyncLock( mAsyncReadMutex, std::defer_lock );
+	if( mIsReadAsync )
+		asyncLock.lock();
+
+	if( ! sourceFile ) {
+		mSourceFile.reset();
+		mNumFrames = 0;
+		mLoopBegin = 0;
+		mLoopEnd = 0;
+		return;
+	}
+
 	// ensure the source's samplerate matches the context
 	size_t sampleRate = getSampleRate();
-	if( sourceFile->getSampleRate() == sampleRate )
+	if( sampleRate == 0 || sourceFile->getSampleRate() == sampleRate )
 		mSourceFile = sourceFile;
 	else
 		mSourceFile = sourceFile->cloneWithSampleRate( sampleRate );
@@ -344,6 +393,9 @@ void FilePlayerNode::setSourceFile( const SourceFileRef &sourceFile )
 	mNumFrames = mSourceFile->getNumFrames();
 	mLoopBegin = 0;
 	mLoopEnd = mNumFrames;
+
+	if( asyncLock.owns_lock() )
+		asyncLock.unlock();
 
 	if( getNumChannels() != mSourceFile->getNumChannels() ) {
 		setNumChannels( mSourceFile->getNumChannels() );
@@ -370,13 +422,18 @@ uint64_t FilePlayerNode::getLastOverrun()
 
 void FilePlayerNode::process( Buffer *buffer )
 {
+	if( mRingBuffers.empty() )
+		return;
+
 	size_t numFrames = buffer->getNumFrames();
 	size_t readPos = mReadPos;
 	size_t numReadAvail = mRingBuffers[0].getAvailableRead();
 
 	if( numReadAvail < mBufferFramesThreshold ) {
-		if( mIsReadAsync )
+		if( mIsReadAsync ) {
+			mAsyncReadRequested.store( true );
 			mIssueAsyncReadCond.notify_one();
+		}
 		else
 			readImpl();
 	}
@@ -410,10 +467,16 @@ void FilePlayerNode::readAsyncImpl()
 	size_t lastReadPos = mReadPos;
 	while( true ) {
 		unique_lock<mutex> lock( mAsyncReadMutex );
-		mIssueAsyncReadCond.wait( lock );
+		mIssueAsyncReadCond.wait( lock, [this] {
+			return mAsyncReadShouldQuit.load() || mAsyncReadRequested.load();
+		} );
 
-		if( mAsyncReadShouldQuit )
+		if( mAsyncReadShouldQuit.load() )
 			return;
+
+		mAsyncReadRequested.store( false );
+		if( ! mSourceFile )
+			continue;
 
 		size_t readPos = mReadPos;
 		try {
@@ -501,9 +564,14 @@ void FilePlayerNode::stopImpl()
 void FilePlayerNode::destroyReadThreadImpl()
 {
 	if( mIsReadAsync && mReadThread ) {
-		mAsyncReadShouldQuit = true;
+		{
+			lock_guard<mutex> lock( mAsyncReadMutex );
+			mAsyncReadShouldQuit.store( true );
+		}
 		mIssueAsyncReadCond.notify_one();
-		mReadThread->join();
+		if( mReadThread->joinable() )
+			mReadThread->join();
+		mReadThread.reset();
 	}
 }
 
