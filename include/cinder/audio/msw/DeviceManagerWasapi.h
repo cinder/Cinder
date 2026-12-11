@@ -68,7 +68,11 @@ class CI_API DeviceManagerWasapi : public DeviceManager {
 	//! Returns the active IMMDevice for \a device, or nullptr if \a device is null, unknown, or not currently active.
 	std::shared_ptr<::IMMDevice> getIMMDevice( const DeviceRef &device );
 	//! Returns true if \a device is currently active and available on the system.
-	bool isDeviceActive( const DeviceRef &device );
+	bool isDeviceActive( const DeviceRef &device ) override;
+	//! Returns true because WASAPI monitors live endpoint, default-device, and format notifications.
+	bool supportsDeviceChangeNotifications() const override { return true; }
+	//! Schedules a coalesced control-thread DevicesChanged check after a WASAPI stream invalidation (even if the scan diff is empty).
+	void notifyStreamInvalidated();
 
   protected:
 	void onSignalAccessed() override;
