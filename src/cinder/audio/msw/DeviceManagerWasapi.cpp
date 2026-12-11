@@ -153,6 +153,7 @@ string queryDefaultEndpointKey( ::IMMDeviceEnumerator *enumerator, ::EDataFlow f
 
 struct DeviceManagerWasapi::PendingBatch {
 	bool			mDevicesDirty = false;
+	bool			mForceDevicesChanged = false;
 	bool			mDefaultOutputChanged = false;
 	bool			mDefaultInputChanged = false;
 	set<wstring>	mFormatChangedIds;
@@ -160,12 +161,13 @@ struct DeviceManagerWasapi::PendingBatch {
 
 	bool empty() const
 	{
-		return ! mDevicesDirty && ! mDefaultOutputChanged && ! mDefaultInputChanged && mFormatChangedIds.empty();
+		return ! mDevicesDirty && ! mForceDevicesChanged && ! mDefaultOutputChanged && ! mDefaultInputChanged && mFormatChangedIds.empty();
 	}
 
 	void mergeFrom( const PendingBatch &other )
 	{
 		mDevicesDirty = mDevicesDirty || other.mDevicesDirty;
+		mForceDevicesChanged = mForceDevicesChanged || other.mForceDevicesChanged;
 		mDefaultOutputChanged = mDefaultOutputChanged || other.mDefaultOutputChanged;
 		mDefaultInputChanged = mDefaultInputChanged || other.mDefaultInputChanged;
 		mFormatChangedIds.insert( other.mFormatChangedIds.begin(), other.mFormatChangedIds.end() );
@@ -410,9 +412,40 @@ struct DeviceManagerWasapi::Impl {
 		mDispatcherState->mDebounceMax = debounceMax;
 	}
 
+	static bool syncAppStateLocked( const shared_ptr<DispatcherState> &state )
+	{
+		if( state->mShuttingDown.load( memory_order_acquire ) || state->mAppCleanedUp )
+			return false;
+		bool appExisted = false;
+		bool appShuttingDown = false;
+		auto io = app::AppBase::getActiveIoContext( &appExisted, &appShuttingDown );
+		if( appShuttingDown ) {
+			state->mAppHadInstance = true;
+			state->mAppCleanedUp = true;
+			state->mAppIo.reset();
+			return false;
+		}
+		if( appExisted ) {
+			state->mAppHadInstance = true;
+			state->mAppIo = io;
+			auto lockedIo = state->mAppIo.lock();
+			if( ! lockedIo || lockedIo->stopped() ) {
+				state->mAppCleanedUp = true;
+				state->mAppIo.reset();
+				return false;
+			}
+			return true;
+		}
+		return false;
+	}
+
 	static void scheduleAppDispatchLocked( const shared_ptr<DispatcherState> &state )
 	{
-		if( ! state->mAppHadInstance || state->mAppCleanedUp || state->mAppDispatchInFlight )
+		if( state->mShuttingDown.load( memory_order_acquire ) || state->mAppCleanedUp || state->mAppDispatchInFlight )
+			return;
+
+		syncAppStateLocked( state );
+		if( ! state->mAppHadInstance || state->mAppCleanedUp )
 			return;
 
 		auto io = state->mAppIo.lock();
@@ -574,15 +607,13 @@ struct DeviceManagerWasapi::Impl {
 			bool dropForAppShutdown = false;
 			{
 				lock_guard<mutex> appLock( state->mAppMutex );
+				const bool activeApp = syncAppStateLocked( state );
 				if( state->mAppHadInstance ) {
-					auto io = state->mAppIo.lock();
-					if( io && ! io->stopped() && ! state->mAppCleanedUp ) {
+					if( activeApp ) {
 						state->mHasPendingHeadlessScan.store( false, memory_order_release );
 						scheduleAppDispatchLocked( state );
 					}
 					else {
-						state->mAppCleanedUp = true;
-						state->mAppIo.reset();
 						dropForAppShutdown = true;
 					}
 				}
@@ -669,18 +700,30 @@ DeviceManagerWasapi::~DeviceManagerWasapi()
 	}
 }
 
+void DeviceManagerWasapi::notifyStreamInvalidated()
+{
+	if( ! mImpl || ! mImpl->mDispatcherState )
+		return;
+	mImpl->mDispatcherState->enqueue( []( PendingBatch &pending ) {
+		pending.mDevicesDirty = true;
+		pending.mForceDevicesChanged = true;
+	} );
+}
+
 void DeviceManagerWasapi::pollNotifications()
 {
 	tryAttachToApp();
+	auto state = mImpl->mDispatcherState;
 	{
-		lock_guard<mutex> appLock( mImpl->mDispatcherState->mAppMutex );
-		if( mImpl->mDispatcherState->mAppHadInstance ) {
-			auto io = mImpl->mDispatcherState->mAppIo.lock();
-			if( mImpl->mDispatcherState->mAppCleanedUp || ! io || io->stopped() || ! app::AppBase::isMainThread() )
+		lock_guard<mutex> appLock( state->mAppMutex );
+		Impl::syncAppStateLocked( state );
+		if( state->mAppHadInstance ) {
+			auto io = state->mAppIo.lock();
+			if( state->mAppCleanedUp || ! io || io->stopped() || ! app::AppBase::isMainThread() )
 				return;
 		}
 	}
-	flushPendingDispatch( mImpl->mDispatcherState, /*fromAppDispatch=*/false );
+	flushPendingDispatch( state, /*fromAppDispatch=*/false );
 }
 
 void DeviceManagerWasapi::onSignalAccessed()
@@ -1528,13 +1571,13 @@ void DeviceManagerWasapi::flushPendingDispatch( shared_ptr<DispatcherState> stat
 		}
 
 		if( ! owner->mImpl->mNotificationsInitialized ) {
-			emitDevicesChanged = dispatch.mBatch.mDevicesDirty;
+			emitDevicesChanged = dispatch.mBatch.mDevicesDirty || dispatch.mBatch.mForceDevicesChanged;
 			emitDefaultOutputChanged = dispatch.mBatch.mDefaultOutputChanged;
 			emitDefaultInputChanged = dispatch.mBatch.mDefaultInputChanged;
 			owner->mImpl->mNotificationsInitialized = true;
 		}
 		else {
-			emitDevicesChanged = ( currentActiveKeySet != owner->mImpl->mLastNotifiedActiveKeySet );
+			emitDevicesChanged = ( currentActiveKeySet != owner->mImpl->mLastNotifiedActiveKeySet ) || dispatch.mBatch.mForceDevicesChanged;
 			emitDefaultOutputChanged = ( owner->mImpl->mCurrentDefaultOutputKey != owner->mImpl->mLastNotifiedDefaultOutputKey );
 			emitDefaultInputChanged = ( owner->mImpl->mCurrentDefaultInputKey != owner->mImpl->mLastNotifiedDefaultInputKey );
 		}

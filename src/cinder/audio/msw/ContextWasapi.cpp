@@ -939,7 +939,7 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 	const DWORD RENDER_WAIT_TIMEOUT_MS = 2000;
 	bool running = true;
 
-	auto disableOnFailure = [&]() {
+	auto disableOnFailure = [&]( bool markPendingResumeOnLoss ) {
 		if( destroyedOnThisThread )
 			return;
 		if( mAudioClient )
@@ -947,16 +947,26 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 		bool didDisable = false;
 		if( auto ctx = mOutputDeviceNode->getContext() ) {
 			if( auto ctxWasapi = dynamic_cast<ContextWasapi *>( ctx.get() ) ) {
-				while( ! destroyedOnThisThread && mStreamGeneration.load() == myGeneration && ! ctxWasapi->tryDisableOutput( mOutputDeviceNode, &didDisable ) )
+				while( ! destroyedOnThisThread && mStreamGeneration.load() == myGeneration && ! ctxWasapi->tryDisableOutput( mOutputDeviceNode, &didDisable, markPendingResumeOnLoss ) )
 					std::this_thread::yield();
 			}
 			else if( ctx->isEnabled() && ctx->getOutput().get() == mOutputDeviceNode ) {
 				ctx->disable();
+				if( markPendingResumeOnLoss && ! destroyedOnThisThread )
+					mOutputDeviceNode->markPendingResume();
 				didDisable = true;
 			}
 		}
-		if( ! didDisable && ! destroyedOnThisThread && mStreamGeneration.load() == myGeneration )
+		if( ! didDisable && ! destroyedOnThisThread && mStreamGeneration.load() == myGeneration && mOutputDeviceNode->isEnabled() ) {
 			mOutputDeviceNode->disable();
+			if( markPendingResumeOnLoss )
+				mOutputDeviceNode->markPendingResume();
+			didDisable = true;
+		}
+		if( markPendingResumeOnLoss && didDisable && ! destroyedOnThisThread ) {
+			if( auto mgr = dynamic_pointer_cast<DeviceManagerWasapi>( Context::getDeviceManagerShared() ) )
+				mgr->notifyStreamInvalidated();
+		}
 	};
 
 	while( running ) {
@@ -979,7 +989,7 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 					try {
 						if( ! renderAudio( myGeneration, renderClient.get() ) ) {
 							if( ! destroyedOnThisThread && mAudioClientInvalidated && mStreamGeneration.load() == myGeneration )
-								disableOnFailure();
+								disableOnFailure( /*markPendingResumeOnLoss=*/true );
 							running = false;
 						}
 					}
@@ -987,14 +997,14 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 						CI_LOG_E( "Unhandled exception on WASAPI render thread: " << exc.what() );
 						if( ! destroyedOnThisThread )
 							mAudioClientInvalidated = true;
-						disableOnFailure();
+						disableOnFailure( /*markPendingResumeOnLoss=*/false );
 						running = false;
 					}
 					catch( ... ) {
 						CI_LOG_E( "Unknown exception on WASAPI render thread." );
 						if( ! destroyedOnThisThread )
 							mAudioClientInvalidated = true;
-						disableOnFailure();
+						disableOnFailure( /*markPendingResumeOnLoss=*/false );
 						running = false;
 					}
 				}
@@ -1022,7 +1032,7 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 						if( isDeviceLostHr( hr ) ) {
 							CI_LOG_W( "IAudioClient::GetCurrentPadding() detected device/service loss during idle wait: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
 							mAudioClientInvalidated = true;
-							disableOnFailure();
+							disableOnFailure( /*markPendingResumeOnLoss=*/true );
 							running = false;
 						}
 					}
@@ -1038,7 +1048,7 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 					NodeRef keepAlive = mOutputDeviceNode->weak_from_this().lock();
 					if( keepAlive ) {
 						mAudioClientInvalidated = true;
-						disableOnFailure();
+						disableOnFailure( /*markPendingResumeOnLoss=*/false );
 					}
 				}
 				if( destroyedOnThisThread )
@@ -1413,8 +1423,31 @@ OutputDeviceNodeWasapi::~OutputDeviceNodeWasapi()
 		mRenderImpl->uninit();
 }
 
+bool OutputDeviceNodeWasapi::isDeviceClientHealthy() const
+{
+	if( ! getDevice() || ! isInitialized() || ! mRenderImpl )
+		return false;
+
+	lock_guard<mutex> lock( mRenderImpl->mLifecycleMutex );
+	return mRenderImpl->mAudioClient != nullptr
+		&& mRenderImpl->mRenderThread != nullptr
+		&& ! mRenderImpl->mAudioClientInvalidated.load();
+}
+
 void OutputDeviceNodeWasapi::initialize()
 {
+	DeviceRef device = getDevice();
+	if( ! device ) {
+		mRenderImpl->uninit();
+		return;
+	}
+	if( auto *manager = dynamic_cast<DeviceManagerWasapi *>( Context::deviceManager() ) ) {
+		if( ! manager->isDeviceActive( device ) ) {
+			mRenderImpl->uninit();
+			return;
+		}
+	}
+
 	if( mRenderImpl->mAudioClient && mRenderImpl->mRenderThread && ! mRenderImpl->mAudioClientInvalidated ) {
 		// Avoid extra hardware initialization, this can happen when we re-initializes the entire
 		// graph because the frames per block had to be changed
@@ -1455,6 +1488,14 @@ void OutputDeviceNodeWasapi::uninitialize()
 
 void OutputDeviceNodeWasapi::enableProcessing()
 {
+	DeviceRef device = getDevice();
+	auto *manager = dynamic_cast<DeviceManagerWasapi *>( Context::deviceManager() );
+	if( ! device || ( manager && ! manager->isDeviceActive( device ) ) ) {
+		markPendingResume();
+		clearEnabledState();
+		return;
+	}
+
 	bool needsReinit = false;
 	{
 		lock_guard<mutex> lock( mRenderImpl->mLifecycleMutex );
@@ -1465,12 +1506,13 @@ void OutputDeviceNodeWasapi::enableProcessing()
 		if( auto ctx = getContext() ) {
 			if( ctx->isAudioThread() ) {
 				CI_LOG_W( "Cannot reinitialize invalidated WASAPI output on the audio thread." );
-				disable();
+				clearEnabledState();
 				return;
 			}
 		}
 
 		bool reinitOk = true;
+		bool deviceLost = false;
 		bool wasAutoEnabled = isAutoEnabled();
 		if( wasAutoEnabled )
 			setAutoEnabled( false );
@@ -1480,19 +1522,28 @@ void OutputDeviceNodeWasapi::enableProcessing()
 				uninitializeImpl();
 			initializeImpl();
 		}
+		catch( const WasapiExc &exc ) {
+			CI_LOG_E( "Output reinitialize failed in enableProcessing(): " << exc.what() );
+			reinitOk = false;
+			deviceLost = isDeviceLostHr( static_cast<HRESULT>( exc.getCode() ) ) || ( manager && ! manager->isDeviceActive( device ) );
+		}
 		catch( const std::exception &exc ) {
 			CI_LOG_E( "Output reinitialize failed in enableProcessing(): " << exc.what() );
 			reinitOk = false;
+			deviceLost = ( manager && ! manager->isDeviceActive( device ) );
 		}
 		catch( ... ) {
 			CI_LOG_E( "Output reinitialize failed in enableProcessing() with unknown exception." );
 			reinitOk = false;
+			deviceLost = ( manager && ! manager->isDeviceActive( device ) );
 		}
 		if( wasAutoEnabled )
 			setAutoEnabled( true );
 
 		if( ! reinitOk ) {
-			disable();
+			clearEnabledState();
+			if( deviceLost )
+				markPendingResume();
 			return;
 		}
 	}
@@ -1512,7 +1563,7 @@ void OutputDeviceNodeWasapi::enableProcessing()
 			reconfigOk = false;
 		}
 		if( ! reconfigOk ) {
-			disable();
+			clearEnabledState();
 			return;
 		}
 	}
@@ -1532,8 +1583,10 @@ void OutputDeviceNodeWasapi::enableProcessing()
 	}
 
 	bool startFailed = false;
+	bool startDeviceLost = false;
 	if( ! audioClient ) {
 		startFailed = true;
+		startDeviceLost = ( manager && ! manager->isDeviceActive( device ) );
 	}
 	else {
 		HRESULT hr = audioClient->Start();
@@ -1544,6 +1597,7 @@ void OutputDeviceNodeWasapi::enableProcessing()
 			CI_LOG_W( "Output IAudioClient::Start() failed with device invalidated: " << hresultToString( hr ) );
 			mRenderImpl->mAudioClientInvalidated = true;
 			startFailed = true;
+			startDeviceLost = true;
 		}
 		else if( FAILED( hr ) ) {
 			CI_LOG_E( "Output IAudioClient::Start() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
@@ -1551,8 +1605,14 @@ void OutputDeviceNodeWasapi::enableProcessing()
 		}
 	}
 
-	if( startFailed )
+	if( startFailed ) {
 		clearEnabledState();
+		if( startDeviceLost ) {
+			markPendingResume();
+			if( manager )
+				manager->notifyStreamInvalidated();
+		}
+	}
 }
 
 void OutputDeviceNodeWasapi::disableProcessing()
@@ -1636,6 +1696,8 @@ bool OutputDeviceNodeWasapi::renderInputs( uint64_t expectedGeneration )
 		return false;
 
 	auto internalBuffer = getInternalBuffer();
+	if( ! internalBuffer || internalBuffer->isEmpty() )
+		return false;
 	internalBuffer->zero();
 	pullInputs( internalBuffer );
 
@@ -1649,6 +1711,9 @@ bool OutputDeviceNodeWasapi::renderInputs( uint64_t expectedGeneration )
 	const auto &sampleFormat = mRenderImpl->mSampleFormat;
 	const size_t numFrames = internalBuffer->getNumFrames();
 	const size_t numChannels = internalBuffer->getNumChannels();
+	const size_t requiredBytes = numFrames * numChannels * mRenderImpl->mBytesPerSample;
+	if( mSampleBuffer.size() < requiredBytes )
+		return false;
 	if( sampleFormat == WasapiSampleFormat::FLOAT_32 ) {
 		dsp::interleave( internalBuffer->getData(), (float *)mSampleBuffer.data(), numFrames, numChannels, numFrames );
 	}
@@ -1671,7 +1736,7 @@ bool OutputDeviceNodeWasapi::renderInputs( uint64_t expectedGeneration )
 		CI_ASSERT_NOT_REACHABLE();
 	}
 
-	bool writeSuccess = mRenderImpl->mRingBuffer->write( mSampleBuffer.data(), mSampleBuffer.size() );
+	bool writeSuccess = mRenderImpl->mRingBuffer->write( mSampleBuffer.data(), requiredBytes );
 	CI_ASSERT( writeSuccess ); // Since this is sync read / write, the write should always succeed.
 	if( writeSuccess )
 		mRenderImpl->mNumFramesBuffered += numFrames;
@@ -1696,18 +1761,45 @@ InputDeviceNodeWasapi::~InputDeviceNodeWasapi()
 		mCaptureImpl->uninit();
 }
 
+bool InputDeviceNodeWasapi::isDeviceClientHealthy() const
+{
+	if( ! getDevice() || ! isInitialized() || ! mCaptureImpl )
+		return false;
+
+	lock_guard<mutex> lock( mCaptureImpl->mCaptureMutex );
+	return mCaptureImpl->mAudioClient != nullptr
+		&& mCaptureImpl->mCaptureClient != nullptr
+		&& ! mCaptureImpl->mAudioClientInvalidated.load();
+}
+
 void InputDeviceNodeWasapi::initialize()
 {
+	DeviceRef device = getDevice();
+	if( ! device ) {
+		mCaptureImpl->uninit();
+		return;
+	}
+	if( auto *manager = dynamic_cast<DeviceManagerWasapi *>( Context::deviceManager() ) ) {
+		if( ! manager->isDeviceActive( device ) ) {
+			mCaptureImpl->uninit();
+			return;
+		}
+	}
+
 	try {
 		mCaptureImpl->init();
 
 		if( getNumChannels() != mCaptureImpl->mNumChannels ) {
 			// Specified channel count was unsuitable for IAudioClient (e.g. stereo requested on mono mic,
 			// or exclusive mode negotiated stereo when mono was requested).
-			// Update channel count and use summing buffer so downstream mixing handles any mismatch.
 			setNumChannels( mCaptureImpl->mNumChannels );
 			setupProcessWithSumming();
 		}
+
+		// If the graph was torn down and rebuilt (e.g. output device/format change) while this input remained enabled,
+		// restart the freshly created WASAPI capture client so audio capture resumes seamlessly.
+		if( isEnabled() )
+			enableProcessing();
 	}
 	catch( ... ) {
 		mCaptureImpl->uninit();
@@ -1722,6 +1814,14 @@ void InputDeviceNodeWasapi::uninitialize()
 
 void InputDeviceNodeWasapi::enableProcessing()
 {
+	DeviceRef device = getDevice();
+	auto *manager = dynamic_cast<DeviceManagerWasapi *>( Context::deviceManager() );
+	if( ! device || ( manager && ! manager->isDeviceActive( device ) ) ) {
+		markPendingResume();
+		clearEnabledState();
+		return;
+	}
+
 	bool needsReinit = false;
 	{
 		lock_guard<mutex> lock( mCaptureImpl->mCaptureMutex );
@@ -1732,36 +1832,52 @@ void InputDeviceNodeWasapi::enableProcessing()
 		if( auto ctx = getContext() ) {
 			if( ctx->isAudioThread() ) {
 				CI_LOG_W( "Cannot reinitialize invalidated WASAPI input on the audio thread." );
-				disable();
+				clearEnabledState();
 				return;
 			}
 		}
 
+		bool reinitOk = true;
+		bool deviceLost = false;
 		try {
 			// Reinitialize only the WASAPI capture client under mCaptureMutex; process() handles
 			// any negotiated channel count mismatch safely without mutating graph buffers under ctx->getMutex().
 			mCaptureImpl->init();
 		}
+		catch( const WasapiExc &exc ) {
+			CI_LOG_E( "Input reinitialize failed in enableProcessing(): " << exc.what() );
+			reinitOk = false;
+			deviceLost = isDeviceLostHr( static_cast<HRESULT>( exc.getCode() ) ) || ( manager && ! manager->isDeviceActive( device ) );
+		}
 		catch( const std::exception &exc ) {
 			CI_LOG_E( "Input reinitialize failed in enableProcessing(): " << exc.what() );
-			disable();
-			return;
+			reinitOk = false;
+			deviceLost = ( manager && ! manager->isDeviceActive( device ) );
 		}
 		catch( ... ) {
 			CI_LOG_E( "Input reinitialize failed in enableProcessing() with unknown exception." );
-			disable();
+			reinitOk = false;
+			deviceLost = ( manager && ! manager->isDeviceActive( device ) );
+		}
+
+		if( ! reinitOk ) {
+			clearEnabledState();
+			if( deviceLost )
+				markPendingResume();
 			return;
 		}
 	}
 
 	lock_guard<mutex> startStopLock( mCaptureImpl->mStartStopMutex );
 	bool failed = false;
+	bool deviceLost = false;
 	{
 		lock_guard<mutex> lock( mCaptureImpl->mCaptureMutex );
 		if( ! isEnabled() )
 			return;
 		if( ! mCaptureImpl->mAudioClient || mCaptureImpl->mAudioClientInvalidated ) {
 			failed = true;
+			deviceLost = ( manager && ! manager->isDeviceActive( device ) );
 		}
 		else {
 			HRESULT hr = mCaptureImpl->mAudioClient->Start();
@@ -1772,6 +1888,7 @@ void InputDeviceNodeWasapi::enableProcessing()
 				CI_LOG_W( "Input IAudioClient::Start() failed with device invalidated: " << hresultToString( hr ) );
 				mCaptureImpl->mAudioClientInvalidated = true;
 				failed = true;
+				deviceLost = true;
 			}
 			else if( FAILED( hr ) ) {
 				CI_LOG_E( "Input IAudioClient::Start() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
@@ -1780,8 +1897,14 @@ void InputDeviceNodeWasapi::enableProcessing()
 		}
 	}
 
-	if( failed )
+	if( failed ) {
 		clearEnabledState();
+		if( deviceLost ) {
+			markPendingResume();
+			if( manager )
+				manager->notifyStreamInvalidated();
+		}
+	}
 }
 
 void InputDeviceNodeWasapi::disableProcessing()
@@ -1815,6 +1938,9 @@ void InputDeviceNodeWasapi::process( Buffer *buffer )
 		buffer->zero();
 		lock.unlock();
 		disable();
+		markPendingResume();
+		if( auto mgr = dynamic_pointer_cast<DeviceManagerWasapi>( Context::getDeviceManagerShared() ) )
+			mgr->notifyStreamInvalidated();
 		return;
 	}
 
