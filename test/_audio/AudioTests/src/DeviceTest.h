@@ -25,6 +25,9 @@ class DeviceTest : public AudioTest {
 
 	void setOutputDevice( const ci::audio::DeviceRef &device, size_t numChannels = 0 );
 	void setInputDevice( const ci::audio::DeviceRef &device, size_t numChannels = 0 );
+	void setDefaultFollowingOutput( size_t numChannels = 0 );
+	void setDefaultFollowingInput( size_t numChannels = 0 );
+	void connectOutputDeviceParamSignals();
 	void setupMultiChannelDevice( const std::string &deviceName );
 	void setupMultiChannelDeviceWindows( const std::string &deviceName );
 	void setupRolandOctaCaptureInputMonitoring();
