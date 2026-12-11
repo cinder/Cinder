@@ -36,7 +36,7 @@ namespace cinder { namespace audio {
 // ----------------------------------------------------------------------------------------------------
 
 MonitorNode::MonitorNode( const Format &format )
-	: NodeAutoPullable( format ), mWindowSize( format.getWindowSize() ), mRingBufferPaddingFactor( 2 )
+	: NodeAutoPullable( format ), mWindowSize( format.getWindowSize() ), mUserSpecifiedWindowSize( format.getWindowSize() != 0 ), mRingBufferPaddingFactor( 2 )
 {
 }
 
@@ -46,19 +46,32 @@ MonitorNode::~MonitorNode()
 
 void MonitorNode::initialize()
 {
-	if( ! mWindowSize )
+	if( ! mUserSpecifiedWindowSize )
 		mWindowSize = getFramesPerBlock();
 
-	for( size_t ch = 0; ch < getNumChannels(); ch++ )
-		mRingBuffers.emplace_back( mWindowSize * mRingBufferPaddingFactor );
+	mRingBuffers.clear();
+	const size_t numChannels = getNumChannels();
+	if( mWindowSize == 0 || numChannels == 0 ) {
+		mCopiedBuffer = Buffer();
+		return;
+	}
 
-	mCopiedBuffer = Buffer( mWindowSize, getNumChannels() );
+	const size_t ringFrames = std::max( mWindowSize, getFramesPerBlock() ) * mRingBufferPaddingFactor;
+	mRingBuffers.reserve( numChannels );
+	for( size_t ch = 0; ch < numChannels; ch++ )
+		mRingBuffers.emplace_back( ringFrames );
+
+	mCopiedBuffer = Buffer( mWindowSize, numChannels );
 }
 
 void MonitorNode::process( Buffer *buffer )
 {
+	if( mRingBuffers.empty() )
+		return;
+
 	size_t numFrames = std::min( buffer->getNumFrames(), mRingBuffers[0].getSize() );
-	for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+	const size_t numChannels = std::min( { getNumChannels(), mRingBuffers.size(), buffer->getNumChannels() } );
+	for( size_t ch = 0; ch < numChannels; ch++ ) {
 		if( ! mRingBuffers[ch].write( buffer->getChannel( ch ), numFrames ) )
 			return;
 	}
@@ -79,12 +92,17 @@ float MonitorNode::getVolume()
 float MonitorNode::getVolume( size_t channel )
 {
 	fillCopiedBuffer();
+	if( channel >= mCopiedBuffer.getNumChannels() || mCopiedBuffer.getNumFrames() == 0 )
+		return 0.0f;
 	return dsp::rms( mCopiedBuffer.getChannel( channel ), mCopiedBuffer.getNumFrames() );
 }
 
 void MonitorNode::fillCopiedBuffer()
 {
-	for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+	if( mRingBuffers.empty() || mCopiedBuffer.isEmpty() )
+		return;
+	const size_t numChannels = std::min( { getNumChannels(), mRingBuffers.size(), mCopiedBuffer.getNumChannels() } );
+	for( size_t ch = 0; ch < numChannels; ch++ ) {
 		if( ! mRingBuffers[ch].read( mCopiedBuffer.getChannel( ch ), mCopiedBuffer.getNumFrames() ) )
 			return;
 	}
@@ -108,6 +126,12 @@ void MonitorSpectralNode::initialize()
 {
 	MonitorNode::initialize();
 
+	if( mWindowSize == 0 ) {
+		mFft.reset();
+		mMagSpectrum.clear();
+		return;
+	}
+
 	if( mFftSize < mWindowSize )
 		mFftSize = mWindowSize;
 	if( ! isPowerOf2( mFftSize ) )
@@ -126,7 +150,11 @@ void MonitorSpectralNode::initialize()
 // - alternatively, this tap can force mono output, which only works if it isn't a tap but is really a leaf node (no output).
 const std::vector<float>& MonitorSpectralNode::getMagSpectrum()
 {
-	uint64_t numFramesProcessed = getContext()->getNumProcessedFrames();
+	auto ctx = getContext();
+	if( ! ctx || ! mFft || mWindowSize == 0 || mCopiedBuffer.isEmpty() )
+		return mMagSpectrum;
+
+	uint64_t numFramesProcessed = ctx->getNumProcessedFrames();
 	if( mLastFrameMagSpectrumComputed == numFramesProcessed )
 		return mMagSpectrum;
 

@@ -58,14 +58,19 @@ void GenNode::initImpl()
 
 void GenNode::initialize()
 {
-	mSamplePeriod = 1.0f / (float)getSampleRate();
+	const size_t sr = getSampleRate();
+	mSamplePeriod = ( sr > 0 ) ? ( 1.0f / static_cast<float>( sr ) ) : 0.0f;
 }
 
 void GenNode::setPhase( float phase )
 {
-	lock_guard<mutex> lock( getContext()->getMutex() );
-
-	mPhase = phase;
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		mPhase = phase;
+	}
+	else {
+		mPhase = phase;
+	}
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -201,14 +206,31 @@ void GenTableNode::initialize()
 {
 	GenNode::initialize();
 
+	const size_t sampleRate = getSampleRate();
+	if( sampleRate == 0 )
+		return;
+
 	if( ! mWaveTable ) {
-		mWaveTable.reset( new WaveTable( getSampleRate(), DEFAULT_TABLE_SIZE ) );
+		mWaveTable.reset( new WaveTable( sampleRate, DEFAULT_TABLE_SIZE ) );
 		mWaveTable->fillSine();
+		mUserWaveTable = false;
+	}
+	else if( mWaveTable->getSampleRate() != sampleRate ) {
+		if( mUserWaveTable ) {
+			mWaveTable->setSampleRate( sampleRate );
+		}
+		else {
+			mWaveTable.reset( new WaveTable( sampleRate, DEFAULT_TABLE_SIZE ) );
+			mWaveTable->fillSine();
+		}
 	}
 }
 
 void GenTableNode::process( Buffer *buffer )
 {
+	if( ! mWaveTable )
+		return;
+
 	const auto &frameRange = getProcessFramesRange();
 	size_t numFrames = frameRange.second - frameRange.first;
 
@@ -241,17 +263,24 @@ void GenOscNode::initialize()
 {
 	GenNode::initialize();
 
-	size_t sampleRate = getSampleRate();
-	bool needsFill = false;
+	const size_t sampleRate = getSampleRate();
+	if( sampleRate == 0 )
+		return;
+
 	if( ! mWaveTable ) {
 		mWaveTable.reset( new WaveTable2d( sampleRate, DEFAULT_TABLE_SIZE, DEFAULT_BANDLIMITED_TABLES ) );
-		needsFill = true;
-	}
-	else if( sampleRate != mWaveTable->getSampleRate() )
-		needsFill = true;
-
-	if( needsFill )
 		mWaveTable->fillBandlimited( mWaveformType );
+		mUserWaveTable = false;
+	}
+	else if( mWaveTable->getSampleRate() != sampleRate ) {
+		if( mUserWaveTable ) {
+			mWaveTable->setSampleRate( sampleRate );
+		}
+		else {
+			mWaveTable.reset( new WaveTable2d( sampleRate, DEFAULT_TABLE_SIZE, DEFAULT_BANDLIMITED_TABLES ) );
+			mWaveTable->fillBandlimited( mWaveformType );
+		}
+	}
 }
 
 void GenOscNode::setWaveform( WaveformType waveformType )
@@ -259,18 +288,25 @@ void GenOscNode::setWaveform( WaveformType waveformType )
 	if( mWaveformType == waveformType )
 		return;
 
-	if( ! isInitialized() )
-		getContext()->initializeNode( shared_from_this() );
+	auto ctx = getContext();
+	if( ! isInitialized() && ctx )
+		ctx->initializeNode( shared_from_this() );
 
-	// TODO: to prevent the entire graph from blocking, use our own lock and tryLock / fail when blocked in process()
-	lock_guard<mutex> lock( getContext()->getMutex() );
+	unique_ptr<Context::ScopedGraphLock> lock;
+	if( ctx )
+		lock = make_unique<Context::ScopedGraphLock>( ctx.get() );
 
 	mWaveformType = waveformType;
-	mWaveTable->fillBandlimited( waveformType );
+	mUserWaveTable = false;
+	if( mWaveTable )
+		mWaveTable->fillBandlimited( waveformType );
 }
 
 void GenOscNode::process( Buffer *buffer )
 {
+	if( ! mWaveTable )
+		return;
+
 	const auto &frameRange = getProcessFramesRange();
 	size_t numFrames = frameRange.second - frameRange.first;
 
@@ -298,24 +334,28 @@ void GenPulseNode::initialize()
 {
 	GenNode::initialize();
 
-	mBuffer2.setNumFrames( getFramesPerBlock() );
+	const size_t fpb = getFramesPerBlock();
+	if( fpb > 0 )
+		mBuffer2.setNumFrames( fpb );
 
-	size_t sampleRate = getSampleRate();
-	bool needsFill = false;
-	if( ! mWaveTable ) {
+	const size_t sampleRate = getSampleRate();
+	if( sampleRate == 0 )
+		return;
+
+	if( ! mWaveTable || mWaveTable->getSampleRate() != sampleRate ) {
 		mWaveTable.reset( new WaveTable2d( sampleRate, DEFAULT_TABLE_SIZE, DEFAULT_BANDLIMITED_TABLES ) );
-		needsFill = true;
-	}
-	else if( sampleRate != mWaveTable->getSampleRate() )
-		needsFill = true;
-
-	if( needsFill )
 		mWaveTable->fillBandlimited( WaveformType::SAWTOOTH );
+	}
 }
 
 void GenPulseNode::process( Buffer *buffer )
 {
+	if( ! mWaveTable )
+		return;
+
 	const auto &frameRange = getProcessFramesRange();
+	if( frameRange.second > mBuffer2.getNumFrames() )
+		return;
 
 	size_t numFrames = frameRange.second - frameRange.first;
 	float *outputData = buffer->getData() + frameRange.first;

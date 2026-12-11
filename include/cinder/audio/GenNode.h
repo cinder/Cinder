@@ -121,7 +121,7 @@ class CI_API GenTableNode : public GenNode {
 	GenTableNode( float freq, const Format &format = Format() ) : GenNode( freq, format )	{}
 
 	//! Assigns \a waveTable as the internal wavetable. This allows one to share a WaveTable across multiple Node's.
-	void setWaveTable( const WaveTableRef &waveTable )	{ mWaveTable = waveTable; }
+	void setWaveTable( const WaveTableRef &waveTable )	{ mWaveTable = waveTable; mUserWaveTable = ( waveTable != nullptr ); }
 	//! Returns a reference to the current wavetable.
 	const WaveTableRef&	getWaveTable()	{ return mWaveTable; }
 
@@ -130,6 +130,7 @@ class CI_API GenTableNode : public GenNode {
 	void process( Buffer *buffer )	override;
 
 	WaveTableRef	mWaveTable;
+	bool			mUserWaveTable = false;
 };
 
 //! General purpose, band-limited oscillator using wavetable lookup.
@@ -142,7 +143,7 @@ class CI_API GenOscNode : public GenNode {
 	//! Sets the WaveformType of the internal wavetable. This can be a heavy operation and requires thread synchronization, so be careful not to block the audio thread for too long.
 	void setWaveform( WaveformType waveformType );
 	//! Assigns \a waveTable as the internal wavetable. This allows one to share a WaveTable2d across multiple Node's.
-	void setWaveTable( const WaveTable2dRef &waveTable )	{ mWaveTable = waveTable; }
+	void setWaveTable( const WaveTable2dRef &waveTable )	{ mWaveTable = waveTable; mUserWaveTable = ( waveTable != nullptr ); }
 	//! Returns a reference to the current wavetable.
 	const WaveTable2dRef getWaveTable() const				{ return mWaveTable; }
 
@@ -157,6 +158,7 @@ class CI_API GenOscNode : public GenNode {
 
 	WaveTable2dRef		mWaveTable;
 	WaveformType		mWaveformType;
+	bool				mUserWaveTable = false;
 };
 
 //! Pulse waveform generator with variable pulse width. Based on wavetable lookup of two band-limited sawtooth waveforms, subtracted from each other.

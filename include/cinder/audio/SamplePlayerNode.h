@@ -172,7 +172,9 @@ class CI_API FilePlayerNode : public SamplePlayerNode {
 	std::unique_ptr<std::thread>				mReadThread;
 	std::mutex									mAsyncReadMutex;
 	std::condition_variable						mIssueAsyncReadCond;
-	bool										mIsReadAsync, mAsyncReadShouldQuit;
+	bool										mIsReadAsync;
+	std::atomic<bool>							mAsyncReadShouldQuit{ false };
+	std::atomic<bool>							mAsyncReadRequested{ false };
 };
 
 } } // namespace cinder::audio

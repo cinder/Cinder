@@ -90,6 +90,7 @@ class CI_API MonitorNode : public NodeAutoPullable {
 	std::vector<dsp::RingBuffer>	mRingBuffers;	// one per channel
 	Buffer							mCopiedBuffer;	// used to safely read audio frames on a non-audio thread
 	size_t							mWindowSize;
+	bool							mUserSpecifiedWindowSize = false;
 	size_t							mRingBufferPaddingFactor;
 };
 

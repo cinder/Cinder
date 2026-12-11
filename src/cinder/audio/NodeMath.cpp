@@ -38,10 +38,17 @@ MathNode::MathNode( float initialValue, const Format &format )
 
 void AddNode::process( Buffer *buffer )
 {
-	if( mParam.eval() ) {
-		for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+	const bool paramIsArray = mParam.eval();
+	if( ! isInitialized() )
+		return;
+
+	if( paramIsArray ) {
+		const size_t numChannels = std::min( getNumChannels(), buffer->getNumChannels() );
+		const size_t numFrames = std::min( buffer->getNumFrames(), mParam.getValueArrayLength() );
+		const float *paramArray = mParam.getValueArray();
+		for( size_t ch = 0; ch < numChannels; ch++ ) {
 			float *channel = buffer->getChannel( ch );
-			dsp::add( channel, mParam.getValueArray(), channel, buffer->getNumFrames() );
+			dsp::add( channel, paramArray, channel, numFrames );
 		}
 	}
 	else
@@ -50,10 +57,17 @@ void AddNode::process( Buffer *buffer )
 
 void SubtractNode::process( Buffer *buffer )
 {
-	if( mParam.eval() ) {
-		for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+	const bool paramIsArray = mParam.eval();
+	if( ! isInitialized() )
+		return;
+
+	if( paramIsArray ) {
+		const size_t numChannels = std::min( getNumChannels(), buffer->getNumChannels() );
+		const size_t numFrames = std::min( buffer->getNumFrames(), mParam.getValueArrayLength() );
+		const float *paramArray = mParam.getValueArray();
+		for( size_t ch = 0; ch < numChannels; ch++ ) {
 			float *channel = buffer->getChannel( ch );
-			dsp::sub( channel, mParam.getValueArray(), channel, buffer->getNumFrames() );
+			dsp::sub( channel, paramArray, channel, numFrames );
 		}
 	}
 	else
@@ -62,10 +76,17 @@ void SubtractNode::process( Buffer *buffer )
 
 void MultiplyNode::process( Buffer *buffer )
 {
-	if( mParam.eval() ) {
-		for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+	const bool paramIsArray = mParam.eval();
+	if( ! isInitialized() )
+		return;
+
+	if( paramIsArray ) {
+		const size_t numChannels = std::min( getNumChannels(), buffer->getNumChannels() );
+		const size_t numFrames = std::min( buffer->getNumFrames(), mParam.getValueArrayLength() );
+		const float *paramArray = mParam.getValueArray();
+		for( size_t ch = 0; ch < numChannels; ch++ ) {
 			float *channel = buffer->getChannel( ch );
-			dsp::mul( channel, mParam.getValueArray(), channel, buffer->getNumFrames() );
+			dsp::mul( channel, paramArray, channel, numFrames );
 		}
 	}
 	else
@@ -74,10 +95,17 @@ void MultiplyNode::process( Buffer *buffer )
 
 void DivideNode::process( Buffer *buffer )
 {
-	if( mParam.eval() ) {
-		for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+	const bool paramIsArray = mParam.eval();
+	if( ! isInitialized() )
+		return;
+
+	if( paramIsArray ) {
+		const size_t numChannels = std::min( getNumChannels(), buffer->getNumChannels() );
+		const size_t numFrames = std::min( buffer->getNumFrames(), mParam.getValueArrayLength() );
+		const float *paramArray = mParam.getValueArray();
+		for( size_t ch = 0; ch < numChannels; ch++ ) {
 			float *channel = buffer->getChannel( ch );
-			dsp::divide( channel, mParam.getValueArray(), channel, buffer->getNumFrames() );
+			dsp::divide( channel, paramArray, channel, numFrames );
 		}
 	}
 	else

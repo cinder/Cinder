@@ -100,13 +100,19 @@ BufferRecorderNode::BufferRecorderNode( size_t numFrames, const Format &format )
 
 void BufferRecorderNode::initialize()
 {
-	// adjust recorder buffer to match channels once initialized, since they could have changed since construction.
-	bool resize = mRecorderBuffer.getNumFrames() != 0;
-	mRecorderBuffer.setNumChannels( getNumChannels() );
+	const size_t numChannels = getNumChannels();
+	if( numChannels == 0 )
+		return;
 
-	// if the buffer had already been resized, zero out any posisbly existing data.
-	if( resize )
+	// Only clear recorded samples when channel count changes (incompatible layout) or before recording starts.
+	if( mRecorderBuffer.getNumChannels() != numChannels ) {
+		mRecorderBuffer.setNumChannels( numChannels );
 		mRecorderBuffer.zero();
+		mWritePos = 0;
+	}
+	else if( mWritePos == 0 && mRecorderBuffer.getNumFrames() != 0 ) {
+		mRecorderBuffer.zero();
+	}
 }
 
 void BufferRecorderNode::initBuffers( size_t numFrames )
@@ -141,7 +147,8 @@ void BufferRecorderNode::setNumFrames( size_t numFrames, bool shrinkToFit )
 	if( mRecorderBuffer.getNumFrames() == numFrames )
 		return;
 
-	lock_guard<mutex> lock( getContext()->getMutex() );
+	auto ctx = getContext();
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	if( mWritePos != 0 )
 		resizeBufferAndShuffleChannels( &mRecorderBuffer, numFrames );
