@@ -27,6 +27,9 @@
 #include "cinder/audio/Param.h"
 #include "cinder/audio/Device.h"
 
+#include <atomic>
+#include <mutex>
+
 namespace cinder { namespace audio {
 
 typedef std::shared_ptr<class InputNode>				InputNodeRef;
@@ -56,8 +59,18 @@ class CI_API InputDeviceNode : public InputNode {
   public:
 	virtual ~InputDeviceNode();
 
-	//! Returns the associated \a Device.
-	const DeviceRef& getDevice() const		{ return mDevice; }
+	//! Returns the associated \a Device (may be empty when suspended with no device).
+	DeviceRef getDevice() const;
+
+	//! Configures whether this InputDeviceNode automatically switches when the system default input device changes.
+	void setFollowsDefaultDevice( bool follow );
+	//! Returns true if this InputDeviceNode follows the system default input device.
+	bool isFollowingDefaultDevice() const		{ return mFollowsDefaultDevice.load(); }
+
+	//! Returns true if this InputDeviceNode is suspended awaiting an available input device to resume capture.
+	bool isPendingResume() const				{ return mResumeWhenDeviceAvailable.load(); }
+	//! Returns true if this InputDeviceNode has no active healthy capture client.
+	bool isSuspended() const					{ return ! getDevice() || ! isDeviceClientHealthy(); }
 
 	//! Returns the frame of the last buffer underrun or 0 if none since the last time this method was called.
 	uint64_t getLastUnderrun() const;
@@ -75,15 +88,42 @@ class CI_API InputDeviceNode : public InputNode {
   protected:
 	InputDeviceNode( const DeviceRef &device, const Format &format );
 
+	void onContextSet() override;
+	void onDisableRequested() override;
+
+	virtual void deviceParamsWillChange();
+	virtual void deviceParamsDidChange();
+	//! Returns true if the underlying platform audio capture client is initialized and healthy (not lost/suspended).
+	virtual bool isDeviceClientHealthy() const;
+
+	//! Records that the capture client was lost or unavailable while enabled so the next device notification resumes capture.
+	void markPendingResume()					{ mResumeWhenDeviceAvailable.store( true ); }
+
 	//! Should be called by platform-specific implementations that detect an under-run.
 	void markUnderrun();
 	//! Should be called by platform-specific implementations that detect an over-run.
 	void markOverrun();
 
+	void bindToDevice( const DeviceRef &newDevice );
+	void handleDefaultInputChanged( const DeviceRef &newDefault );
+	void handleDevicesChanged();
+	void rebuildForDevice( const DeviceRef &targetDevice );
+
   private:
+	mutable std::mutex				mDeviceMutex;
 	DeviceRef						mDevice;
+	std::atomic<bool>				mFollowsDefaultDevice{ false };
+	bool							mSupportsDeviceChangeNotifications = false;
+	bool							mUserSpecifiedChannels = false;
+	size_t							mRequestedChannels = 0;
+	std::atomic<bool>				mResumeWhenDeviceAvailable{ false };
+	bool							mWasCtxEnabledBeforeParamsChange = false;
+	bool							mWasInputEnabledBeforeParamsChange = false;
+	bool							mHandledParamsWillChange = false;
 	mutable std::atomic<uint64_t>	mLastOverrun, mLastUnderrun;
 	float							mRingBufferPaddingFactor = 2;
+
+	signals::ScopedConnection		mWillChangeConn, mDidChangeConn, mDevicesChangedConn, mDefaultInputChangedConn;
 };
 
 //! Callback used to allow simple audio processing without subclassing a Node. First parameter is the Buffer to which to write samples, second parameter is the samplerate.

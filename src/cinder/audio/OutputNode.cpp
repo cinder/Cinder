@@ -25,7 +25,9 @@
 #include "cinder/audio/Context.h"
 #include "cinder/audio/Utilities.h"
 #include "cinder/audio/Exception.h"
+#include "cinder/Log.h"
 
+#include <algorithm>
 #include <limits>
 #include <string>
 
@@ -58,10 +60,15 @@ uint64_t OutputNode::getLastClip()
 
 void OutputNode::enableClipDetection( bool enable, float threshold )
 {
-	lock_guard<mutex> lock( getContext()->getMutex() );
-
-	mClipDetectionEnabled = enable;
-	mClipThreshold = threshold;
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		mClipDetectionEnabled = enable;
+		mClipThreshold = threshold;
+	}
+	else {
+		mClipDetectionEnabled = enable;
+		mClipThreshold = threshold;
+	}
 }
 
 bool OutputNode::checkNotClipping()
@@ -69,11 +76,12 @@ bool OutputNode::checkNotClipping()
 	if( mClipDetectionEnabled ) {
 		size_t recordedFrame;
 		if( thresholdBuffer( *getInternalBuffer(), mClipThreshold, &recordedFrame ) ) {
-			mLastClip = getContext()->getNumProcessedFrames() + recordedFrame;
+			if( auto ctx = getContext() )
+				mLastClip = ctx->getNumProcessedFrames() + recordedFrame;
 			return true;
 		}
 	}
-	
+
 	return false;
 }
 
@@ -82,98 +90,299 @@ bool OutputNode::checkNotClipping()
 // ----------------------------------------------------------------------------------------------------
 
 OutputDeviceNode::OutputDeviceNode( const DeviceRef &device, const Format &format )
-	: OutputNode( format ), mDevice( device )
+	: OutputNode( format )
+	, mDevice( device )
+	, mUserSpecifiedChannels( format.getChannels() != 0 )
+	, mRequestedChannels( format.getChannels() )
 {
+	auto mgr = Context::getDeviceManagerShared();
+	mSupportsDeviceChangeNotifications = ( mgr && mgr->supportsDeviceChangeNotifications() );
+
 	if( ! mDevice ) {
-		string errorMsg = "Empty DeviceRef.";
-		if( ! audio::Device::getDefaultOutput() )
-			errorMsg += " Also, no default output Device so perhaps there is no available hardware output.";
+		if( ! mSupportsDeviceChangeNotifications ) {
+			string errorMsg = "Empty DeviceRef.";
+			if( ! audio::Device::getDefaultOutput() )
+				errorMsg += " Also, no default output Device so perhaps there is no available hardware output.";
+			throw AudioDeviceExc( errorMsg );
+		}
 
-		throw AudioDeviceExc( errorMsg );
+		// Zero-device startup: stay suspended with default stereo (or requested channels) until a device arrives.
+		if( getChannelMode() != ChannelMode::SPECIFIED ) {
+			setChannelMode( ChannelMode::SPECIFIED );
+			setNumChannels( mUserSpecifiedChannels ? mRequestedChannels : 2 );
+		}
+		return;
 	}
-
-	// listen to the notifications sent by device property changes in order to update the audio graph.
-	// Use highest priority so OutputDeviceNode always disables/uninitializes (and later re-initializes) before user slots run.
-	mWillChangeConn = mDevice->getSignalParamsWillChange().connect( std::numeric_limits<int>::max(), bind( &OutputDeviceNode::deviceParamsWillChange, this ) );
-	mDidChangeConn = mDevice->getSignalParamsDidChange().connect( std::numeric_limits<int>::max(), bind( &OutputDeviceNode::deviceParamsDidChange, this ) );
-
-	mInterruptionBeganConn = Context::deviceManager()->getSignalInterruptionBegan().connect( [this] {
-		NodeRef self = weak_from_this().lock();
-		if( ! self )
-			return;
-		if( auto ctx = getContext() ) {
-			lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
-			if( ctx->isActiveOutput( this ) )
-				disable();
-		}
-	} );
-	mInterruptionEndedConn = Context::deviceManager()->getSignalInterruptionEnded().connect( [this] {
-		NodeRef self = weak_from_this().lock();
-		if( ! self )
-			return;
-		if( auto ctx = getContext() ) {
-			lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
-			if( ctx->isActiveOutput( this ) )
-				enable();
-		}
-	} );
 
 	size_t deviceNumChannels = mDevice->getNumOutputChannels();
 
 	// If number of channels hasn't been specified, default to 2 (or 1 if that is all that is available).
 	if( getChannelMode() != ChannelMode::SPECIFIED ) {
 		setChannelMode( ChannelMode::SPECIFIED );
-		setNumChannels( std::min( deviceNumChannels, (size_t)2 ) );
+		setNumChannels( deviceNumChannels > 0 ? std::min( deviceNumChannels, (size_t)2 ) : 2 );
 	}
 
-	// Double check the device has enough channels to support what was requested, which may not be the case if the user asked for more than what is available.
-	if( deviceNumChannels < getNumChannels() )
-		throw AudioFormatExc( string( "Device can not accommodate " ) + to_string( deviceNumChannels ) + " output channels." );
+	if( deviceNumChannels > 0 && deviceNumChannels < getNumChannels() )
+		throw AudioFormatExc( string( "Device can not accommodate " ) + to_string( getNumChannels() ) + " output channels (has " + to_string( deviceNumChannels ) + ")." );
+}
+
+OutputDeviceNode::~OutputDeviceNode()
+{
+}
+
+DeviceRef OutputDeviceNode::getDevice() const
+{
+	lock_guard<mutex> lock( mDeviceMutex );
+	return mDevice;
+}
+
+void OutputDeviceNode::onContextSet()
+{
+	weak_ptr<Node> weakSelf = weak_from_this();
+
+	if( auto dev = getDevice() ) {
+		mWillChangeConn = dev->getSignalParamsWillChange().connect( numeric_limits<int>::max(), [weakSelf] {
+			if( auto self = dynamic_pointer_cast<OutputDeviceNode>( weakSelf.lock() ) )
+				self->deviceParamsWillChange();
+		} );
+		mDidChangeConn = dev->getSignalParamsDidChange().connect( numeric_limits<int>::max(), [weakSelf] {
+			if( auto self = dynamic_pointer_cast<OutputDeviceNode>( weakSelf.lock() ) )
+				self->deviceParamsDidChange();
+		} );
+	}
+
+	if( auto mgr = Context::getDeviceManagerShared() ) {
+		mSupportsDeviceChangeNotifications = mgr->supportsDeviceChangeNotifications();
+
+		mInterruptionBeganConn = mgr->getSignalInterruptionBegan().connect( [weakSelf] {
+			if( auto self = dynamic_pointer_cast<OutputDeviceNode>( weakSelf.lock() ) )
+				self->disable();
+		} );
+		mInterruptionEndedConn = mgr->getSignalInterruptionEnded().connect( [weakSelf] {
+			if( auto self = dynamic_pointer_cast<OutputDeviceNode>( weakSelf.lock() ) )
+				self->enable();
+		} );
+		mDevicesChangedConn = mgr->getSignalDevicesChanged().connect( numeric_limits<int>::max(), [weakSelf] {
+			if( auto self = dynamic_pointer_cast<OutputDeviceNode>( weakSelf.lock() ) )
+				self->handleDevicesChanged();
+		} );
+		mDefaultOutputChangedConn = mgr->getSignalDefaultOutputChanged().connect( numeric_limits<int>::max(), [weakSelf]( const DeviceRef &newDefault ) {
+			if( auto self = dynamic_pointer_cast<OutputDeviceNode>( weakSelf.lock() ) )
+				self->handleDefaultOutputChanged( newDefault );
+		} );
+	}
+}
+
+void OutputDeviceNode::onDisableRequested()
+{
+	mResumeWhenDeviceAvailable.store( false );
+	mWasEnabledBeforeParamsChange = false;
+}
+
+bool OutputDeviceNode::isDeviceClientHealthy() const
+{
+	return getDevice() != nullptr && isInitialized();
+}
+
+void OutputDeviceNode::setFollowsDefaultDevice( bool follow )
+{
+	if( follow && ! mSupportsDeviceChangeNotifications )
+		return;
+
+	mFollowsDefaultDevice.store( follow );
+	if( ! follow )
+		return;
+
+	auto ctx = getContext();
+	if( ! ctx || ! ctx->isActiveOutput( this ) )
+		return;
+
+	auto mgr = Context::getDeviceManagerShared();
+	if( ! mgr )
+		return;
+
+	DeviceRef defaultOut = mgr->getDefaultOutput();
+	DeviceRef target = ( defaultOut && mgr->isDeviceActive( defaultOut ) ) ? defaultOut : DeviceRef();
+	if( target != getDevice() || ( target && ( ! isDeviceClientHealthy() || isPendingResume() ) ) )
+		rebuildForDevice( target );
+}
+
+void OutputDeviceNode::bindToDevice( const DeviceRef &newDevice )
+{
+	DeviceRef prevDevice;
+	{
+		lock_guard<mutex> lock( mDeviceMutex );
+		prevDevice = mDevice;
+		mDevice = newDevice;
+	}
+
+	if( prevDevice != newDevice ) {
+		mWillChangeConn.disconnect();
+		mDidChangeConn.disconnect();
+		if( newDevice ) {
+			weak_ptr<Node> weakSelf = weak_from_this();
+			mWillChangeConn = newDevice->getSignalParamsWillChange().connect( numeric_limits<int>::max(), [weakSelf] {
+				if( auto self = dynamic_pointer_cast<OutputDeviceNode>( weakSelf.lock() ) )
+					self->deviceParamsWillChange();
+			} );
+			mDidChangeConn = newDevice->getSignalParamsDidChange().connect( numeric_limits<int>::max(), [weakSelf] {
+				if( auto self = dynamic_pointer_cast<OutputDeviceNode>( weakSelf.lock() ) )
+					self->deviceParamsDidChange();
+			} );
+		}
+	}
+
+	if( ! newDevice )
+		return;
+
+	const size_t deviceNumChannels = newDevice->getNumOutputChannels();
+	if( deviceNumChannels == 0 )
+		return;
+
+	const size_t targetChannels = mUserSpecifiedChannels
+		? std::min( mRequestedChannels, deviceNumChannels )
+		: std::min( deviceNumChannels, (size_t)2 );
+	if( targetChannels > 0 && targetChannels != getNumChannels() )
+		setNumChannels( targetChannels );
+}
+
+void OutputDeviceNode::refreshDefaultDeviceBinding()
+{
+	if( ! mFollowsDefaultDevice.load() )
+		return;
+
+	auto mgr = Context::getDeviceManagerShared();
+	if( ! mgr )
+		return;
+
+	DeviceRef defaultOut = mgr->getDefaultOutput();
+	DeviceRef target = ( defaultOut && mgr->isDeviceActive( defaultOut ) ) ? defaultOut : DeviceRef();
+	if( target != getDevice() )
+		bindToDevice( target );
+}
+
+void OutputDeviceNode::handleDefaultOutputChanged( const DeviceRef &newDefault )
+{
+	if( ! mFollowsDefaultDevice.load() )
+		return;
+
+	auto ctx = getContext();
+	if( ! ctx || ! ctx->isActiveOutput( this ) )
+		return;
+
+	auto mgr = Context::getDeviceManagerShared();
+	DeviceRef target = ( newDefault && ( ! mgr || mgr->isDeviceActive( newDefault ) ) ) ? newDefault : DeviceRef();
+	if( target == getDevice() && ( ! target || ( isDeviceClientHealthy() && ! isPendingResume() ) ) )
+		return;
+
+	rebuildForDevice( target );
+}
+
+void OutputDeviceNode::handleDevicesChanged()
+{
+	auto ctx = getContext();
+	if( ! ctx || ! ctx->isActiveOutput( this ) )
+		return;
+
+	auto mgr = Context::getDeviceManagerShared();
+	if( ! mgr )
+		return;
+
+	DeviceRef curDev = getDevice();
+	if( mFollowsDefaultDevice.load() ) {
+		DeviceRef defaultOut = mgr->getDefaultOutput();
+		DeviceRef target = ( defaultOut && mgr->isDeviceActive( defaultOut ) ) ? defaultOut : DeviceRef();
+		if( target == curDev ) {
+			if( ! target && ! ctx->isEnabled() && ! isEnabled() )
+				return;
+			if( target && isDeviceClientHealthy() && ! isPendingResume() )
+				return;
+		}
+		rebuildForDevice( target );
+	}
+	else if( curDev ) {
+		const bool active = mgr->isDeviceActive( curDev );
+		if( ! active && ( ctx->isEnabled() || isEnabled() || isInitialized() ) )
+			rebuildForDevice( curDev );
+		else if( active && ( ! isDeviceClientHealthy() || isPendingResume() ) )
+			rebuildForDevice( curDev );
+	}
+}
+
+void OutputDeviceNode::rebuildForDevice( const DeviceRef &targetDevice )
+{
+	NodeRef self = weak_from_this().lock();
+	auto ctx = getContext();
+	if( ! self || ! ctx )
+		return;
+
+	lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
+	if( ! ctx->isActiveOutput( this ) )
+		return;
+
+	const bool shouldResume = ctx->isEnabled() || isEnabled() || mResumeWhenDeviceAvailable.load() || mWasEnabledBeforeParamsChange;
+	mHandledParamsWillChange = false;
+	mWasEnabledBeforeParamsChange = false;
+
+	// Stop the audio thread and tear down the graph before rebinding and rebuilding.
+	ctx->disable();
+	ctx->uninitializeNode( self );
+	ctx->uninitializeAllNodes();
+
+	bindToDevice( targetDevice );
+	ctx->refreshCachedFormat();
+
+	auto mgr = Context::getDeviceManagerShared();
+	const bool targetActive = ( targetDevice && ( ! mgr || mgr->isDeviceActive( targetDevice ) ) );
+	if( ! targetActive ) {
+		mResumeWhenDeviceAvailable.store( shouldResume );
+		return;
+	}
+
+	try {
+		ctx->initializeAllNodes();
+		if( shouldResume ) {
+			ctx->enable();
+			if( ! ctx->isEnabled() )
+				mResumeWhenDeviceAvailable.store( true );
+		}
+	}
+	catch( const exception &exc ) {
+		CI_LOG_E( "Failed to rebuild output device '" << targetDevice->getName() << "': " << exc.what() );
+		ctx->disable();
+		ctx->uninitializeNode( self );
+		ctx->uninitializeAllNodes();
+		mResumeWhenDeviceAvailable.store( shouldResume );
+	}
 }
 
 void OutputDeviceNode::deviceParamsWillChange()
 {
 	NodeRef self = weak_from_this().lock();
-	if( ! self )
-		return;
-
 	auto ctx = getContext();
-	if( ! ctx ) {
-		mWasEnabledBeforeParamsChange = false;
-		mHandledParamsWillChange = false;
+	if( ! self || ! ctx )
 		return;
-	}
 
 	lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
-	if( ! ctx->isActiveOutput( this ) ) {
-		mWasEnabledBeforeParamsChange = false;
-		mHandledParamsWillChange = false;
+	if( ! ctx->isActiveOutput( this ) )
 		return;
-	}
 
+	const bool wasEnabled = ctx->isEnabled() || isEnabled() || mResumeWhenDeviceAvailable.load();
 	mHandledParamsWillChange = true;
 	mParamsChangeOutputGen = ctx->mOutputGeneration.load();
-	mWasEnabledBeforeParamsChange = isEnabled();
 
 	ctx->disable();
-	if( isEnabled() )
-		disable();
 	ctx->uninitializeNode( self );
 	ctx->uninitializeAllNodes();
+	mWasEnabledBeforeParamsChange = wasEnabled;
 }
 
 void OutputDeviceNode::deviceParamsDidChange()
 {
 	NodeRef self = weak_from_this().lock();
-	if( ! self )
-		return;
-
 	auto ctx = getContext();
-	if( ! ctx ) {
-		mHandledParamsWillChange = false;
-		mWasEnabledBeforeParamsChange = false;
+	if( ! self || ! ctx )
 		return;
-	}
 
 	lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
 	const bool handled = mHandledParamsWillChange;
@@ -182,42 +391,65 @@ void OutputDeviceNode::deviceParamsDidChange()
 	mHandledParamsWillChange = false;
 	mWasEnabledBeforeParamsChange = false;
 
-	if( handled ) {
-		if( ctx->mOutputGeneration.load() != expectedGen )
-			return;
-		ctx->initializeAllNodes();
-		ctx->setEnabled( wasEnabled );
-		if( ! wasEnabled && isEnabled() )
-			disable();
-	}
-	else if( ctx->isActiveOutput( this ) ) {
-		// Some backends (e.g. PulseAudio) may emit a second didChange after a combined sample-rate + block-size update.
-		const bool currentlyEnabled = isEnabled();
+	if( handled && ctx->mOutputGeneration.load() != expectedGen )
+		return;
+	if( ! handled && ! ctx->isActiveOutput( this ) )
+		return;
+
+	bool shouldResume = wasEnabled;
+	if( ! handled ) {
+		shouldResume = ctx->isEnabled() || isEnabled() || mResumeWhenDeviceAvailable.load();
 		ctx->disable();
-		if( isEnabled() )
-			disable();
 		ctx->uninitializeNode( self );
 		ctx->uninitializeAllNodes();
+	}
+
+	DeviceRef dev = getDevice();
+	auto mgr = Context::getDeviceManagerShared();
+	if( ! dev || ( mgr && ! mgr->isDeviceActive( dev ) ) ) {
+		mResumeWhenDeviceAvailable.store( shouldResume );
+		return;
+	}
+
+	bindToDevice( dev );
+	ctx->refreshCachedFormat();
+
+	try {
 		ctx->initializeAllNodes();
-		ctx->setEnabled( currentlyEnabled );
-		if( ! currentlyEnabled && isEnabled() )
+		if( shouldResume ) {
+			ctx->enable();
+			if( ! ctx->isEnabled() )
+				mResumeWhenDeviceAvailable.store( true );
+		}
+		else if( isEnabled() ) {
 			disable();
+		}
+	}
+	catch( const exception &exc ) {
+		CI_LOG_E( "Failed to reinitialize output device after format change: " << exc.what() );
+		ctx->disable();
+		ctx->uninitializeNode( self );
+		ctx->uninitializeAllNodes();
+		mResumeWhenDeviceAvailable.store( shouldResume );
 	}
 }
 
 size_t OutputDeviceNode::getOutputSampleRate()
-{ 
-	return getDevice()->getSampleRate();
+{
+	DeviceRef dev = getDevice();
+	return dev ? dev->getSampleRate() : 0;
 }
 
 size_t OutputDeviceNode::getOutputFramesPerBlock()
 {
-	return getDevice()->getFramesPerBlock();
+	DeviceRef dev = getDevice();
+	return dev ? dev->getFramesPerBlock() : 0;
 }
 
 string OutputDeviceNode::getName() const
 {
-	return Node::getName() + " (" + getDevice()->getName() + ")";
+	DeviceRef dev = getDevice();
+	return Node::getName() + " (" + ( dev ? dev->getName() : string( "none" ) ) + ")";
 }
 
 } } // namespace cinder::audio
