@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -136,9 +137,14 @@ class CI_API DeviceManager : private Noncopyable {
 	//! override if subclass needs to update params async, and will issue formatWillChange callbacks
 	virtual bool			isFormatUpdatedAsync() const		{ return false; }
 
+	//! Returns true if \a device is currently present and active in this DeviceManager.
+	virtual bool			isDeviceActive( const DeviceRef &device );
+	//! Returns true if this DeviceManager emits live device-list and system-default change notifications.
+	virtual bool			supportsDeviceChangeNotifications() const	{ return false; }
+
 	//! Processes any queued asynchronous device notifications on the calling thread.
 	//! Applications using AppBase receive notifications automatically on the main thread; headless apps may call this periodically on their control thread.
-	virtual void			pollNotifications()					{}
+	virtual void			pollNotifications() {}
 
 	signals::Signal<void()> &getSignalInterruptionBegan() { return mSignalInterruptionBegan; }
 	signals::Signal<void()> &getSignalInterruptionEnded() { return mSignalInterruptionEnded; }
@@ -164,6 +170,8 @@ class CI_API DeviceManager : private Noncopyable {
 
 	void emitParamsWillChange( const DeviceRef &device );
 	void emitParamsDidChange( const DeviceRef &device );
+	static void emitDeviceParamsWillChange( const DeviceRef &device );
+	static void emitDeviceParamsDidChange( const DeviceRef &device );
 
 	//! Forces the cached samplerate and framesPerBlock values on a DeviceRef to be cleared so the next time they are
 	//! requested, the value comes from the DeviceManager impl

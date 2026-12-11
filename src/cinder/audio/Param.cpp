@@ -67,13 +67,27 @@ Event::Event( double timeBegin, double timeEnd, float valueBegin, float valueEnd
 Param::Param( Node *parentNode, float initialValue )
 	: mParentNode( parentNode ), mValue( initialValue ), mIsVaryingThisBlock( false )
 {
+	if( mParentNode )
+		mParentNode->registerParam( this );
+}
+
+Param::~Param()
+{
+	if( mParentNode )
+		mParentNode->unregisterParam( this );
 }
 
 void Param::setValue( float value )
 {
-	lock_guard<mutex> lock( getContext()->getMutex() );
-	resetImpl();
-	mValue = value;
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		resetImpl();
+		mValue = value;
+	}
+	else {
+		resetImpl();
+		mValue = value;
+	}
 }
 
 EventRef Param::applyRamp( float valueEnd, double rampSeconds, const Options &options )
@@ -87,7 +101,7 @@ EventRef Param::applyRamp( float valueEnd, double rampSeconds, const Options &op
 	if( ! options.getLabel().empty() )
 		event->mLabel = options.getLabel();
 
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	initInternalBuffer();
 	removeEventsAt( timeBegin );
@@ -109,7 +123,7 @@ EventRef Param::applyRamp( float valueBegin, float valueEnd, double rampSeconds,
 	if( ! options.getLabel().empty() )
 		event->mLabel = options.getLabel();
 
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	initInternalBuffer();
 	removeEventsAt( timeBegin );
@@ -132,7 +146,7 @@ EventRef Param::appendRamp( float valueEnd, double rampSeconds, const Options &o
 	if( ! options.getLabel().empty() )
 		event->mLabel = options.getLabel();
 
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 	initInternalBuffer();
 	mEvents.push_back( event );
 	return event;
@@ -150,7 +164,7 @@ EventRef Param::appendRamp( float valueBegin, float valueEnd, double rampSeconds
 	if( ! options.getLabel().empty() )
 		event->mLabel = options.getLabel();
 
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 	initInternalBuffer();
 	mEvents.push_back( event );
 	return event;
@@ -161,7 +175,8 @@ void Param::setProcessor( const NodeRef &node )
 	if( ! node )
 		return;
 
-	lock_guard<mutex> lock( getContext()->getMutex() );
+	auto ctx = getContext();
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	initInternalBuffer();
 	resetImpl();
@@ -176,21 +191,23 @@ void Param::setProcessor( const NodeRef &node )
 
 void Param::reset()
 {
-	lock_guard<mutex> lock( getContext()->getMutex() );
+	auto ctx = getContext();
+	Context::ScopedGraphLock lock( ctx.get() );
 	resetImpl();
 }
 
 
 size_t Param::getNumEvents() const
 {
-	lock_guard<mutex> lock( getContext()->getMutex() );
+	auto ctx = getContext();
+	Context::ScopedGraphLock lock( ctx.get() );
 	return mEvents.size();
 }
 
 float Param::findDuration() const
 {
 	auto ctx = getContext();
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	if( mEvents.empty() )
 		return 0;
@@ -203,7 +220,7 @@ float Param::findDuration() const
 pair<double, float> Param::findEndTimeAndValue() const
 {
 	auto ctx = getContext();
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	if( mEvents.empty() )
 		return make_pair( ctx->getNumProcessedSeconds(), mValue.load() );
@@ -217,7 +234,8 @@ const float* Param::getValueArray()
 {
 	if( ! mIsVaryingThisBlock ) {
 		initInternalBuffer();
-		dsp::fill( mValue, mInternalBuffer.getData(), mInternalBuffer.getSize() );
+		if( mInternalBuffer.getSize() > 0 )
+			dsp::fill( mValue, mInternalBuffer.getData(), mInternalBuffer.getSize() );
 	}
 
 	return mInternalBuffer.getData();
@@ -226,13 +244,21 @@ const float* Param::getValueArray()
 bool Param::eval()
 {
 	if( mProcessor ) {
+		if( ! mProcessor->isInitialized() )
+			return false;
 		initInternalBuffer();
+		if( mInternalBuffer.getNumFrames() == 0 )
+			return false;
 		mProcessor->pullInputs( &mInternalBuffer );
 		mValue = mInternalBuffer[mInternalBuffer.getNumFrames() - 1];
 		return true;
 	}
 	else {
 		auto ctx = getContext();
+		if( ! ctx ) {
+			mIsVaryingThisBlock = false;
+			return false;
+		}
 		if( ! mEvents.empty() )
 			initInternalBuffer();
 		mIsVaryingThisBlock = eval( ctx->getNumProcessedSeconds(), mInternalBuffer.getData(), mInternalBuffer.getSize(), ctx->getSampleRate() );
@@ -242,6 +268,9 @@ bool Param::eval()
 
 bool Param::eval( double timeBegin, float *array, size_t arrayLength, size_t sampleRate )
 {
+	if( ! array || arrayLength == 0 || sampleRate == 0 )
+		return false;
+
 	const double samplePeriod = 1.0 / (double)sampleRate;
 	const double secondsPerBlock = (double)arrayLength * samplePeriod;
 	size_t samplesWritten = 0;

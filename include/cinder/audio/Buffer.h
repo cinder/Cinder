@@ -215,23 +215,23 @@ class BufferDynamicT : public BufferTT {
 	//! Sets the new size of the buffer to \a numFrames number of frames and \a numChannels number of channels. Will only resize of the new size (frames * channels) is larger than before.
 	void setSize( size_t numFrames, size_t numChannels )
 	{
+		resizeIfNecessary( numFrames * numChannels );
 		this->mNumFrames = numFrames;
 		this->mNumChannels = numChannels;
-		resizeIfNecessary();
 	}
 
 	//! Sets the new number of frames in the buffer to \a numFrames. Will only resize of the new size (frames * channels) is larger than before.
 	void setNumFrames( size_t numFrames )
 	{
+		resizeIfNecessary( numFrames * this->mNumChannels );
 		this->mNumFrames = numFrames;
-		resizeIfNecessary();
 	}
 
 	//! Sets the new number of channels in the buffer to \a numChannels. Will only resize of the new size (frames * channels) is larger than before.
 	void setNumChannels( size_t numChannels )
 	{
+		resizeIfNecessary( this->mNumFrames * numChannels );
 		this->mNumChannels = numChannels;
-		resizeIfNecessary();
 	}
 
 	//! Shrinks the allocated size to match the specified size, freeing any extra memory.
@@ -239,8 +239,8 @@ class BufferDynamicT : public BufferTT {
 	{
 		size_t size = this->getSize();
 		if ( mAllocatedSize > size ) {
+			this->mData.resize( size );
 			mAllocatedSize = size;
-			this->mData.resize( mAllocatedSize );
 			this->mData.shrink_to_fit();
 		}
 	}
@@ -248,13 +248,21 @@ class BufferDynamicT : public BufferTT {
 	//! Returns the number of samples allocated in this buffer (may be larger than getSize()).
 	size_t getAllocatedSize() const		{ return mAllocatedSize; }
 
-  private:
-	void resizeIfNecessary()
+	//! Exchanges buffer storage and dimensions with \a other without heap allocations.
+	void swap( BufferDynamicT &other ) noexcept
 	{
-		size_t size = this->getSize();
+		this->mData.swap( other.mData );
+		std::swap( this->mNumFrames, other.mNumFrames );
+		std::swap( this->mNumChannels, other.mNumChannels );
+		std::swap( mAllocatedSize, other.mAllocatedSize );
+	}
+
+  private:
+	void resizeIfNecessary( size_t size )
+	{
 		if( mAllocatedSize < size ) {
+			this->mData.resize( size );
 			mAllocatedSize = size;
-			this->mData.resize( mAllocatedSize );
 		}
 	}
 
