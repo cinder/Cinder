@@ -324,6 +324,8 @@ struct WasapiRenderClientImpl : public WasapiAudioClientImpl {
 	std::unique_ptr<dsp::RingBufferT<char>>	mRingBuffer; // storage for raw samples attained from mRenderClient::GetBuffer()
 	std::mutex								mLifecycleMutex;
 	std::mutex								mStartStopMutex;
+	std::atomic<bool>						mNeedsRingBufferReset{ false };
+	std::atomic<uint64_t>					mLastStartTickMs{ 0 };
 
 private:
 	struct RenderThreadInitContext {
@@ -774,6 +776,8 @@ void WasapiRenderClientImpl::init()
 	CI_ASSERT( success );
 	success = ::ResetEvent( mRenderSamplesReadyEvent );
 	CI_ASSERT( success );
+	mNeedsRingBufferReset = false;
+	mLastStartTickMs = 0;
 
 	auto device = mOutputDeviceNode->getDevice();
 	size_t numChannels = mOutputDeviceNode->getNumChannels();
@@ -824,6 +828,8 @@ void WasapiRenderClientImpl::uninit()
 		mRingBuffer.reset();
 		mNumFramesBuffered = 0;
 		mAudioClientInvalidated = false;
+		mNeedsRingBufferReset = false;
+		mLastStartTickMs = 0;
 		return;
 	}
 
@@ -852,6 +858,8 @@ void WasapiRenderClientImpl::uninit()
 	mRingBuffer.reset();
 	mNumFramesBuffered = 0;
 	mAudioClientInvalidated = false;
+	mNeedsRingBufferReset = false;
+	mLastStartTickMs = 0;
 	mJoining = false;
 	lock.unlock();
 	mLifecycleCv.notify_all();
@@ -942,8 +950,11 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 	auto disableOnFailure = [&]( bool markPendingResumeOnLoss ) {
 		if( destroyedOnThisThread )
 			return;
-		if( mAudioClient )
-			mAudioClient->Stop();
+		{
+			lock_guard<mutex> startStopLock( mStartStopMutex );
+			if( mAudioClient )
+				mAudioClient->Stop();
+		}
 		bool didDisable = false;
 		if( auto ctx = mOutputDeviceNode->getContext() ) {
 			if( auto ctxWasapi = dynamic_cast<ContextWasapi *>( ctx.get() ) ) {
@@ -1026,15 +1037,30 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 						running = false;
 						break;
 					}
-					if( mAudioClient ) {
-						UINT32 padding = 0;
-						HRESULT hr = mAudioClient->GetCurrentPadding( &padding );
-						if( isDeviceLostHr( hr ) ) {
-							CI_LOG_W( "IAudioClient::GetCurrentPadding() detected device/service loss during idle wait: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
-							mAudioClientInvalidated = true;
-							disableOnFailure( /*markPendingResumeOnLoss=*/true );
-							running = false;
+					bool shouldRecover = false;
+					{
+						unique_lock<mutex> startStopLock( mStartStopMutex, std::try_to_lock );
+						if( startStopLock.owns_lock() && mAudioClient ) {
+							UINT32 padding = 0;
+							HRESULT hr = mAudioClient->GetCurrentPadding( &padding );
+							if( isDeviceLostHr( hr ) ) {
+								CI_LOG_W( "IAudioClient::GetCurrentPadding() detected device/service loss during idle wait: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+								mAudioClientInvalidated = true;
+								shouldRecover = true;
+							}
+							else if( mOutputDeviceNode->isEnabled() ) {
+								const uint64_t startTick = mLastStartTickMs.load();
+								if( startTick != 0 && ( ::GetTickCount64() - startTick ) >= RENDER_WAIT_TIMEOUT_MS ) {
+									CI_LOG_W( "WASAPI render event stalled for " << RENDER_WAIT_TIMEOUT_MS << " ms while enabled; triggering stream recovery." );
+									mAudioClientInvalidated = true;
+									shouldRecover = true;
+								}
+							}
 						}
+					}
+					if( shouldRecover ) {
+						disableOnFailure( /*markPendingResumeOnLoss=*/true );
+						running = false;
 					}
 				}
 				if( destroyedOnThisThread )
@@ -1096,9 +1122,24 @@ bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioR
 	if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mAudioClient || ! renderClient || ! mRingBuffer )
 		return false;
 
+	if( ! mOutputDeviceNode->isEnabled() )
+		return true;
+
+	if( mNeedsRingBufferReset.exchange( false ) ) {
+		mRingBuffer->clear();
+		mNumFramesBuffered = 0;
+	}
+
 	size_t numWriteFramesAvailable = 0;
-	if( ! getWriteFramesAvailable( &numWriteFramesAvailable ) )
-		return false;
+	{
+		lock_guard<mutex> startStopLock( mStartStopMutex );
+		if( ! mOutputDeviceNode->isEnabled() )
+			return true;
+		if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mAudioClient || ! renderClient || ! mRingBuffer )
+			return false;
+		if( ! getWriteFramesAvailable( &numWriteFramesAvailable ) )
+			return false;
+	}
 
 	if( numWriteFramesAvailable == 0 )
 		return true;
@@ -1111,6 +1152,32 @@ bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioR
 			return false; // torn down or replaced during renderInputs
 		if( mNumFramesBuffered == prevBuffered )
 			break; // ring buffer write failed; avoid spinning forever in Release
+	}
+
+	// Serialize GetBuffer()/ReleaseBuffer() with Stop()/Reset()/Start() so exclusive-mode drivers
+	// never observe concurrent buffer commits during stream state transitions.
+	lock_guard<mutex> startStopLock( mStartStopMutex );
+	if( ! mOutputDeviceNode->isEnabled() )
+		return true;
+	if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mAudioClient || ! renderClient || ! mRingBuffer )
+		return false;
+
+	if( mNeedsRingBufferReset.exchange( false ) ) {
+		mRingBuffer->clear();
+		mNumFramesBuffered = 0;
+		return true;
+	}
+
+	if( ! mExclusiveMode ) {
+		size_t currentAvailable = 0;
+		if( ! getWriteFramesAvailable( &currentAvailable ) )
+			return false;
+		numWriteFramesAvailable = std::min( { numWriteFramesAvailable, currentAvailable, mNumFramesBuffered } );
+		if( numWriteFramesAvailable == 0 )
+			return true;
+	}
+	else if( mNumFramesBuffered < numWriteFramesAvailable ) {
+		return true;
 	}
 
 	BYTE *renderBuffer = nullptr;
@@ -1431,6 +1498,7 @@ bool OutputDeviceNodeWasapi::isDeviceClientHealthy() const
 	lock_guard<mutex> lock( mRenderImpl->mLifecycleMutex );
 	return mRenderImpl->mAudioClient != nullptr
 		&& mRenderImpl->mRenderThread != nullptr
+		&& ::WaitForSingleObject( mRenderImpl->mRenderThread, 0 ) == WAIT_TIMEOUT
 		&& ! mRenderImpl->mAudioClientInvalidated.load();
 }
 
@@ -1499,7 +1567,8 @@ void OutputDeviceNodeWasapi::enableProcessing()
 	bool needsReinit = false;
 	{
 		lock_guard<mutex> lock( mRenderImpl->mLifecycleMutex );
-		needsReinit = ( ! mRenderImpl->mRenderThread || ! mRenderImpl->mAudioClient || mRenderImpl->mAudioClientInvalidated );
+		bool renderThreadDead = ( ! mRenderImpl->mRenderThread || ::WaitForSingleObject( mRenderImpl->mRenderThread, 0 ) == WAIT_OBJECT_0 );
+		needsReinit = ( renderThreadDead || ! mRenderImpl->mAudioClient || mRenderImpl->mAudioClientInvalidated );
 	}
 
 	if( needsReinit ) {
@@ -1589,19 +1658,50 @@ void OutputDeviceNodeWasapi::enableProcessing()
 		startDeviceLost = ( manager && ! manager->isDeviceActive( device ) );
 	}
 	else {
-		HRESULT hr = audioClient->Start();
-		if( hr == AUDCLNT_E_NOT_STOPPED ) {
-			CI_LOG_W( "Output IAudioClient::Start() returned AUDCLNT_E_NOT_STOPPED (already running)." );
+		if( mRenderImpl->mRenderSamplesReadyEvent )
+			::ResetEvent( mRenderImpl->mRenderSamplesReadyEvent );
+
+		if( mRenderImpl->mExclusiveMode ) {
+			// Exclusive event-driven streams expect the endpoint buffer to be primed before Start()
+			// (both after Initialize() and after Stop()+Reset()) so the hardware DMA event loop starts reliably.
+			::IAudioRenderClient *rawPrimeClient = nullptr;
+			HRESULT primeHr = audioClient->GetService( __uuidof( ::IAudioRenderClient ), (void **)&rawPrimeClient );
+			if( SUCCEEDED( primeHr ) && rawPrimeClient ) {
+				auto primeClient = ci::msw::makeComUnique( rawPrimeClient );
+				BYTE *primeBuffer = nullptr;
+				const UINT32 primeFrames = static_cast<UINT32>( mRenderImpl->mAudioClientNumFrames );
+				primeHr = primeClient->GetBuffer( primeFrames, &primeBuffer );
+				if( SUCCEEDED( primeHr ) && primeBuffer )
+					primeHr = primeClient->ReleaseBuffer( primeFrames, AUDCLNT_BUFFERFLAGS_SILENT );
+			}
+			if( isDeviceLostHr( primeHr ) ) {
+				CI_LOG_W( "Output exclusive pre-fill failed with device invalidated: " << hresultToString( primeHr ) );
+				mRenderImpl->mAudioClientInvalidated = true;
+				startFailed = true;
+				startDeviceLost = true;
+			}
 		}
-		else if( isDeviceLostHr( hr ) ) {
-			CI_LOG_W( "Output IAudioClient::Start() failed with device invalidated: " << hresultToString( hr ) );
-			mRenderImpl->mAudioClientInvalidated = true;
-			startFailed = true;
-			startDeviceLost = true;
-		}
-		else if( FAILED( hr ) ) {
-			CI_LOG_E( "Output IAudioClient::Start() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
-			startFailed = true;
+
+		if( ! startFailed ) {
+			HRESULT hr = audioClient->Start();
+			if( hr == AUDCLNT_E_NOT_STOPPED ) {
+				CI_LOG_W( "Output IAudioClient::Start() returned AUDCLNT_E_NOT_STOPPED (already running)." );
+				mRenderImpl->mLastStartTickMs = ::GetTickCount64();
+			}
+			else if( isDeviceLostHr( hr ) ) {
+				CI_LOG_W( "Output IAudioClient::Start() failed with device invalidated: " << hresultToString( hr ) );
+				mRenderImpl->mAudioClientInvalidated = true;
+				startFailed = true;
+				startDeviceLost = true;
+			}
+			else if( FAILED( hr ) ) {
+				CI_LOG_E( "Output IAudioClient::Start() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+				mRenderImpl->mAudioClientInvalidated = true;
+				startFailed = true;
+			}
+			else {
+				mRenderImpl->mLastStartTickMs = ::GetTickCount64();
+			}
 		}
 	}
 
@@ -1635,12 +1735,29 @@ void OutputDeviceNodeWasapi::disableProcessing()
 	HRESULT hr = audioClient->Stop();
 
 	// Note: some drivers return undocumented non-S_OK codes (e.g. 0x10000000) or AUDCLNT_E_DEVICE_INVALIDATED on Stop()
-	if( hr != S_OK ) {
+	if( hr != S_OK && hr != S_FALSE ) {
 		if( isDeviceLostHr( hr ) )
 			mRenderImpl->mAudioClientInvalidated = true;
 		string hrStr = hresultToString( hr );
 		CI_LOG_W( "Output IAudioClient::Stop() returned non-OK hresult: 0x" << hex << hr << dec << ", as string: " << hrStr );
 	}
+
+	if( SUCCEEDED( hr ) && ! mRenderImpl->mAudioClientInvalidated ) {
+		HRESULT resetHr = audioClient->Reset();
+		if( isDeviceLostHr( resetHr ) ) {
+			mRenderImpl->mAudioClientInvalidated = true;
+			CI_LOG_W( "Output IAudioClient::Reset() device invalidated: " << hresultToString( resetHr ) );
+		}
+		else if( FAILED( resetHr ) ) {
+			mRenderImpl->mAudioClientInvalidated = true;
+			CI_LOG_W( "Output IAudioClient::Reset() failed: " << hresultToString( resetHr ) << " (0x" << hex << resetHr << dec << ")" );
+		}
+	}
+
+	mRenderImpl->mNeedsRingBufferReset = true;
+	mRenderImpl->mLastStartTickMs = 0;
+	if( mRenderImpl->mRenderSamplesReadyEvent )
+		::ResetEvent( mRenderImpl->mRenderSamplesReadyEvent );
 }
 
 bool OutputDeviceNodeWasapi::renderInputs( uint64_t expectedGeneration )
@@ -1892,6 +2009,7 @@ void InputDeviceNodeWasapi::enableProcessing()
 			}
 			else if( FAILED( hr ) ) {
 				CI_LOG_E( "Input IAudioClient::Start() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+				mCaptureImpl->mAudioClientInvalidated = true;
 				failed = true;
 			}
 		}
@@ -1917,11 +2035,22 @@ void InputDeviceNodeWasapi::disableProcessing()
 		return;
 
 	HRESULT hr = mCaptureImpl->mAudioClient->Stop();
-	if( hr != S_OK ) {
+	if( hr != S_OK && hr != S_FALSE ) {
 		if( isDeviceLostHr( hr ) )
 			mCaptureImpl->mAudioClientInvalidated = true;
 		string hrStr = hresultToString( hr );
 		CI_LOG_W( "Input IAudioClient::Stop() returned non-OK hresult: 0x" << hex << hr << dec << ", as string: " << hrStr );
+	}
+
+	if( SUCCEEDED( hr ) && ! mCaptureImpl->mAudioClientInvalidated ) {
+		HRESULT resetHr = mCaptureImpl->mAudioClient->Reset();
+		if( FAILED( resetHr ) ) {
+			mCaptureImpl->mAudioClientInvalidated = true;
+			CI_LOG_W( "Input IAudioClient::Reset() failed: " << hresultToString( resetHr ) << " (0x" << hex << resetHr << dec << ")" );
+		}
+		for( auto &rb : mCaptureImpl->mRingBuffers )
+			rb.clear();
+		mCaptureImpl->mNumFramesBuffered = 0;
 	}
 }
 
