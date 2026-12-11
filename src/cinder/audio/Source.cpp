@@ -134,9 +134,20 @@ size_t SourceFile::read( Buffer *buffer )
 		size_t numFramesNeeded = std::min( mFileNumFrames - mReadPos, std::min( getMaxFramesPerRead(), sourceBufFrames ) );
 
 		mConverterReadBuffer.setNumFrames( numFramesNeeded );
-		performRead( &mConverterReadBuffer, 0, numFramesNeeded );
-		pair<size_t, size_t> count = mConverter->convert( &mConverterReadBuffer, buffer );
-		numRead = count.second;
+		size_t outNumFrames = performRead( &mConverterReadBuffer, 0, numFramesNeeded );
+		if( outNumFrames == 0 ) {
+			numRead = 0;
+		}
+		else if( outNumFrames < numFramesNeeded ) {
+			Buffer shortReadBuf( outNumFrames, getNumChannels() );
+			shortReadBuf.copy( mConverterReadBuffer, outNumFrames );
+			pair<size_t, size_t> count = mConverter->convert( &shortReadBuf, buffer );
+			numRead = count.second;
+		}
+		else {
+			pair<size_t, size_t> count = mConverter->convert( &mConverterReadBuffer, buffer );
+			numRead = count.second;
+		}
 	}
 	else {
 		size_t numFramesNeeded = std::min( mNumFrames - mReadPos, std::min( getMaxFramesPerRead(), buffer->getNumFrames() ) );
@@ -149,7 +160,8 @@ size_t SourceFile::read( Buffer *buffer )
 
 BufferRef SourceFile::loadBuffer()
 {
-	seek( 0 );
+	if( mReadPos != 0 )
+		seek( 0 );
 
 	BufferRef result = make_shared<Buffer>( mNumFrames, getNumChannels() );
 
@@ -162,14 +174,23 @@ BufferRef SourceFile::loadBuffer()
 			if( framesNeeded == 0 )
 				break;
 
-			// make sourceBuffer num frames match outNumFrames so that Converter doesn't think it has more
+			// make sourceBuffer num frames match framesNeeded so that Converter doesn't think it has more
 			if( framesNeeded != mConverterReadBuffer.getNumFrames() )
 				mConverterReadBuffer.setNumFrames( framesNeeded );
 
 			size_t outNumFrames = performRead( &mConverterReadBuffer, 0, framesNeeded );
-			CI_ASSERT( outNumFrames == framesNeeded );
+			if( outNumFrames == 0 )
+				break;
 
-			pair<size_t, size_t> count = mConverter->convert( &mConverterReadBuffer, &converterDestBuffer );
+			pair<size_t, size_t> count;
+			if( outNumFrames < framesNeeded ) {
+				Buffer shortReadBuf( outNumFrames, getNumChannels() );
+				shortReadBuf.copy( mConverterReadBuffer, outNumFrames );
+				count = mConverter->convert( &shortReadBuf, &converterDestBuffer );
+			}
+			else {
+				count = mConverter->convert( &mConverterReadBuffer, &converterDestBuffer );
+			}
 			result->copyOffset( converterDestBuffer, count.second, mReadPos, 0 );
 
 			readCount += outNumFrames;
@@ -195,6 +216,8 @@ void SourceFile::seek( size_t readPositionFrames )
 	else {
 		// adjust read pos for samplerate conversion so that it is relative to file num frames
 		size_t fileReadPos = size_t( (float)readPositionFrames * (float)mFileNumFrames / (float)mNumFrames );
+		if( mFileNumFrames > 0 )
+			fileReadPos = std::min( fileReadPos, mFileNumFrames - 1 );
 		performSeek( fileReadPos );
 	}
 

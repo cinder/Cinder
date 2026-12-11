@@ -35,6 +35,7 @@ namespace cinder { namespace audio {
 
 typedef std::shared_ptr<class Context>			ContextRef;
 typedef std::shared_ptr<class Node>				NodeRef;
+class Param;
 
 //! \brief Fundamental building block for creating an audio processing graph.
 //!
@@ -138,7 +139,7 @@ class CI_API Node : public std::enable_shared_from_this<Node>, private Noncopyab
 	//! Returns the \a Context associated with this \a Node. \note Cannot be called from within a \a Node's constructor. Use initialize instead.
 	ContextRef	getContext() const					{ return mContext.lock(); }
 	//! Returns the number of channels this Node will process.
-	size_t		getNumChannels() const				{ return mNumChannels; }
+	size_t		getNumChannels() const				{ return mNumChannels.load(); }
 	//! Returns the channel mode. \see ChannelMode.
 	ChannelMode getChannelMode() const				{ return mChannelMode; }
 	//! Returns the maximum number of channels any input has.
@@ -152,7 +153,7 @@ class CI_API Node : public std::enable_shared_from_this<Node>, private Noncopyab
 	//! Sets whether this Node is automatically enabled / disabled when connected
 	void		setAutoEnabled( bool b = true )		{ mAutoEnabled = b; }
 	//! Returns whether this Node is in an initialized state and is capable of processing audio.
-	bool		isInitialized() const				{ return mInitialized; }
+	bool		isInitialized() const				{ return mInitialized.load(); }
 	//! Returns whether this Node will process audio with an in-place Buffer.
 	bool		getProcessesInPlace() const			{ return mProcessInPlace; }
 	//! Returns whether it is possible to connect to \a input, example reasons of failure would be this == Node, or Node is already an input.
@@ -221,24 +222,36 @@ class CI_API Node : public std::enable_shared_from_this<Node>, private Noncopyab
 	//! Unless scheduled (with Context::schedule()), this will be [0, getFramesPerBlock()]
 	const std::pair<size_t, size_t>& getProcessFramesRange() const	{ return mProcessFramesRange; }
 
-	void initializeImpl();
-	void uninitializeImpl();
+	//! Optional hook invoked after setContext() assigns the owning Context (with shared_from_this() valid).
+	virtual void onContextSet() {}
+	virtual void initializeImpl();
+	virtual void uninitializeImpl();
+	virtual void onDisableRequested() {}
+	void setInitializedState( bool initialized );
+	size_t getInitializedSampleRate() const		{ return mInitializedSampleRate; }
+	size_t getInitializedFramesPerBlock() const	{ return mInitializedFramesPerBlock; }
+	//! Clears the enabled flag directly without invoking disableProcessing() or cancelScheduledEvents() (for rolling back a failed enableProcessing()).
+	void clearEnabledState()	{ mEnabled = false; }
 
 	BufferDynamic*			getSummingBuffer()			{ return &mSummingBuffer; }
 	const BufferDynamic*	getSummingBuffer() const	{ return &mSummingBuffer; }
 
   private:
 	// The owning Context calls this.
-	void setContext( const ContextRef &context )	{ mContext = context; }
+	void setContext( const ContextRef &context )	{ mContext = context; onContextSet(); }
+	void registerParam( Param *param );
+	void unregisterParam( Param *param );
 
 	std::weak_ptr<Context>	mContext;
 	std::atomic<bool>		mEnabled;
 	std::atomic<bool>		mEventScheduled;
-	bool					mInitialized;
+	std::atomic<bool>		mInitialized;
 	bool					mAutoEnabled;
 	bool					mProcessInPlace;
 	ChannelMode				mChannelMode;
-	size_t					mNumChannels;
+	std::atomic<size_t>		mNumChannels;
+	size_t					mInitializedSampleRate = 0;
+	size_t					mInitializedFramesPerBlock = 0;
 
 	std::pair<size_t, size_t>	mProcessFramesRange;
 
@@ -248,6 +261,7 @@ class CI_API Node : public std::enable_shared_from_this<Node>, private Noncopyab
 
 	std::set<std::shared_ptr<Node> >	mInputs;
 	std::vector<std::weak_ptr<Node> >	mOutputs;
+	std::vector<Param *>				mParams;
 
 	friend class Context;
 	friend class Param;

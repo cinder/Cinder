@@ -109,11 +109,15 @@ void Pan2dNode::process( Buffer *buffer )
 // gives +3db when panned to center, which helps to remove the 'dead spot'
 void Pan2dNode::processRegularMode( Buffer *buffer )
 {
-	const size_t numFrames = buffer->getNumFrames();
+	const bool posIsArray = mPos.eval();
+	if( ! isInitialized() || buffer->getNumChannels() < 2 )
+		return;
+
 	float *channel0 = buffer->getChannel( 0 );
 	float *channel1 = buffer->getChannel( 1 );
 
-	if( mPos.eval() ) {
+	if( posIsArray ) {
+		const size_t numFrames = std::min( buffer->getNumFrames(), mPos.getValueArrayLength() );
 		const float *posArray = mPos.getValueArray();
 		for( size_t i = 0; i < numFrames; i++ ) {
 			const float posRadians = posArray[i] * float( M_PI / 2.0 );
@@ -125,12 +129,13 @@ void Pan2dNode::processRegularMode( Buffer *buffer )
 		}
 	}
 	else {
+		const size_t numFrames = buffer->getNumFrames();
 		const float posRadians = mPos.getValue() * float( M_PI / 2.0 );
 		const float leftGain = math<float>::cos( posRadians );
 		const float rightGain = math<float>::sin( posRadians );
 
-		dsp::mul( channel0, leftGain, channel0, buffer->getNumFrames() );
-		dsp::mul( channel1, rightGain, channel1, buffer->getNumFrames() );
+		dsp::mul( channel0, leftGain, channel0, numFrames );
+		dsp::mul( channel1, rightGain, channel1, numFrames );
 	}
 }
 
@@ -139,11 +144,15 @@ void Pan2dNode::processStereoInputMode( Buffer *buffer )
 {
 	static const float centerGain = math<float>::cos( float( M_PI / 4.0 ) );
 
-	const size_t numFrames = buffer->getNumFrames();
+	const bool posIsArray = mPos.eval();
+	if( ! isInitialized() || buffer->getNumChannels() < 2 )
+		return;
+
 	float *channel0 = buffer->getChannel( 0 );
 	float *channel1 = buffer->getChannel( 1 );
 
-	if( mPos.eval() ) {
+	if( posIsArray ) {
+		const size_t numFrames = std::min( buffer->getNumFrames(), mPos.getValueArrayLength() );
 		const float *posArray = mPos.getValueArray();
 		for( size_t i = 0; i < numFrames; i++ ) {
 			const float pos = posArray[i];
@@ -162,6 +171,7 @@ void Pan2dNode::processStereoInputMode( Buffer *buffer )
 		}
 	}
 	else {
+		const size_t numFrames = buffer->getNumFrames();
 		const float pos = mPos.getValue();
 		const float posRadians = pos * float( M_PI / 2.0 );
 		const float leftGain = math<float>::cos( posRadians );

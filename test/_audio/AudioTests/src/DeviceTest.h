@@ -11,6 +11,10 @@
 #include "cinder/audio/MonitorNode.h"
 #include "cinder/audio/SampleRecorderNode.h"
 
+#include <atomic>
+#include <deque>
+#include <string>
+
 class DeviceTest : public AudioTest {
   public:
 	DeviceTest();
@@ -21,6 +25,9 @@ class DeviceTest : public AudioTest {
 
 	void setOutputDevice( const ci::audio::DeviceRef &device, size_t numChannels = 0 );
 	void setInputDevice( const ci::audio::DeviceRef &device, size_t numChannels = 0 );
+	void setDefaultFollowingOutput( size_t numChannels = 0 );
+	void setDefaultFollowingInput( size_t numChannels = 0 );
+	void connectOutputDeviceParamSignals();
 	void setupMultiChannelDevice( const std::string &deviceName );
 	void setupMultiChannelDeviceWindows( const std::string &deviceName );
 	void setupRolandOctaCaptureInputMonitoring();
@@ -38,18 +45,41 @@ class DeviceTest : public AudioTest {
 	void setupSendStereo();
 
 	void setupSubTest( const std::string &testName );
+	void runRapidToggleStress();
+	void runInitDestroySoak();
+	void triggerRenderException();
+	void startLoopbackCheck();
+	void finishLoopbackCheck();
+	void logDeviceEvent( const std::string &event );
 
 	ci::audio::InputDeviceNodeRef		mInputDeviceNode;
 	ci::audio::OutputDeviceNodeRef		mOutputDeviceNode;
 	ci::audio::MonitorNodeRef			mMonitor;
+	ci::audio::MonitorSpectralNodeRef	mLoopbackSpectral;
 	ci::audio::BufferRecorderNodeRef	mRecorder;
 	ci::audio::GainNodeRef				mGain;
 	ci::audio::GenNodeRef				mGen;
-
+	ci::audio::NodeRef					mThrowingNode;
 
 	int mSendChannel = 2;
+	uint64_t mUnderrunCount = 0;
+	uint64_t mOverrunCount = 0;
+	bool mLoopbackCheckActive = false;
+	double mLoopbackCheckEndTime = 0.0;
+	std::string mStatusMessage;
+	std::deque<std::string> mEventLog;
+#if defined( CINDER_MSW )
+	ci::audio::DeviceRef mSysDefaultOutput;
+	ci::audio::DeviceRef mSysDefaultInput;
+#endif
 
 	ci::Anim<float> mInputDeviceNodeUnderrunFade, mInputDeviceNodeOverrunFade, mOutputDeviceNodeClipFade;
 	ci::Anim<float> mViewYOffset; // for iOS keyboard
 	ci::Rectf mUnderrunRect, mOverrunRect, mClipRect;
+
+	ci::signals::ScopedConnection		mParamsWillChangeConn;
+	ci::signals::ScopedConnection		mParamsDidChangeConn;
+	ci::signals::ScopedConnection		mDevicesChangedConn;
+	ci::signals::ScopedConnection		mDefaultOutputChangedConn;
+	ci::signals::ScopedConnection		mDefaultInputChangedConn;
 };

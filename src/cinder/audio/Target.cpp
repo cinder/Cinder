@@ -86,7 +86,7 @@ void TargetFile::write( const Buffer *buffer, size_t numFrames, size_t frameOffs
 	if( ! numFrames )
 		return;
 
-	CI_ASSERT_MSG( numFrames + frameOffset <= buffer->getNumFrames(), "numFrames + frameOffset out of bounds" );
+	CI_ASSERT_MSG( frameOffset <= buffer->getNumFrames() && numFrames <= buffer->getNumFrames() - frameOffset, "numFrames + frameOffset out of bounds" );
 
 	performWrite( buffer, numFrames, frameOffset );
 }

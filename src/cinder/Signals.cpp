@@ -28,11 +28,11 @@ using namespace std;
 namespace cinder { namespace signals {
 
 Connection::Connection()
-	: mLink( nullptr ), mPriority( 0 )
+	: mPriority( 0 )
 {
 }
 
-Connection::Connection( const std::shared_ptr<detail::Disconnector> &disconnector, detail::SignalLinkBase *link, int priority )
+Connection::Connection( const std::shared_ptr<detail::Disconnector> &disconnector, const std::shared_ptr<detail::SignalLinkBase> &link, int priority )
 	: mDisconnector( disconnector ), mLink( link ), mPriority( priority )
 {
 }
@@ -45,6 +45,8 @@ Connection::Connection( const Connection &other )
 Connection::Connection( Connection &&other ) noexcept
 	: mDisconnector( move( other.mDisconnector ) ), mLink( move( other.mLink ) ), mPriority( move( other.mPriority ) )
 {
+	other.mDisconnector.reset();
+	other.mLink.reset();
 }
 
 Connection& Connection::operator=( const Connection &rhs )
@@ -57,24 +59,25 @@ Connection& Connection::operator=( const Connection &rhs )
 }
 
 Connection& Connection::operator=( Connection &&rhs ) noexcept
-{	
+{
 	mDisconnector = move( rhs.mDisconnector );
 	mLink = move( rhs.mLink );
 	mPriority = move( rhs.mPriority );
 
-	// Note: on pre-C++14 compilers, we still need to reset the rhs' weak_ptr<Disconnector>, as it doesn't yet support move semantics
-	// TODO: remove once all compilers support C++14
 	rhs.mDisconnector.reset();
+	rhs.mLink.reset();
 
 	return *this;
 }
 
 bool Connection::disconnect()
 {
+	// Do not mutate mLink here: concurrent disconnect()/isConnected() on the same Connection object
+	// (e.g. a self-disconnecting slot invoked by two simultaneous emissions) must remain data-race-free;
+	// disconnector->disconnect() marks the link disconnected and releases Signal ownership under its mutex.
 	auto disconnector = mDisconnector.lock();
-	if( disconnector ) {
-		auto link = mLink;
-		mLink = nullptr;
+	auto link = mLink.lock();
+	if( disconnector && link ) {
 		return disconnector->disconnect( link, mPriority );
 	}
 
@@ -83,27 +86,44 @@ bool Connection::disconnect()
 
 bool Connection::isConnected() const
 {
-	return ! mDisconnector.expired() && mLink;
+	auto disconnector = mDisconnector.lock();
+	auto link = mLink.lock();
+	if( ! disconnector || ! link )
+		return false;
+	lock_guard<recursive_mutex> lock( disconnector->getMutex() );
+	return disconnector->isValid() && link->isConnected();
 }
 
 void Connection::disable()
 {
-	if( mLink ) {
-		mLink->disable();
+	auto disconnector = mDisconnector.lock();
+	auto link = mLink.lock();
+	if( disconnector && link ) {
+		lock_guard<recursive_mutex> lock( disconnector->getMutex() );
+		if( disconnector->isValid() && link->isConnected() )
+			link->disable();
 	}
 }
 
 void Connection::enable()
 {
-	if( mLink ) {
-		mLink->enable();
+	auto disconnector = mDisconnector.lock();
+	auto link = mLink.lock();
+	if( disconnector && link ) {
+		lock_guard<recursive_mutex> lock( disconnector->getMutex() );
+		if( disconnector->isValid() && link->isConnected() )
+			link->enable();
 	}
 }
 
 bool Connection::isEnabled() const
 {
-	if( mLink ) {
-		return mLink->isEnabled();
+	auto disconnector = mDisconnector.lock();
+	auto link = mLink.lock();
+	if( disconnector && link ) {
+		lock_guard<recursive_mutex> lock( disconnector->getMutex() );
+		if( disconnector->isValid() && link->isConnected() )
+			return link->isEnabled();
 	}
 	return false;
 }
@@ -159,9 +179,23 @@ Disconnector::Disconnector( SignalBase *signal )
 {
 }
 
-bool Disconnector::disconnect( SignalLinkBase *link, int priority )
+bool Disconnector::disconnect( const std::shared_ptr<SignalLinkBase> &link, int priority )
 {
-	return mSignal->disconnect( link, priority );
+	std::shared_ptr<void> detached;
+	bool result = false;
+	{
+		lock_guard<recursive_mutex> lock( mMutex );
+		if( ! mSignal )
+			return false;
+		result = mSignal->disconnect( link, priority, detached );
+	}
+	return result;
+}
+
+void Disconnector::invalidate()
+{
+	lock_guard<recursive_mutex> lock( mMutex );
+	mSignal = nullptr;
 }
 
 } } } // namespace cinder::signals::detail

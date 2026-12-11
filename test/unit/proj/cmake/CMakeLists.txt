@@ -24,15 +24,18 @@ set( SOURCES
 	${UNIT_DIR}/src/PolyLineTest.cpp
 	${UNIT_DIR}/src/CinderMathTest.cpp
 	${UNIT_DIR}/src/audio/BufferUnit.cpp
+	${UNIT_DIR}/src/audio/ContextUnit.cpp
 	${UNIT_DIR}/src/audio/FftUnit.cpp
 	${UNIT_DIR}/src/audio/RingBufferUnit.cpp
 	${UNIT_DIR}/src/signals/SignalsTest.cpp
 )
 
-# Windows-specific tests for COM smart pointer
+# Windows-specific tests for COM smart pointer and audio MSW utilities
 if( MSVC OR WIN32 )
 	list( APPEND SOURCES
 		${UNIT_DIR}/src/ComPtrTest.cpp
+		${UNIT_DIR}/src/audio/MswUtilUnit.cpp
+		${UNIT_DIR}/src/audio/SourceFileMswSeekUnit.cpp
 	)
 endif()
 

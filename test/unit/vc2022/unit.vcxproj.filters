@@ -54,10 +54,19 @@
     <ClCompile Include="..\src\audio\BufferUnit.cpp">
       <Filter>Source Files\audio</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\audio\ContextUnit.cpp">
+      <Filter>Source Files\audio</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\audio\FftUnit.cpp">
       <Filter>Source Files\audio</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\audio\MswUtilUnit.cpp">
+      <Filter>Source Files\audio</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\audio\RingBufferUnit.cpp">
+      <Filter>Source Files\audio</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\audio\SourceFileMswSeekUnit.cpp">
       <Filter>Source Files\audio</Filter>
     </ClCompile>
     <ClCompile Include="..\src\Utilities.cpp">

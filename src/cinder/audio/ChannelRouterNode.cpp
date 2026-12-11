@@ -86,20 +86,26 @@ void ChannelRouterNode::addInputRoute( const NodeRef &input, size_t inputChannel
 
 	input->connect( shared_from_this() );
 
-	lock_guard<mutex> lock( getContext()->getMutex() );
-	mRoutes.push_back( route );
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		mRoutes.push_back( route );
+	}
+	else {
+		mRoutes.push_back( route );
+	}
 }
 
 void ChannelRouterNode::disconnectInput( const NodeRef &input )
 {
 	Node::disconnectInput( input );
 
-	lock_guard<mutex> lock( getContext()->getMutex() );
-
-	for( auto it = mRoutes.begin(); it != mRoutes.end(); ++it ) {
-		if( it->mInput == input ) {
-			mRoutes.erase( it );
-			return;
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		for( auto it = mRoutes.begin(); it != mRoutes.end(); ++it ) {
+			if( it->mInput == input ) {
+				mRoutes.erase( it );
+				return;
+			}
 		}
 	}
 }
@@ -108,8 +114,13 @@ void ChannelRouterNode::disconnectAllInputs()
 {
 	Node::disconnectAllInputs();
 
-	lock_guard<mutex> lock( getContext()->getMutex() );
-	mRoutes.clear();
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		mRoutes.clear();
+	}
+	else {
+		mRoutes.clear();
+	}
 }
 
 void ChannelRouterNode::sumInputs()
@@ -122,15 +133,27 @@ void ChannelRouterNode::sumInputs()
 
 	for( auto &route : mRoutes ) {
 		NodeRef &input = route.mInput;
+		if( ! input )
+			continue;
 
 		summingBuffer->setNumChannels( input->getNumChannels() );
 		input->pullInputs( summingBuffer );
 
 		const Buffer *processedBuffer = input->getProcessesInPlace() ? summingBuffer : input->getInternalBuffer();
+		if( ! processedBuffer || processedBuffer->isEmpty() )
+			continue;
 
-		for( size_t ch = 0; ch < route.mNumChannels; ch++ ) {
+		if( route.mInputChannelIndex >= processedBuffer->getNumChannels() || route.mOutputChannelIndex >= internalBuffer->getNumChannels() )
+			continue;
+
+		const size_t maxInCh = processedBuffer->getNumChannels() - route.mInputChannelIndex;
+		const size_t maxOutCh = internalBuffer->getNumChannels() - route.mOutputChannelIndex;
+		const size_t numCh = std::min( { route.mNumChannels, maxInCh, maxOutCh } );
+		const size_t copyFrames = std::min( numFrames, processedBuffer->getNumFrames() );
+
+		for( size_t ch = 0; ch < numCh; ch++ ) {
 			float *destChannel = internalBuffer->getChannel( ch + route.mOutputChannelIndex );
-			dsp::add( destChannel, processedBuffer->getChannel( ch + route.mInputChannelIndex ), destChannel, numFrames );
+			dsp::add( destChannel, processedBuffer->getChannel( ch + route.mInputChannelIndex ), destChannel, copyFrames );
 		}
 	}
 }

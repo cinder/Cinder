@@ -79,6 +79,8 @@ class ContextOpenSl : public Context {
 	ContextOpenSl();
 	~ContextOpenSl();
 
+	using Context::createOutputDeviceNode;
+	using Context::createInputDeviceNode;
 	OutputDeviceNodeRef	createOutputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() ) override;
 	InputDeviceNodeRef	createInputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format()  ) override;
 

@@ -74,6 +74,8 @@ class ContextJack : public Context {
 	ContextJack();
 	virtual ~ContextJack();
 
+	using Context::createOutputDeviceNode;
+	using Context::createInputDeviceNode;
 	OutputDeviceNodeRef	createOutputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() ) override;
 	InputDeviceNodeRef	createInputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format()  ) override;
 

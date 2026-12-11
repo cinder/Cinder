@@ -26,40 +26,53 @@
 
 #include <Audioclient.h>
 
+#include <algorithm>
+#include <cmath>
+
 namespace cinder { namespace audio { namespace msw {
 
 ::WAVEFORMATEXTENSIBLE makeWaveFormat( SampleType sampleType, size_t sampleRate, size_t numChannels, size_t bitsPerSample, bool useExtensible )
 {
 	::WAVEFORMATEXTENSIBLE wfx;
 
-	if( bitsPerSample == 0 ) {
-		switch( sampleType ) {
-			case SampleType::INT_16:	bitsPerSample = 16; break;
-			case SampleType::INT_24:	bitsPerSample = 24; break;
-			case SampleType::FLOAT_32:	bitsPerSample = 32; break;
-			default:					CI_ASSERT_NOT_REACHABLE();
-		}
+	size_t validBitsPerSample = 0;
+	switch( sampleType ) {
+		case SampleType::INT_16:	validBitsPerSample = 16; break;
+		case SampleType::INT_24:	validBitsPerSample = 24; break;
+		case SampleType::FLOAT_32:	validBitsPerSample = 32; break;
+		default:					CI_ASSERT_NOT_REACHABLE();
 	}
 
-	wfx.Samples.wValidBitsPerSample		= bitsPerSample;
+	if( bitsPerSample == 0 )
+		bitsPerSample = validBitsPerSample;
+
+	wfx.Samples.wValidBitsPerSample		= (WORD)std::min( validBitsPerSample, bitsPerSample );
 	wfx.SubFormat						= sampleType == SampleType::FLOAT_32 ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
 	wfx.dwChannelMask					= 0; // use the default channel order ('no speaker location is desired on any of the mono streams')
 
-	wfx.Format.wFormatTag				= useExtensible ? WAVE_FORMAT_EXTENSIBLE : WAVE_FORMAT_PCM;
+	if( useExtensible ) {
+		wfx.Format.wFormatTag			= WAVE_FORMAT_EXTENSIBLE;
+		wfx.Format.cbSize				= sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX );
+	}
+	else {
+		wfx.Format.wFormatTag			= sampleType == SampleType::FLOAT_32 ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+		wfx.Format.cbSize				= 0;
+	}
 	wfx.Format.nSamplesPerSec			= (DWORD)sampleRate;
 	wfx.Format.nChannels				= (WORD)numChannels;
 	wfx.Format.wBitsPerSample			= (WORD)bitsPerSample;
 	wfx.Format.nBlockAlign				= wfx.Format.nChannels * wfx.Format.wBitsPerSample / 8;
 	wfx.Format.nAvgBytesPerSec			= wfx.Format.nSamplesPerSec * wfx.Format.nBlockAlign;
-	wfx.Format.cbSize					= sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX );
 
 	return wfx;
 }
 
 void copyWaveFormat( const ::WAVEFORMATEX &source, ::WAVEFORMATEX *dest )
 {
-	size_t sizeBytes = source.wFormatTag == WAVE_FORMAT_EXTENSIBLE ? sizeof( ::WAVEFORMATEXTENSIBLE ) : sizeof( ::WAVEFORMATEX );
-	memcpy( dest, &source, sizeBytes );
+	const size_t maxExtraBytes = sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX );
+	const size_t extraBytes = ( source.wFormatTag == WAVE_FORMAT_EXTENSIBLE ) ? std::min<size_t>( source.cbSize, maxExtraBytes ) : 0;
+	memcpy( dest, &source, sizeof( ::WAVEFORMATEX ) + extraBytes );
+	dest->cbSize = static_cast<WORD>( extraBytes );
 }
 
 std::string	waveFormatToString( const ::WAVEFORMATEX &wfx )
@@ -70,6 +83,8 @@ std::string	waveFormatToString( const ::WAVEFORMATEX &wfx )
 		result += "WAVE_FORMAT_EXTENSIBLE";
 	else if( wfx.wFormatTag == WAVE_FORMAT_PCM )
 		result += "WAVE_FORMAT_PCM";
+	else if( wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT )
+		result += "WAVE_FORMAT_IEEE_FLOAT";
 	else
 		result += "(unknown)";
 
@@ -77,7 +92,8 @@ std::string	waveFormatToString( const ::WAVEFORMATEX &wfx )
 	result += ", .Format.nChannels: " +  std::to_string( (int)wfx.nChannels );
 	result += ", .Format.wBitsPerSample: " +  std::to_string( (int)wfx.wBitsPerSample );
 
-	if( wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE ) {
+	const size_t extensibleExtraBytes = sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX );
+	if( wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= extensibleExtraBytes ) {
 		const auto &wfxextensible = (const ::WAVEFORMATEXTENSIBLE &)wfx; 
 		result += ", .SubFormat: "; 
 		if( wfxextensible.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT )
@@ -88,7 +104,7 @@ std::string	waveFormatToString( const ::WAVEFORMATEX &wfx )
 			result += "(unknown)";
 
 		result += ", .Samples.wValidBitsPerSample: " + std::to_string( (int)wfxextensible.Samples.wValidBitsPerSample );
-		result += ", .Samples.wValidBitsPerSample: " + std::to_string( (int)wfxextensible.Samples.wValidBitsPerSample );
+		result += ", .dwChannelMask: " + std::to_string( (unsigned long)wfxextensible.dwChannelMask );
 	}
 
 	return result;
@@ -106,7 +122,17 @@ std::string	waveFormatToString( const ::WAVEFORMATEXTENSIBLE &wfx )
 
 size_t hundredNanoSecondsToFrames( ::REFERENCE_TIME timeHundredNs, size_t sampleRate )
 {
-	return lround( (double)sampleRate * (double)timeHundredNs * 0.0000001 );
+	return static_cast<size_t>( std::llround( (double)sampleRate * (double)timeHundredNs * 0.0000001 ) );
+}
+
+::REFERENCE_TIME secondsToHundredNanoSeconds( double seconds )
+{
+	return static_cast<::REFERENCE_TIME>( std::llround( seconds * 10000000.0 ) );
+}
+
+double hundredNanoSecondsToSeconds( ::REFERENCE_TIME timeHundredNs )
+{
+	return static_cast<double>( timeHundredNs ) / 10000000.0;
 }
 
 const char* hresultToString( ::HRESULT hr )

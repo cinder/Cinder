@@ -125,45 +125,103 @@ size_t Device::getNumOutputChannels()
 	return Context::deviceManager()->getNumOutputChannels( shared_from_this() );
 }
 
+namespace {
+
+inline void invalidatePackedCache( std::atomic<uint64_t> &packed )
+{
+	uint64_t cur = packed.load( std::memory_order_relaxed );
+	for( ;; ) {
+		uint64_t nextGen = ( ( cur >> 32 ) + 1ull ) & 0xFFFFFFFFull;
+		uint64_t next = nextGen << 32;
+		if( packed.compare_exchange_weak( cur, next, std::memory_order_acq_rel, std::memory_order_relaxed ) )
+			break;
+	}
+}
+
+} // anonymous namespace
+
 size_t Device::getSampleRate()
 {
-	if( ! mSampleRate )
-		mSampleRate = Context::deviceManager()->getSampleRate( shared_from_this() );
+	uint64_t cur = mSampleRatePacked.load( std::memory_order_acquire );
+	uint32_t sr = static_cast<uint32_t>( cur & 0xFFFFFFFFull );
+	if( ! sr ) {
+		size_t queried = Context::deviceManager()->getSampleRate( shared_from_this() );
+		if( queried > 0 && queried <= 0xFFFFFFFFull ) {
+			uint64_t next = ( cur & 0xFFFFFFFF00000000ull ) | static_cast<uint64_t>( queried );
+			mSampleRatePacked.compare_exchange_strong( cur, next, std::memory_order_release, std::memory_order_relaxed );
+		}
+		return queried;
+	}
 
-	return mSampleRate;
+	return static_cast<size_t>( sr );
 }
 
 size_t Device::getFramesPerBlock()
 {
-	if( ! mFramesPerBlock )
-		mFramesPerBlock = Context::deviceManager()->getFramesPerBlock( shared_from_this() );
+	uint64_t cur = mFramesPerBlockPacked.load( std::memory_order_acquire );
+	uint32_t fpb = static_cast<uint32_t>( cur & 0xFFFFFFFFull );
+	if( ! fpb ) {
+		size_t queried = Context::deviceManager()->getFramesPerBlock( shared_from_this() );
+		if( queried > 0 && queried <= 0xFFFFFFFFull ) {
+			uint64_t next = ( cur & 0xFFFFFFFF00000000ull ) | static_cast<uint64_t>( queried );
+			mFramesPerBlockPacked.compare_exchange_strong( cur, next, std::memory_order_release, std::memory_order_relaxed );
+		}
+		return queried;
+	}
 
-	return mFramesPerBlock;
+	return static_cast<size_t>( fpb );
 }
 
 void Device::updateFormat( const Format &format )
 {
 	size_t sampleRate = format.getSampleRate();
 	size_t framesPerBlock = format.getFramesPerBlock();
-	if( mSampleRate == sampleRate && mFramesPerBlock == framesPerBlock )
+	size_t curSampleRate = static_cast<size_t>( mSampleRatePacked.load( std::memory_order_acquire ) & 0xFFFFFFFFull );
+	size_t curFramesPerBlock = static_cast<size_t>( mFramesPerBlockPacked.load( std::memory_order_acquire ) & 0xFFFFFFFFull );
+	if( curSampleRate == sampleRate && curFramesPerBlock == framesPerBlock )
 		return;
 
+	try {
+		mSignalParamsWillChange.emit();
+	}
+	catch( ... ) {
+		// Restore any high-priority listeners (e.g. OutputDeviceNode) that already uninitialized before a later slot threw.
+		if( auto mgr = Context::deviceManager(); mgr && ! mgr->isFormatUpdatedAsync() ) {
+			try {
+				mSignalParamsDidChange.emit();
+			}
+			catch( ... ) {
+			}
+		}
+		throw;
+	}
+
+	// Re-fetch DeviceManager after paramsWillChange in case a slot replaced it via Context::setMaster().
 	auto deviceMgr = Context::deviceManager();
+	if( ! deviceMgr )
+		return;
 
-	mSignalParamsWillChange.emit();
-
-	if( sampleRate && sampleRate != mSampleRate ) {
-		// set the samplerate to 0, forcing it to refresh on next get.
-		mSampleRate = 0;
+	DeviceManager *prevMgr = deviceMgr;
+	if( sampleRate && sampleRate != curSampleRate ) {
 		deviceMgr->setSampleRate( shared_from_this(), sampleRate );
+		// invalidate after manager update so concurrent readers cannot re-cache the old value
+		invalidatePackedCache( mSampleRatePacked );
 	}
-	if( framesPerBlock && framesPerBlock != mFramesPerBlock ) {
-		// set the frames per block to 0, forcing it to refresh on next get
-		mFramesPerBlock = 0;
+	// Re-fetch in case setSampleRate() synchronously emitted a signal whose slot replaced the manager.
+	deviceMgr = Context::deviceManager();
+	if( ! deviceMgr )
+		return;
+	const bool managerReplaced = ( deviceMgr != prevMgr );
+	if( managerReplaced )
+		invalidatePackedCache( mFramesPerBlockPacked );
+	if( framesPerBlock && ( managerReplaced || framesPerBlock != curFramesPerBlock ) ) {
 		deviceMgr->setFramesPerBlock( shared_from_this(), framesPerBlock );
+		// invalidate after manager update so concurrent readers cannot re-cache the old value
+		invalidatePackedCache( mFramesPerBlockPacked );
 	}
 
-	if( ! deviceMgr->isFormatUpdatedAsync() )
+	deviceMgr = Context::deviceManager();
+	if( deviceMgr && ! deviceMgr->isFormatUpdatedAsync() )
 		mSignalParamsDidChange.emit();
 }
 
@@ -225,22 +283,60 @@ DeviceRef DeviceManager::addDevice( const string &key )
 	return mDevices.back();
 }
 
+DeviceRef DeviceManager::createDevice( const string &key, const string &name )
+{
+	return DeviceRef( new Device( key, name ) );
+}
+
 void DeviceManager::emitParamsWillChange( const DeviceRef &device )
 {
-	device->mSignalParamsWillChange.emit();
+	emitDeviceParamsWillChange( device );
 }
 
 void DeviceManager::emitParamsDidChange( const DeviceRef &device )
 {
-	clearCachedValues( device );
+	emitDeviceParamsDidChange( device );
+}
+
+void DeviceManager::emitDeviceParamsWillChange( const DeviceRef &device )
+{
+	if( ! device )
+		return;
+
+	device->mSignalParamsWillChange.emit();
+}
+
+void DeviceManager::emitDeviceParamsDidChange( const DeviceRef &device )
+{
+	if( ! device )
+		return;
+
+	invalidatePackedCache( device->mSampleRatePacked );
+	invalidatePackedCache( device->mFramesPerBlockPacked );
 
 	device->mSignalParamsDidChange.emit();
 }
 
 void DeviceManager::clearCachedValues( const DeviceRef &device )
 {
-	device->mSampleRate = 0;
-	device->mFramesPerBlock = 0;
+	if( ! device )
+		return;
+
+	invalidatePackedCache( device->mSampleRatePacked );
+	invalidatePackedCache( device->mFramesPerBlockPacked );
+}
+
+bool DeviceManager::isDeviceActive( const DeviceRef &device )
+{
+	if( ! device )
+		return false;
+
+	const auto &devices = getDevices();
+	for( const auto &dev : devices ) {
+		if( dev == device || ( dev && dev->getKey() == device->getKey() ) )
+			return true;
+	}
+	return false;
 }
 
 } } // namespace cinder::audio

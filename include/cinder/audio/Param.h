@@ -127,6 +127,7 @@ class CI_API Param {
 
 	//! Constructs a Param with a pointer (weak reference) to the owning parent Node and an optional \a initialValue (default = 0).
 	Param( Node *parentNode, float initialValue = 0 );
+	~Param();
 
 	//! Sets the value of the Param, blowing away any scheduled Event's or processing Node. \note Must be called from a non-audio thread.
 	void	setValue( float value );
@@ -137,6 +138,8 @@ class CI_API Param {
 
 	//! Returns an array of values, time varying if `Event`s were processed, or filled with the a constant value if there were no `Event`s this block. \note Must call eval() once per block before using this method.
 	const float*	getValueArray();
+	//! Returns the current length (in frames) of the array returned by getValueArray().
+	size_t			getValueArrayLength() const		{ return mInternalBuffer.getNumFrames(); }
 
 	//! Apply a ramp Event from the current value to \a valueEnd over \a rampSeconds, replacing any existing Events when this one begins. Any existing processing Node is disconnected. \see Options.
 	EventRef applyRamp( float valueEnd, double rampSeconds, const Options &options = Options() );
@@ -185,6 +188,8 @@ class CI_API Param {
 	Node*				mParentNode;
 	NodeRef				mProcessor;
 	BufferDynamic		mInternalBuffer;
+
+	friend class Node;
 };
 
 } } // namespace cinder::audio
