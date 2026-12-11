@@ -51,14 +51,20 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	//! Returns the master \a Context that manages hardware I/O and real-time processing, which is platform specific. If none is available, returns \a null.
 	static Context*				master();
 	//! Returns the platform-specific \a DeviceManager singleton instance, which is platform specific. If none is available, returns \a null.
-	static DeviceManager*		deviceManager();
+	static DeviceManager*				deviceManager();
+	//! Returns an owning shared_ptr to the current \a DeviceManager singleton, keeping it alive across notifications and recovery checks.
+	static std::shared_ptr<DeviceManager> getDeviceManagerShared();
 	//! Allows the user to set the master Context and DeviceManager, overriding the defaults.
 	static void					setMaster( Context *masterContext, DeviceManager *deviceManager );
 
-	//! Creates and returns a platform-specific OutputDeviceNode, which delivers audio to the hardware output device specified by \a device. 
-	virtual OutputDeviceNodeRef		createOutputDeviceNode( const DeviceRef &device = Device::getDefaultOutput(), const Node::Format &format = Node::Format() ) = 0;
-	//! Creates and returns a platform-specific InputDeviceNode, which captures audio from the hardware input device specified by \a device. 
-	virtual InputDeviceNodeRef		createInputDeviceNode( const DeviceRef &device = Device::getDefaultInput(), const Node::Format &format = Node::Format() ) = 0;
+	//! Creates and returns a platform-specific OutputDeviceNode pinned to \a device.
+	virtual OutputDeviceNodeRef		createOutputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() ) = 0;
+	//! Creates and returns a platform-specific OutputDeviceNode that follows the system default output device.
+	OutputDeviceNodeRef				createOutputDeviceNode( const Node::Format &format = Node::Format() );
+	//! Creates and returns a platform-specific InputDeviceNode pinned to \a device.
+	virtual InputDeviceNodeRef		createInputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() ) = 0;
+	//! Creates and returns a platform-specific InputDeviceNode that follows the system default input device.
+	InputDeviceNodeRef				createInputDeviceNode( const Node::Format &format = Node::Format() );
 
 	//! Interface for creating new Node's of type \a NodeT, which is owned by this Context. All Node's must be created using the Context.
 	template<typename NodeT>
@@ -71,6 +77,10 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	virtual void setOutput( const OutputNodeRef &output );
 	//! Returns the OutputNode for the Context (currently always an OutputDeviceNode that sends audio to your speakers). This can be thought of as the 'heartbeat', it is the one who initiates the pulling and processing of all other Node's in the audio graph. \a note If the output has not already been set, it is the default OutputDeviceNode
 	virtual const OutputNodeRef& getOutput();
+	//! Returns an owning copy of the OutputNode (lazily creating the default output if unset).
+	OutputNodeRef getOutputCopy();
+	//! Returns an owning snapshot of the currently stored OutputNode without lazily creating one.
+	OutputNodeRef getOutputSnapshot() const;
 
 	//! Enables audio processing. Effectively the same as calling getOutput()->enable()
 	virtual void enable();
@@ -85,14 +95,14 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	virtual void connectionsDidChange( const NodeRef &node );
 
 	//! Returns the samplerate of this Context, which is governed by the current OutputNode.
-	size_t		getSampleRate()				{ return getOutput()->getOutputSampleRate(); }
+	size_t		getSampleRate();
 	//! Returns the number of frames processed in one block by this Node, which is governed by the current OutputNode.
-	size_t		getFramesPerBlock()			{ return getOutput()->getOutputFramesPerBlock(); }
+	size_t		getFramesPerBlock();
 
 	//! Returns the total number of frames that have been processed in the dsp loop.
 	uint64_t	getNumProcessedFrames() const		{ return mNumProcessedFrames; }
-	//! Returns the total number of seconds that have been processed in the dsp loop.
-	double		getNumProcessedSeconds()			{ return (double)getNumProcessedFrames() / (double)getSampleRate(); }
+	//! Returns the total number of seconds that have been processed in the dsp loop (continuous across sample-rate changes).
+	double		getNumProcessedSeconds() const		{ return mNumProcessedSeconds.load(); }
 
 	//! Initializes \a node, ensuring that Node::initialze() gets called and that its internal buffers are ready for processing. Useful for initializing a heavy Node at an opportune time so as to not cause audio drop-outs or UI snags.
 	void initializeNode( const NodeRef &node );
@@ -123,6 +133,17 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 
 	//! Returns the mutex used to synchronize the audio thread. This is also used internally by the Node class when making connections.
 	std::mutex& getMutex() const			{ return mMutex; }
+	//! Reentrant graph lock helper: acquires getMutex() on non-audio threads if not already held by the current thread.
+	struct CI_API ScopedGraphLock {
+		const Context *mContext;
+		bool mLocked = false;
+		explicit ScopedGraphLock( const Context *ctx );
+		~ScopedGraphLock();
+		ScopedGraphLock( const ScopedGraphLock & ) = delete;
+		ScopedGraphLock& operator=( const ScopedGraphLock & ) = delete;
+	};
+	//! Returns true if the current thread currently holds a ScopedGraphLock on this Context.
+	bool isGraphLockedByCurrentThread() const;
 	//! Returns true if the current thread is the thread used for audio processing, false otherwise.
 	bool isAudioThread() const;
 
@@ -144,17 +165,19 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
   protected:
 	Context();
 	//! Non-blocking attempt to disable this Context if \a output is the currently enabled output. Returns false if an enable/disable transition is in progress.
-	bool tryDisableOutput( const OutputNode *output, bool *outDidDisable = nullptr );
+	bool tryDisableOutput( const OutputNode *output, bool *outDidDisable = nullptr, bool markPendingResumeOnDisable = false );
+	//! Refreshes lock-free cached sample rate and frames-per-block used on the audio thread.
+	void refreshCachedFormat( const OutputNodeRef &out = OutputNodeRef() );
 	//! Records the audio thread ID early (e.g. at render thread startup) if \a output is the context's output or no output is set yet.
 	void registerAudioThreadId( const OutputNode *output, std::thread::id id );
 
   private:
 	struct ScheduledEvent {
-		ScheduledEvent( uint64_t eventFrameThreshold, const NodeRef &node, bool callFuncBeforeProcess, const std::function<void ()> &fn )
-			: mEventFrameThreshold( eventFrameThreshold ), mNode( node ), mCallFuncBeforeProcess( callFuncBeforeProcess ), mFunc( fn ), mProcessingEvent( false )
+		ScheduledEvent( double eventTimeSeconds, const NodeRef &node, bool callFuncBeforeProcess, const std::function<void ()> &fn )
+			: mEventTimeSeconds( eventTimeSeconds ), mNode( node ), mCallFuncBeforeProcess( callFuncBeforeProcess ), mProcessingEvent( false ), mFunc( fn )
 		{}
 
-		uint64_t				mEventFrameThreshold;
+		double					mEventTimeSeconds;
 		NodeRef					mNode;
 		bool					mCallFuncBeforeProcess;
 		bool					mProcessingEvent;
@@ -178,6 +201,9 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	std::atomic<uint64_t>		mEnableEpoch{ 0 };
 	std::atomic<uint64_t>		mOutputGeneration{ 0 };
 	std::atomic<uint64_t>		mNumProcessedFrames;
+	std::atomic<double>			mNumProcessedSeconds{ 0.0 };
+	std::atomic<size_t>			mCachedSampleRate{ 0 };
+	std::atomic<size_t>			mCachedFramesPerBlock{ 0 };
 	OutputNodeRef				mOutput;
 	std::weak_ptr<OutputNode>	mEnabledOutput;
 	std::list<ScheduledEvent>	mScheduledEvents;
@@ -193,15 +219,21 @@ class CI_API Context : public std::enable_shared_from_this<Context> {
 	BufferDynamic			mAutoPullBuffer;
 
 	friend class Node;
+	friend class NodeAutoPullable;
 	friend class OutputDeviceNode;
+	friend class InputDeviceNode;
 
 	mutable std::mutex				mMutex;
+	mutable std::mutex				mOutputMutex;
+	mutable std::atomic<std::thread::id> mGraphLockThread;
+	mutable int						mGraphLockDepth = 0;
 	mutable std::recursive_mutex	mEnableMutex;
 	std::atomic<std::thread::id>	mAudioThreadId;
 
 	// - Context is stored in Node classes as a weak_ptr, so it needs to (for now) be created as a shared_ptr
 	static std::shared_ptr<Context>			sMasterContext;
-	static std::unique_ptr<DeviceManager>	sDeviceManager; // TODO: consider turning DeviceManager into a HardwareContext class
+	static std::shared_ptr<DeviceManager>	sDeviceManager;
+	static std::recursive_mutex				sDeviceManagerMutex;
 };
 
 template<typename NodeT>

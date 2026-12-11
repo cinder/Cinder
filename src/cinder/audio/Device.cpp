@@ -290,18 +290,29 @@ DeviceRef DeviceManager::createDevice( const string &key, const string &name )
 
 void DeviceManager::emitParamsWillChange( const DeviceRef &device )
 {
+	emitDeviceParamsWillChange( device );
+}
+
+void DeviceManager::emitParamsDidChange( const DeviceRef &device )
+{
+	emitDeviceParamsDidChange( device );
+}
+
+void DeviceManager::emitDeviceParamsWillChange( const DeviceRef &device )
+{
 	if( ! device )
 		return;
 
 	device->mSignalParamsWillChange.emit();
 }
 
-void DeviceManager::emitParamsDidChange( const DeviceRef &device )
+void DeviceManager::emitDeviceParamsDidChange( const DeviceRef &device )
 {
 	if( ! device )
 		return;
 
-	clearCachedValues( device );
+	invalidatePackedCache( device->mSampleRatePacked );
+	invalidatePackedCache( device->mFramesPerBlockPacked );
 
 	device->mSignalParamsDidChange.emit();
 }
@@ -313,6 +324,19 @@ void DeviceManager::clearCachedValues( const DeviceRef &device )
 
 	invalidatePackedCache( device->mSampleRatePacked );
 	invalidatePackedCache( device->mFramesPerBlockPacked );
+}
+
+bool DeviceManager::isDeviceActive( const DeviceRef &device )
+{
+	if( ! device )
+		return false;
+
+	const auto &devices = getDevices();
+	for( const auto &dev : devices ) {
+		if( dev == device || ( dev && dev->getKey() == device->getKey() ) )
+			return true;
+	}
+	return false;
 }
 
 } } // namespace cinder::audio

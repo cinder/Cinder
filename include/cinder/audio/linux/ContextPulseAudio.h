@@ -78,8 +78,10 @@ class ContextPulseAudio : public Context {
 	ContextPulseAudio();
 	virtual ~ContextPulseAudio();
 
-	OutputDeviceNodeRef	createOutputDeviceNode( const DeviceRef &device = Device::getDefaultOutput(), const Node::Format &format = Node::Format() ) override;
-	InputDeviceNodeRef	createInputDeviceNode( const DeviceRef &device = Device::getDefaultInput(), const Node::Format &format = Node::Format()  ) override;
+	using Context::createOutputDeviceNode;
+	using Context::createInputDeviceNode;
+	OutputDeviceNodeRef	createOutputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() ) override;
+	InputDeviceNodeRef	createInputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() ) override;
 
 	//! TODO: this is a private class, remove
 	pulse::Context*     getPulseContext()   { return mPulseContext.get(); }

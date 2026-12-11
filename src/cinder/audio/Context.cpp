@@ -23,6 +23,7 @@
 
 #include "cinder/audio/Context.h"
 #include "cinder/audio/InputNode.h"
+#include "cinder/audio/Param.h"
 #include "cinder/audio/Utilities.h"
 #include "cinder/audio/dsp/Converter.h"
 
@@ -30,6 +31,8 @@
 #include "cinder/Log.h"
 #include "cinder/app/AppBase.h"
 
+#include <algorithm>
+#include <cmath>
 #include <sstream>
 
 #if defined( CINDER_COCOA )
@@ -60,7 +63,8 @@ using namespace std;
 namespace cinder { namespace audio {
 
 std::shared_ptr<Context>		Context::sMasterContext;
-std::unique_ptr<DeviceManager>	Context::sDeviceManager;
+std::shared_ptr<DeviceManager>	Context::sDeviceManager;
+std::recursive_mutex			Context::sDeviceManagerMutex;
 
 bool sIsRegisteredForCleanup = false;
 
@@ -75,8 +79,14 @@ void Context::registerClearStatics()
 	auto app = app::AppBase::get();
 	if( app ) {
 		app->getSignalCleanup().connect( [] {
-			sDeviceManager.reset();
+			if( sMasterContext )
+				sMasterContext->disable();
 			sMasterContext.reset();
+			std::shared_ptr<DeviceManager> oldMgr;
+			{
+				lock_guard<recursive_mutex> lock( sDeviceManagerMutex );
+				oldMgr = std::move( sDeviceManager );
+			}
 		} );
 	}
 }
@@ -100,8 +110,9 @@ Context* Context::master()
 }
 
 // static
-DeviceManager* Context::deviceManager()
+std::shared_ptr<DeviceManager> Context::getDeviceManagerShared()
 {
+	lock_guard<recursive_mutex> lock( sDeviceManagerMutex );
 	if( ! sDeviceManager ) {
 #if defined( CINDER_MAC )
 		sDeviceManager.reset( new cocoa::DeviceManagerCoreAudio() );
@@ -116,14 +127,76 @@ DeviceManager* Context::deviceManager()
 #endif
 	}
 
-	return sDeviceManager.get();
+	return sDeviceManager;
+}
+
+// static
+DeviceManager* Context::deviceManager()
+{
+	return getDeviceManagerShared().get();
 }
 
 // static
 void Context::setMaster( Context *masterContext, DeviceManager *deviceManager )
 {
 	sMasterContext.reset( masterContext );
-	sDeviceManager.reset( deviceManager );
+	std::shared_ptr<DeviceManager> oldMgr;
+	{
+		lock_guard<recursive_mutex> lock( sDeviceManagerMutex );
+		oldMgr = std::move( sDeviceManager );
+		sDeviceManager.reset( deviceManager );
+	}
+}
+
+Context::ScopedGraphLock::ScopedGraphLock( const Context *ctx )
+	: mContext( ctx )
+{
+	if( ! mContext || mContext->isAudioThread() )
+		return;
+	const auto self = std::this_thread::get_id();
+	if( mContext->mGraphLockThread.load( std::memory_order_acquire ) == self ) {
+		++mContext->mGraphLockDepth;
+		return;
+	}
+	mContext->mMutex.lock();
+	mContext->mGraphLockThread.store( self, std::memory_order_release );
+	mContext->mGraphLockDepth = 1;
+	mLocked = true;
+}
+
+Context::ScopedGraphLock::~ScopedGraphLock()
+{
+	if( ! mContext || mContext->isAudioThread() )
+		return;
+	if( mLocked ) {
+		mContext->mGraphLockDepth = 0;
+		mContext->mGraphLockThread.store( std::thread::id(), std::memory_order_release );
+		mContext->mMutex.unlock();
+	}
+	else if( mContext->mGraphLockThread.load( std::memory_order_acquire ) == std::this_thread::get_id() && mContext->mGraphLockDepth > 0 ) {
+		--mContext->mGraphLockDepth;
+	}
+}
+
+bool Context::isGraphLockedByCurrentThread() const
+{
+	return mGraphLockThread.load( std::memory_order_acquire ) == std::this_thread::get_id();
+}
+
+OutputDeviceNodeRef Context::createOutputDeviceNode( const Node::Format &format )
+{
+	auto node = createOutputDeviceNode( Device::getDefaultOutput(), format );
+	if( node )
+		node->setFollowsDefaultDevice( true );
+	return node;
+}
+
+InputDeviceNodeRef Context::createInputDeviceNode( const Node::Format &format )
+{
+	auto node = createInputDeviceNode( Device::getDefaultInput(), format );
+	if( node )
+		node->setFollowsDefaultDevice( true );
+	return node;
 }
 
 Context::Context()
@@ -136,7 +209,7 @@ Context::Context()
 Context::~Context()
 {
 	disable();
-	lock_guard<mutex> lock( mMutex );
+	ScopedGraphLock lock( this );
 	uninitializeAllNodes();
 }
 
@@ -264,6 +337,9 @@ void Context::disable()
 	if( ! mEnabled ) {
 		// Safe to clear to 0 under mEnableMutex (mEnableEpoch cannot advance while held; stale epochs are harmless anyway).
 		mPendingDisableEpoch.store( 0 );
+		// Even when suspended (mEnabled == false), notify the output node so explicit disable() cancels pending auto-resume.
+		if( auto out = getOutputSnapshot() )
+			out->disable();
 		return;
 	}
 
@@ -277,7 +353,7 @@ void Context::disable()
 		mOutput->disable();
 }
 
-bool Context::tryDisableOutput( const OutputNode *output, bool *outDidDisable )
+bool Context::tryDisableOutput( const OutputNode *output, bool *outDidDisable, bool markPendingResumeOnDisable )
 {
 	if( outDidDisable )
 		*outDidDisable = false;
@@ -295,6 +371,11 @@ bool Context::tryDisableOutput( const OutputNode *output, bool *outDidDisable )
 				enabledOut->disable();
 			if( mOutput && mOutput != enabledOut )
 				mOutput->disable();
+			if( markPendingResumeOnDisable ) {
+				OutputNodeRef targetOut = enabledOut ? enabledOut : getOutputSnapshot();
+				if( auto outDev = dynamic_pointer_cast<OutputDeviceNode>( targetOut ) )
+					outDev->markPendingResume();
+			}
 			if( outDidDisable )
 				*outDidDisable = true;
 		}
@@ -323,16 +404,17 @@ void Context::connectionsDidChange( const NodeRef & /*node*/ )
 void Context::initializeAllNodes()
 {
 	// Note: callers must invoke this while the Context is disabled / graph-synchronized.
-	if( ! mAutoPulledNodes.empty() ) {
-		if( const auto &output = getOutput() ) {
-			size_t framesPerBlock = output->getOutputFramesPerBlock();
-			if( framesPerBlock > 0 && mAutoPullBuffer.getNumFrames() != framesPerBlock )
-				mAutoPullBuffer.setSize( framesPerBlock, std::max<size_t>( mAutoPullBuffer.getNumChannels(), 2 ) );
-		}
+	OutputNodeRef output = getOutputCopy();
+	refreshCachedFormat( output );
+	if( ! mAutoPulledNodes.empty() && output ) {
+		size_t framesPerBlock = output->getOutputFramesPerBlock();
+		if( framesPerBlock > 0 && mAutoPullBuffer.getNumFrames() != framesPerBlock )
+			mAutoPullBuffer.setSize( framesPerBlock, std::max<size_t>( mAutoPullBuffer.getNumChannels(), 2 ) );
 	}
 
+	OutputNodeRef out = getOutputSnapshot();
 	set<NodeRef> traversedNodes;
-	initRecursisve( mOutput, traversedNodes );
+	initRecursisve( out, traversedNodes );
 
 	for( const auto& node : mAutoPulledNodes )
 		initRecursisve( node, traversedNodes );
@@ -342,8 +424,14 @@ void Context::initializeAllNodes()
 
 void Context::uninitializeAllNodes()
 {
+	OutputNodeRef out = getOutputSnapshot();
+	// Always uninitialize the output node first so any backend render thread is stopped and joined
+	// before upstream DSP nodes tear down their internal buffers.
+	if( out )
+		out->uninitializeImpl();
+
 	set<NodeRef> traversedNodes;
-	uninitRecursive( mOutput, traversedNodes );
+	uninitRecursive( out, traversedNodes );
 
 	for( const auto& node : mAutoPulledNodes )
 		uninitRecursive( node, traversedNodes );
@@ -351,8 +439,9 @@ void Context::uninitializeAllNodes()
 
 void Context::disconnectAllNodes()
 {
+	OutputNodeRef out = getOutputSnapshot();
 	set<NodeRef> traversedNodes;
-	disconnectRecursive( mOutput, traversedNodes );
+	disconnectRecursive( out, traversedNodes );
 
 	for( const auto& node : mAutoPulledNodes )
 		disconnectRecursive( node, traversedNodes );
@@ -372,13 +461,16 @@ void Context::setOutput( const OutputNodeRef &output )
 		return;
 	}
 
-	OutputNodeRef prevEnabled;
-	if( ! output ) {
-		prevEnabled = mEnabledOutput.lock();
-		if( isEnabled() || mEnabling )
-			disable();
-		if( mOutput && mOutput->isEnabled() )
-			mOutput->disable();
+	const bool wasEnabled = isEnabled();
+	OutputNodeRef prevEnabled = mEnabledOutput.lock();
+	if( wasEnabled || mEnabling )
+		disable();
+	if( mOutput && mOutput->isEnabled() )
+		mOutput->disable();
+
+	if( auto outDev = dynamic_pointer_cast<OutputDeviceNode>( output ) ) {
+		if( outDev->isFollowingDefaultDevice() )
+			outDev->refreshDefaultDeviceBinding();
 	}
 
 	if( mOutput ) {
@@ -403,11 +495,19 @@ void Context::setOutput( const OutputNodeRef &output )
 			uninitializeAllNodes();
 	}
 
-	mOutput = output;
+	{
+		ScopedGraphLock graphLock( this );
+		lock_guard<mutex> outLock( mOutputMutex );
+		mOutput = output;
+	}
+	refreshCachedFormat( output );
 	mOutputGeneration.fetch_add( 1 );
 
-	if( mOutput )
+	if( mOutput ) {
 		initializeAllNodes();
+		if( wasEnabled )
+			enable();
+	}
 	else {
 		if( ! isAudioThread() )
 			mAudioThreadId.store( std::thread::id() );
@@ -419,17 +519,86 @@ void Context::setOutput( const OutputNodeRef &output )
 bool Context::isActiveOutput( const OutputNode *output ) const
 {
 	lock_guard<recursive_mutex> lock( mEnableMutex );
-	if( mOutput )
-		return mOutput.get() == output;
+	OutputNodeRef curOut;
+	{
+		lock_guard<mutex> outLock( mOutputMutex );
+		curOut = mOutput;
+	}
+	if( curOut )
+		return curOut.get() == output;
 	return mEnabledOutput.lock().get() == output;
 }
 
 const OutputNodeRef& Context::getOutput()
 {
-	if( ! mOutput ) {
-		mOutput = createOutputDeviceNode();
+	bool needsCreate = false;
+	{
+		lock_guard<mutex> outLock( mOutputMutex );
+		needsCreate = ! mOutput;
+	}
+	if( needsCreate ) {
+		auto created = createOutputDeviceNode();
+		lock_guard<mutex> outLock( mOutputMutex );
+		if( ! mOutput )
+			mOutput = std::move( created );
 	}
 	return mOutput;
+}
+
+OutputNodeRef Context::getOutputCopy()
+{
+	if( auto out = getOutputSnapshot() )
+		return out;
+	return getOutput();
+}
+
+OutputNodeRef Context::getOutputSnapshot() const
+{
+	lock_guard<mutex> outLock( mOutputMutex );
+	return mOutput;
+}
+
+void Context::refreshCachedFormat( const OutputNodeRef &out )
+{
+	OutputNodeRef target = out ? out : getOutputSnapshot();
+	if( target ) {
+		mCachedSampleRate.store( target->getOutputSampleRate(), std::memory_order_release );
+		mCachedFramesPerBlock.store( target->getOutputFramesPerBlock(), std::memory_order_release );
+	}
+	else {
+		mCachedSampleRate.store( 0, std::memory_order_release );
+		mCachedFramesPerBlock.store( 0, std::memory_order_release );
+	}
+}
+
+size_t Context::getSampleRate()
+{
+	if( isAudioThread() ) {
+		size_t sr = mCachedSampleRate.load( std::memory_order_acquire );
+		if( sr > 0 )
+			return sr;
+	}
+	if( auto out = getOutputCopy() ) {
+		size_t sr = out->getOutputSampleRate();
+		mCachedSampleRate.store( sr, std::memory_order_release );
+		return sr;
+	}
+	return 0;
+}
+
+size_t Context::getFramesPerBlock()
+{
+	if( isAudioThread() ) {
+		size_t fpb = mCachedFramesPerBlock.load( std::memory_order_acquire );
+		if( fpb > 0 )
+			return fpb;
+	}
+	if( auto out = getOutputCopy() ) {
+		size_t fpb = out->getOutputFramesPerBlock();
+		mCachedFramesPerBlock.store( fpb, std::memory_order_release );
+		return fpb;
+	}
+	return 0;
 }
 
 void Context::initializeNode( const NodeRef &node )
@@ -465,6 +634,11 @@ void Context::initRecursisve( const NodeRef &node, set<NodeRef> &traversedNodes 
 	for( auto &input : node->getInputs() )
 		initRecursisve( input, traversedNodes );
 
+	for( Param *param : node->mParams ) {
+		if( auto proc = param->getProcessor() )
+			initRecursisve( proc, traversedNodes );
+	}
+
 	node->configureConnections();
 }
 
@@ -477,6 +651,11 @@ void Context::uninitRecursive( const NodeRef &node, set<NodeRef> &traversedNodes
 
 	for( auto &input : node->getInputs() )
 		uninitRecursive( input, traversedNodes );
+
+	for( Param *param : node->mParams ) {
+		if( auto proc = param->getProcessor() )
+			uninitRecursive( proc, traversedNodes );
+	}
 
 	node->uninitializeImpl();
 }
@@ -496,10 +675,16 @@ void Context::preProcess()
 
 void Context::postProcess()
 {
-	const size_t framesPerBlock = mOutput ? mOutput->getOutputFramesPerBlock() : getFramesPerBlock();
+	const size_t framesPerBlock = getFramesPerBlock();
+	const size_t sampleRate = getSampleRate();
 	processAutoPulledNodes();
 	postProcessScheduledEvents( framesPerBlock );
 	mNumProcessedFrames += framesPerBlock;
+	if( sampleRate > 0 && framesPerBlock > 0 ) {
+		const double delta = static_cast<double>( framesPerBlock ) / static_cast<double>( sampleRate );
+		double cur = mNumProcessedSeconds.load( std::memory_order_relaxed );
+		while( ! mNumProcessedSeconds.compare_exchange_weak( cur, cur + delta, std::memory_order_release, std::memory_order_relaxed ) ) {}
+	}
 
 	mProcessTimer.stop();
 	mTimeDuringLastProcessLoop = mProcessTimer.getSeconds();
@@ -615,26 +800,19 @@ const std::vector<Node *>& Context::getAutoPulledNodes()
 
 void Context::scheduleEvent( double when, const NodeRef &node, bool callFuncBeforeProcess, const std::function<void ()> &func )
 {
-	const uint64_t framesPerBlock = (uint64_t)getFramesPerBlock();
-	uint64_t eventFrameThreshold = std::max( mNumProcessedFrames.load(), timeToFrame( when, static_cast<double>( getSampleRate() ) ) );
-
-	// Place the threshold back one block so we can process the block first, guarding against wrap around
-	if( eventFrameThreshold >= framesPerBlock )
-		eventFrameThreshold -= framesPerBlock;
-
 	// TODO: support multiple events, at the moment only supporting one per node.
 	if( node->mEventScheduled ) {
 		cancelScheduledEvents( node );
 	}
 
-	lock_guard<mutex> lock( mMutex );
+	ScopedGraphLock lock( this );
 	node->mEventScheduled = true;
-	mScheduledEvents.push_back( ScheduledEvent( eventFrameThreshold, node, callFuncBeforeProcess, func ) );
+	mScheduledEvents.push_back( ScheduledEvent( when, node, callFuncBeforeProcess, func ) );
 }
 
 void Context::cancelScheduledEvents( const NodeRef &node )
 {
-	lock_guard<mutex> lock( mMutex );
+	ScopedGraphLock lock( this );
 
 	for( auto eventIt = mScheduledEvents.begin(); eventIt != mScheduledEvents.end(); ++eventIt ) {
 		if( eventIt->mNode == node ) {
@@ -653,20 +831,29 @@ void Context::cancelScheduledEvents( const NodeRef &node )
 // note: we should be synchronized with mMutex by the OutputDeviceNode impl, so mScheduledEvents is safe to modify
 void Context::preProcessScheduledEvents()
 {
-	const uint64_t framesPerBlock = (uint64_t)getFramesPerBlock();
-	const uint64_t numProcessedFrames = mNumProcessedFrames;
+	const size_t framesPerBlock = getFramesPerBlock();
+	const size_t sampleRate = getSampleRate();
+	if( framesPerBlock == 0 || sampleRate == 0 )
+		return;
+
+	const double blockStart = mNumProcessedSeconds.load( std::memory_order_acquire );
+	const double blockEnd = blockStart + static_cast<double>( framesPerBlock ) / static_cast<double>( sampleRate );
 
 	for( auto &event : mScheduledEvents ) {
-		if( numProcessedFrames >= event.mEventFrameThreshold ) {
+		if( event.mEventTimeSeconds < blockEnd ) {
 			event.mProcessingEvent = true;
-			uint64_t frameOffset = numProcessedFrames - event.mEventFrameThreshold;
+			size_t frameOffset = 0;
+			if( event.mEventTimeSeconds > blockStart ) {
+				const double relFrames = ( event.mEventTimeSeconds - blockStart ) * static_cast<double>( sampleRate );
+				frameOffset = std::min<size_t>( framesPerBlock, static_cast<size_t>( std::llround( relFrames ) ) );
+			}
 			if( event.mCallFuncBeforeProcess ) {
-				event.mNode->mProcessFramesRange.first = size_t( framesPerBlock - frameOffset );
+				event.mNode->mProcessFramesRange.first = frameOffset;
 				event.mFunc();
 			}
 			else {
 				// set the process range but don't call its function until postProcess()
-				event.mNode->mProcessFramesRange.second = (size_t)frameOffset;
+				event.mNode->mProcessFramesRange.second = frameOffset;
 			}
 		}
 	}
@@ -745,10 +932,14 @@ void printRecursive( ostream &stream, const NodeRef &node, size_t depth, set<Nod
 
 string Context::printGraphToString()
 {
+	ScopedGraphLock lock( this );
 	stringstream stream;
 	set<NodeRef> traversedNodes;
 
-	printRecursive( stream, getOutput(), 0, traversedNodes );
+	if( OutputNodeRef out = getOutputSnapshot() )
+		printRecursive( stream, out, 0, traversedNodes );
+	else
+		stream << "(no output)" << endl;
 
 	if( ! mAutoPulledNodes.empty() ) {
 		stream << "(auto-pulled:)" << endl;
