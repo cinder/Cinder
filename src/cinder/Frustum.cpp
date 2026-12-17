@@ -52,6 +52,12 @@ FrustumT<T>::FrustumT( const Mat4T &mat )
 }
 
 template<typename T>
+FrustumT<T>::FrustumT( const Mat4T &mat, Camera::DepthMode depthMode )
+{
+	set( mat, depthMode );
+}
+
+template<typename T>
 void FrustumT<T>::set( const Camera &cam )
 {
 	vec3 ntl, ntr, nbl, nbr;
@@ -91,14 +97,29 @@ void FrustumT<T>::set( const Vec3T &ntl, const Vec3T &ntr, const Vec3T &nbl, con
 template<typename T>
 void FrustumT<T>::set( const Mat4T &mat )
 {
+	set( mat, Camera::DepthMode::NegOneToOne );
+}
+
+template<typename T>
+void FrustumT<T>::set( const Mat4T &mat, Camera::DepthMode depthMode )
+{
 	// Based on: Fast Extraction of Viewing Frustum Planes from the WorldView-Projection Matrix
 	//       by: Gil Gribb and Klaus Hartmann
 	mFrustumPlanes[TOP].set( mat[0][3] - mat[0][1], mat[1][3] - mat[1][1], mat[2][3] - mat[2][1], -mat[3][3] + mat[3][1] );
 	mFrustumPlanes[BOTTOM].set( mat[0][3] + mat[0][1], mat[1][3] + mat[1][1], mat[2][3] + mat[2][1], -mat[3][3] - mat[3][1] );
 	mFrustumPlanes[LEFT].set( mat[0][3] + mat[0][0], mat[1][3] + mat[1][0], mat[2][3] + mat[2][0], -mat[3][3] - mat[3][0] );
 	mFrustumPlanes[RIGHT].set( mat[0][3] - mat[0][0], mat[1][3] - mat[1][0], mat[2][3] - mat[2][0], -mat[3][3] + mat[3][0] );
-	mFrustumPlanes[NEAR].set( mat[0][3] + mat[0][2], mat[1][3] + mat[1][2], mat[2][3] + mat[2][2], -mat[3][3] - mat[3][2] );
 	mFrustumPlanes[FAR].set( mat[0][3] - mat[0][2], mat[1][3] - mat[1][2], mat[2][3] - mat[2][2], -mat[3][3] + mat[3][2] );
+
+	// The near plane is the only one whose clip-space test depends on the depth range: z >= -w for [-1,1], z >= 0 for [0,1].
+	switch( depthMode ) {
+		case Camera::DepthMode::ZeroToOne:
+			mFrustumPlanes[NEAR].set( mat[0][2], mat[1][2], mat[2][2], -mat[3][2] );
+			break;
+		case Camera::DepthMode::NegOneToOne:
+			mFrustumPlanes[NEAR].set( mat[0][3] + mat[0][2], mat[1][3] + mat[1][2], mat[2][3] + mat[2][2], -mat[3][3] - mat[3][2] );
+			break;
+	}
 }
 
 template<typename T>
