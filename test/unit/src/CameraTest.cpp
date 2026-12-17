@@ -317,6 +317,35 @@ TEST_CASE( "CameraStereo", "[Camera]" )
 			REQUIRE( maxAbsDiff( cam.getProjectionMatrix() * cam.getInverseProjectionMatrix(), mat4( 1.0f ) ) < 1e-4f );
 		}
 	}
+
+	SECTION( "setEyeSeparation and setConvergence(d, true) invalidate view and inverse-view caches" )
+	{
+		CameraStereo cam( 1280, 720, 60.0f, 0.1f, 500.0f );
+		cam.lookAt( vec3( 0, 0, 5 ), vec3( 0, 0, 0 ) );
+		cam.setConvergence( 5.0f );
+		cam.setEyeSeparation( 0.1f );
+		cam.enableStereoLeft();
+
+		// Prime both view and inverse-view caches.
+		const mat4 initialView = cam.getViewMatrix();
+		const mat4 initialInvView = cam.getInverseViewMatrix();
+		REQUIRE( maxAbsDiff( initialView * initialInvView, mat4( 1.0f ) ) < 1e-5f );
+
+		// Reading getInverseViewMatrix() first after setEyeSeparation() must not return stale data.
+		cam.setEyeSeparation( 0.4f );
+		const mat4 invAfterSep = cam.getInverseViewMatrix();
+		const mat4 viewAfterSep = cam.getViewMatrix();
+		REQUIRE( maxAbsDiff( invAfterSep, initialInvView ) > 0.1f );
+		REQUIRE( maxAbsDiff( viewAfterSep * invAfterSep, mat4( 1.0f ) ) < 1e-5f );
+
+		// setConvergence(d, true) updates mEyeSeparation and must invalidate both view and inverse-view caches.
+		cam.setConvergence( 30.0f, true );
+		const mat4 viewAfterConv = cam.getViewMatrix();
+		const mat4 invAfterConv = cam.getInverseViewMatrix();
+		REQUIRE( maxAbsDiff( viewAfterConv, viewAfterSep ) > 0.1f );
+		REQUIRE( maxAbsDiff( invAfterConv, invAfterSep ) > 0.1f );
+		REQUIRE( maxAbsDiff( viewAfterConv * invAfterConv, mat4( 1.0f ) ) < 1e-5f );
+	}
 }
 
 TEST_CASE( "CameraFrustum", "[Camera]" )

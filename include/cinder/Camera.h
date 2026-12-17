@@ -283,7 +283,7 @@ class CI_API CameraStereo : public CameraPersp {
 	//! Returns the distance between the camera's for the left and right eyes.
 	float			getEyeSeparation() const { return mEyeSeparation; }
 	//! Sets the distance between the camera's for the left and right eyes. This affects the parallax effect. 
-	void			setEyeSeparation( float distance ) { mEyeSeparation = distance; mModelViewCached = false; mProjectionCached = false; }
+	void			setEyeSeparation( float distance ) { mEyeSeparation = distance; dirtyViewCaches(); mProjectionCached = false; }
 	//! Returns the location of the currently enabled eye camera.
 	vec3			getEyePointShifted() const;
 	

@@ -418,11 +418,14 @@ vec3 CameraStereo::getEyePointShifted() const
 }
 
 void CameraStereo::setConvergence( float distance, bool adjustEyeSeparation )
-{ 
-	mConvergence = distance; mProjectionCached = false;
+{
+	mConvergence = distance;
+	mProjectionCached = false;
 
-	if( adjustEyeSeparation )
+	if( adjustEyeSeparation ) {
 		mEyeSeparation = mConvergence / 30.0f;
+		dirtyViewCaches();
+	}
 }
 	
 const mat4& CameraStereo::getProjectionMatrix() const 
