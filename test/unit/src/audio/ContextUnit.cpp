@@ -2421,5 +2421,116 @@ TEST_CASE( "audio/DeviceRecovery" )
 		mgr->pollNotifications();
 		CHECK( devicesChanged == 1 );
 	}
+
+	SECTION( "DeviceManagerWasapi preserves user sample rate override until hardware sample rate changes" )
+	{
+		using TestAccess = msw::DeviceManagerWasapiTestAccess;
+		using Usage = TestAccess::DeviceInfo::Usage;
+
+		TestAccess::ScanResult scan;
+		scan.mSucceeded = true;
+		scan.mScannedDevices = {
+			TestAccess::makeEndpoint( "ep-sr", L"ep-sr", "Test DAC", Usage::OUTPUT, 2, 48000, 480, 24, 0x3 )
+		};
+		scan.mDefaultOutputKey = "ep-sr";
+
+		auto mgr = TestAccess::create( [&]() { return scan; } );
+		auto dev = mgr->getDefaultOutput();
+		REQUIRE( dev != nullptr );
+		CHECK( mgr->getSampleRate( dev ) == 48000 );
+
+		// App requests 44.1 kHz via setSampleRate (as in Device::updateFormat)
+		mgr->setSampleRate( dev, 44100 );
+		CHECK( mgr->getSampleRate( dev ) == 44100 );
+
+		// Unrelated device scan at same 48 kHz hardware rate must preserve user 44.1 kHz override
+		mgr->notifyStreamInvalidated();
+		REQUIRE( TestAccess::waitForPendingDispatch( *mgr ) );
+		mgr->pollNotifications();
+		CHECK( mgr->getSampleRate( dev ) == 44100 );
+
+		// Actual hardware format change to 96 kHz resets the user override to the new hardware rate
+		scan.mScannedDevices[0] = TestAccess::makeEndpoint( "ep-sr", L"ep-sr", "Test DAC", Usage::OUTPUT, 2, 96000, 960, 24, 0x3 );
+		mgr->notifyStreamInvalidated();
+		REQUIRE( TestAccess::waitForPendingDispatch( *mgr ) );
+		mgr->pollNotifications();
+		CHECK( mgr->getSampleRate( dev ) == 96000 );
+	}
 #endif
+
+	SECTION( "Context::disconnectAllNodes clears auto-pulled nodes, drops stray references, and reinitializes cleanly across format changes" )
+	{
+		auto ctx = make_shared<MockContext>();
+		auto out256 = ctx->makeNode( new MockOutputNode() );
+		out256->mFramesPerBlock = 256;
+		ctx->setOutput( out256 );
+
+		weak_ptr<Node> weakStrayMonitor;
+		MonitorNodeRef keptChainedMonitorA;
+		MonitorNodeRef keptChainedMonitorB;
+		MonitorNodeRef keptInlineMonitor;
+		{
+			auto gen = ctx->makeNode( new GenSineNode( 440.0f, Node::Format().autoEnable() ) );
+			auto strayMonitor = ctx->makeNode( new MonitorNode() );
+			keptChainedMonitorA = ctx->makeNode( new MonitorNode() );
+			keptChainedMonitorB = ctx->makeNode( new MonitorNode() );
+			keptInlineMonitor = ctx->makeNode( new MonitorNode() );
+			weakStrayMonitor = strayMonitor;
+
+			// 1. Standalone auto-pulled monitor (no outputs)
+			gen >> strayMonitor;
+			// 2. Chained auto-pulled monitors (disconnecting B adds A to mAutoPulledNodes mid-traversal)
+			gen >> keptChainedMonitorA >> keptChainedMonitorB;
+			// 3. Inline monitor connected to output (disconnectRecursive(out) temporarily adds it to auto-pull)
+			gen >> keptInlineMonitor >> out256;
+
+			ctx->initializeAllNodes();
+			REQUIRE( ctx->getAutoPulledNodes().size() == 2 );
+			CHECK( keptInlineMonitor->getWindowSize() == 256 );
+		}
+
+		// strayMonitor is still kept alive solely by Context::mAutoPulledNodes before disconnectAllNodes()
+		CHECK( ! weakStrayMonitor.expired() );
+
+		ctx->disconnectAllNodes();
+
+		// All auto-pulled containers must be cleared, stray monitor released, and retained monitors uninitialized
+		CHECK( ctx->getAutoPulledNodes().empty() );
+		CHECK( weakStrayMonitor.expired() );
+		CHECK( ! keptChainedMonitorA->isInitialized() );
+		CHECK( ! keptChainedMonitorB->isInitialized() );
+		CHECK( ! keptInlineMonitor->isInitialized() );
+		CHECK( keptChainedMonitorA->getInputs().empty() );
+		CHECK( keptChainedMonitorB->getInputs().empty() );
+		CHECK( keptInlineMonitor->getInputs().empty() );
+		CHECK( keptInlineMonitor->getOutputs().empty() );
+
+		// Calling disconnectAllOutputs() on retained monitors must not desync or assert
+		keptChainedMonitorA->disconnectAllOutputs();
+		keptChainedMonitorB->disconnectAllOutputs();
+		keptInlineMonitor->disconnectAllOutputs();
+
+		// Change output block size from 256 -> 1024 while retained monitor is detached, then reconnect and render
+		auto out1024 = ctx->makeNode( new MockOutputNode() );
+		out1024->mFramesPerBlock = 1024;
+		ctx->setOutput( out1024 );
+
+		auto gen2 = ctx->makeNode( new GenSineNode( 220.0f, Node::Format().autoEnable() ) );
+		gen2 >> keptInlineMonitor;
+		ctx->initializeAllNodes();
+		CHECK( ctx->getAutoPulledNodes().size() == 1 );
+		CHECK( keptInlineMonitor->getWindowSize() == 1024 );
+
+		ctx->enable();
+		CHECK( out1024->renderOneBlock() );
+		const auto &buf = keptInlineMonitor->getBuffer();
+		CHECK( buf.getNumFrames() == 1024 );
+
+		keptInlineMonitor >> out1024;
+		CHECK( ctx->getAutoPulledNodes().empty() );
+
+		ctx->disable();
+		ctx->disconnectAllNodes();
+		CHECK( ctx->getAutoPulledNodes().empty() );
+	}
 }

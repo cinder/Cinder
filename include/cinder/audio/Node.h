@@ -292,6 +292,8 @@ class CI_API NodeAutoPullable : public Node {
 	void updatePullMethod();
 
 	bool mIsPulledByContext;
+
+	friend class Context;
 };
 
 //! RAII-style utility class to set a \a Node's enabled state and have it restored at the end of the current scope block.

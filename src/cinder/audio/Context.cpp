@@ -439,12 +439,32 @@ void Context::uninitializeAllNodes()
 
 void Context::disconnectAllNodes()
 {
+	ScopedGraphLock lock( this );
+
 	OutputNodeRef out = getOutputSnapshot();
 	set<NodeRef> traversedNodes;
 	disconnectRecursive( out, traversedNodes );
 
-	for( const auto& node : mAutoPulledNodes )
+	// Snapshot mAutoPulledNodes because disconnecting nodes can mutate mAutoPulledNodes.
+	vector<NodeRef> autoPulled( mAutoPulledNodes.begin(), mAutoPulledNodes.end() );
+	for( const auto &node : autoPulled )
 		disconnectRecursive( node, traversedNodes );
+
+	// Clear remaining auto-pulled nodes, reset their mIsPulledByContext state, and uninitialize them
+	// so any retained node that is later reconnected after a format change initializes with fresh buffers.
+	set<NodeRef> detachedAutoPulled = std::move( mAutoPulledNodes );
+	mAutoPulledNodes.clear();
+	mAutoPullCache.clear();
+	mAutoPullCacheDirty = false;
+	mAutoPullRequired = false;
+	mAutoPullNeedsReinit.store( false );
+
+	for( const auto &node : detachedAutoPulled ) {
+		if( auto autoPullable = dynamic_pointer_cast<NodeAutoPullable>( node ) )
+			autoPullable->mIsPulledByContext = false;
+		if( node )
+			node->uninitializeImpl();
+	}
 }
 
 void Context::setOutput( const OutputNodeRef &output )
