@@ -108,6 +108,8 @@ class CI_API Camera {
 	
 	//! Returns the Camera's Projection matrix, which converts view-space into clip-space
 	virtual const mat4&	getProjectionMatrix() const { if( ! mProjectionCached ) calcProjection(); return mProjectionMatrix; }
+	//! Returns the Camera's Inverse Projection matrix, which converts clip-space into view-space
+	virtual const mat4&	getInverseProjectionMatrix() const { if( ! mProjectionCached ) calcProjection(); return mInverseProjectionMatrix; }
 	//! Returns the Camera's View matrix, which converts world-space into view-space
 	virtual const mat4&	getViewMatrix() const { if( ! mModelViewCached ) calcViewMatrix(); return mViewMatrix; }
 	//! Returns the Camera's Inverse View matrix, which converts view-space into world-space
@@ -293,6 +295,7 @@ class CI_API CameraStereo : public CameraPersp {
 	void getFarClipCoordinates( vec3 *topLeft, vec3 *topRight, vec3 *bottomLeft, vec3 *bottomRight ) const override { return getShiftedClipCoordinates( mFarClip, mFarClip / mNearClip, topLeft, topRight, bottomLeft, bottomRight ); }
 	
 	const mat4&	getProjectionMatrix() const override;
+	const mat4&	getInverseProjectionMatrix() const override;
 	const mat4&	getViewMatrix() const override;
 	const mat4&	getInverseViewMatrix() const override;
 
