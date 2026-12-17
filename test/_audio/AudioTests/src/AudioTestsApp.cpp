@@ -104,7 +104,8 @@ void AudioTestsApp::setup()
 #endif
 #if TEST_LOW_LATENCY
 	auto lineOut = ctx->createOutputDeviceNode();
-	lineOut->getDevice()->updateFormat( audio::Device::Format().framesPerBlock( 64 ) );
+	if( auto dev = lineOut->getDevice() )
+		dev->updateFormat( audio::Device::Format().framesPerBlock( 64 ) );
 	ctx->setOutput( lineOut );
 #endif
 
@@ -136,6 +137,10 @@ void AudioTestsApp::reload()
 void AudioTestsApp::printDefaultOutput()
 {
 	audio::DeviceRef device = audio::Device::getDefaultOutput();
+	if( ! device ) {
+		CI_LOG_W( "No default output device available." );
+		return;
+	}
 
 	CI_LOG_I( "device name: " << device->getName() );
 	console() << "\t input channels: " << device->getNumInputChannels() << endl;
@@ -168,8 +173,15 @@ void AudioTestsApp::keyDown( app::KeyEvent event )
 		}
 	}
 	else if( event.getCode() == app::KeyEvent::KEY_SLASH ) {
-		audio::master()->setEnabled( ! audio::master()->isEnabled() );
-		CI_LOG_I( "ImGui enabled: " << mImGuiEnabled );
+		try {
+			auto *ctx = audio::master();
+			auto outDev = dynamic_pointer_cast<audio::OutputDeviceNode>( ctx->getOutputSnapshot() );
+			const bool enabledOrPending = ctx->isEnabled() || ( outDev && outDev->isPendingResume() );
+			ctx->setEnabled( ! enabledOrPending );
+		}
+		catch( const std::exception &exc ) {
+			CI_LOG_E( "Context::setEnabled() failed: " << exc.what() );
+		}
 	}
 
 	//if( ! handled ) {
@@ -240,35 +252,44 @@ void substituteNodeLabel( std::string &label )
 	}
 }
 
-void showNodeFn( audio::Node *node, bool expand, audio::Node **hovered, set<audio::Node *> &traversedNodes  )
+void showNodeFn( ci::audio::Context *ctx, const audio::NodeRef &node, bool expand, audio::NodeRef *hovered, set<audio::Node *> &traversedNodes )
 {
+	if( ! node )
+		return;
+
 	string label = node->getName();
 	substituteNodeLabel( label );
 
+	set<audio::NodeRef> inputs;
+	{
+		lock_guard<mutex> lock( ctx->getMutex() );
+		inputs = node->getInputs();
+	}
+
 	ImGuiTreeNodeFlags treeNodeFlags = 0;
 	im::PushStyleColor( ImGuiCol_Text, node->isEnabled() ? ImVec4( 1, 1, 1, 1 ) : im::GetStyleColorVec4( ImGuiCol_TextDisabled ) );
-	if( node->getNumConnectedInputs() > 0 ) {
+	if( ! inputs.empty() ) {
 		if( expand )
-			im::SetNextTreeNodeOpen( true );
+			im::SetNextItemOpen( true );
 
 		if( im::TreeNodeEx( label.c_str(), treeNodeFlags ) ) {
 
-			if( traversedNodes.count( node ) ) {
+			if( traversedNodes.count( node.get() ) ) {
 				im::Text( "** recursion detected **" );
 				im::PopStyleColor();
 				im::TreePop();
 				return;
 			}
 			else {
-				traversedNodes.insert( node );
+				traversedNodes.insert( node.get() );
 			}
 
 			if( im::IsItemHovered() ) {
 				*hovered = node;
 			}
 
-			for( const auto &input : node->getInputs() ) {
-				showNodeFn( input.get(), expand, hovered, traversedNodes );
+			for( const auto &input : inputs ) {
+				showNodeFn( ctx, input, expand, hovered, traversedNodes );
 			}
 
 			im::TreePop();
@@ -297,15 +318,25 @@ void showContextGraph( ci::audio::Context *ctx )
 	im::Checkbox( "expand all", &expand );
 
 	im::BeginChild( "Context Graph", vec2( 0, im::GetWindowHeight() - 100 ) );
-	audio::Node *hovered = nullptr;
-	showNodeFn( ctx->getOutput().get(), expand, &hovered, traversedNodes );
+	audio::NodeRef hovered;
+	if( auto output = ctx->getOutput() )
+		showNodeFn( ctx, output, expand, &hovered, traversedNodes );
 
-	const auto autoPulledNodes = ctx->getAutoPulledNodes();
-	if( autoPulledNodes.size() > 0 ) {
+	vector<audio::NodeRef> autoPulledNodes;
+	{
+		lock_guard<mutex> lock( ctx->getMutex() );
+		const auto &cached = ctx->getAutoPulledNodes();
+		autoPulledNodes.reserve( cached.size() );
+		for( audio::Node *node : cached ) {
+			if( node )
+				autoPulledNodes.push_back( node->shared_from_this() );
+		}
+	}
+	if( ! autoPulledNodes.empty() ) {
 		im::Separator();
 		im::Text( "auto pulled nodes: %d", (int)autoPulledNodes.size() );
-		for( const auto& node : autoPulledNodes ) {
-			showNodeFn( node, expand, &hovered, traversedNodes );
+		for( const auto &node : autoPulledNodes ) {
+			showNodeFn( ctx, node, expand, &hovered, traversedNodes );
 		}
 	}
 
@@ -317,18 +348,28 @@ void showContextGraph( ci::audio::Context *ctx )
 		string name = hovered->getName();
 		substituteNodeLabel( name );
 
-		const char *processMode = hovered->getProcessesInPlace() ? "in-place" : "sum"; 
+		bool processesInPlace = false;
+		audio::Node::ChannelMode mode = audio::Node::ChannelMode::SPECIFIED;
+		size_t numChannels = 0;
+		{
+			lock_guard<mutex> lock( ctx->getMutex() );
+			processesInPlace = hovered->getProcessesInPlace();
+			mode = hovered->getChannelMode();
+			numChannels = hovered->getNumChannels();
+		}
+
+		const char *processMode = processesInPlace ? "in-place" : "sum";
 		string channelMode;
-		switch( hovered->getChannelMode() ) {
+		switch( mode ) {
 			case audio::Node::ChannelMode::SPECIFIED:		channelMode = "specified"; break;
 			case audio::Node::ChannelMode::MATCHES_INPUT:	channelMode = "matches input"; break;
 			case audio::Node::ChannelMode::MATCHES_OUTPUT:	channelMode = "matches output"; break;
 			default: CI_ASSERT_NOT_REACHABLE(); break;
 		}
 
-		im::Text( "%s: channels: %d, mode: %s (%s)", name.c_str(), hovered->getNumChannels(), processMode, channelMode.c_str() );
+		im::Text( "%s: channels: %d, mode: %s (%s)", name.c_str(), (int)numChannels, processMode, channelMode.c_str() );
 
-		auto mathNode = dynamic_cast<audio::MathNode *>( hovered );
+		auto mathNode = dynamic_cast<audio::MathNode *>( hovered.get() );
 		if( mathNode ) {
 			im::SameLine();
 			im::Text( "| value: %0.3f", mathNode->getValue() );
@@ -373,9 +414,16 @@ void AudioTestsApp::updateImGui()
 		im::Separator();
 		im::Text( "Audio" );
 
-		bool audioEnabled = audio::master()->isEnabled();
+		auto *ctx = audio::master();
+		auto outDev = dynamic_pointer_cast<audio::OutputDeviceNode>( ctx->getOutputSnapshot() );
+		bool audioEnabled = ctx->isEnabled() || ( outDev && outDev->isPendingResume() );
 		if( im::Checkbox( "enabled ('/')", &audioEnabled ) ) {
-			audio::master()->setEnabled( audioEnabled );
+			try {
+				ctx->setEnabled( audioEnabled );
+			}
+			catch( const std::exception &exc ) {
+				CI_LOG_E( "Context::setEnabled() failed: " << exc.what() );
+			}
 		}
 
 		if( im::Button( "print audio graph" ) ) {
@@ -423,6 +471,7 @@ void AudioTestsApp::updateContextUI()
 	auto ctx = audio::master();
 
 	im::Text( "dsp %s, samplerate: %d, frames per block: %d", ( ctx->isEnabled() ? "enabled" : "disabled" ), (int)ctx->getSampleRate(), (int)ctx->getFramesPerBlock() );
+	im::Text( "processed frames: %llu (%.2fs)", (unsigned long long)ctx->getNumProcessedFrames(), ctx->getNumProcessedSeconds() );
 	im::Separator();
 	showContextGraph( ctx );
 

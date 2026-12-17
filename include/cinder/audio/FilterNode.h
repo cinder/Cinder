@@ -47,21 +47,21 @@ class CI_API FilterBiquadNode : public Node {
 	virtual ~FilterBiquadNode() {}
 
 	//! Sets the mode, which updates the coefficients so that the frequency response is that of a common type of filter. \see Mode.
-	void	setMode( Mode mode )	{ mMode = mode; mCoeffsDirty = true; }
+	void	setMode( Mode mode )	{ mMode.store( mode, std::memory_order_release ); mCoeffsDirty.exchange( true, std::memory_order_seq_cst ); }
 	//! Returns the current mode.
-	Mode	getMode() const			{ return mMode; }
+	Mode	getMode() const			{ return mMode.load( std::memory_order_acquire ); }
 	//! Sets the frequency in hertz. This is interpreted differently depending on what the current Mode is.
-	void	setFreq( float freq )	{ mFreq = freq; mCoeffsDirty = true; }
+	void	setFreq( float freq )	{ mFreq.store( freq, std::memory_order_release ); mCoeffsDirty.exchange( true, std::memory_order_seq_cst ); }
 	//! Returns the current frequency in hertz.
-	float	getFreq() const			{ return mFreq; }
+	float	getFreq() const			{ return mFreq.load( std::memory_order_acquire ); }
 	//! Sets the q, or 'quality', parameter of the Biquad, which can be thought of as the sharpness of the filter.
-	void	setQ( float q )			{ mQ = q; mCoeffsDirty = true; }
+	void	setQ( float q )			{ mQ.store( q, std::memory_order_release ); mCoeffsDirty.exchange( true, std::memory_order_seq_cst ); }
 	// Returns the q, or 'quality', parameter of the Biquad.
-	float	getQ() const			{ return mQ; }
+	float	getQ() const			{ return mQ.load( std::memory_order_acquire ); }
 	//! Sets the gain of the filter in decibels.  Not used in all Mode's.
-	void	setGain( float gain )	{ mGain = gain; mCoeffsDirty = true; }
+	void	setGain( float gain )	{ mGain.store( gain, std::memory_order_release ); mCoeffsDirty.exchange( true, std::memory_order_seq_cst ); }
 	//! Returns the gain of the filter in decibels.
-	float	getGain() const			{ return mGain; }
+	float	getGain() const			{ return mGain.load( std::memory_order_acquire ); }
 
   protected:
 	void initialize()				override;
@@ -75,8 +75,8 @@ class CI_API FilterBiquadNode : public Node {
 	BufferT<double> mBufferd;
 	size_t mNiquist;
 
-	Mode mMode;
-	float mFreq, mQ, mGain;
+	std::atomic<Mode>	mMode;
+	std::atomic<float>	mFreq, mQ, mGain;
 };
 
 //! A low-pass filtering Node. This is a subclass of FilterBiquadNode and manages its configuration appropriately.
@@ -89,11 +89,11 @@ class FilterLowPassNode : public FilterBiquadNode {
 	//! Sets the cutoff frequency in hertz, above which frequencies are attenuated.
 	void	setCutoffFreq( float freq )			{ setFreq( freq ); }
 	//! Returns the cutoff frequency in hertz.
-	float	getCutoffFreq() const				{ return mFreq; }
+	float	getCutoffFreq() const				{ return getFreq(); }
 	//! Sets the resonance of the filter in decibels.
 	void	setResonance( float resonance )		{ setQ( resonance ); }
 	//! Returns the resonance of the filter in decibels.
-	float	getResonance() const				{ return mQ; }
+	float	getResonance() const				{ return getQ(); }
 };
 
 //! A high-pass filtering Node. This is a subclass of FilterBiquadNode and manages its configuration appropriately.
@@ -106,11 +106,11 @@ class FilterHighPassNode : public FilterBiquadNode {
 	//! Sets the cutoff frequency in hertz, below which frequencies are attenuated.
 	void	setCutoffFreq( float freq )			{ setFreq( freq ); }
 	//! Returns the cutoff frequency in hertz.
-	float	getCutoffFreq() const				{ return mFreq; }
+	float	getCutoffFreq() const				{ return getFreq(); }
 	//! Sets the resonance of the filter in decibels.
 	void	setResonance( float resonance )		{ setQ( resonance ); }
 	//! Returns the resonance of the filter in decibels.
-	float	getResonance() const				{ return mQ; }
+	float	getResonance() const				{ return getQ(); }
 };
 
 //! A band-pass filtering Node. This is a subclass of FilterBiquadNode and manages its configuration appropriately.
@@ -123,11 +123,11 @@ class FilterBandPassNode : public FilterBiquadNode {
 	//! Sets the center frequency of the filter in hertz.
 	void	setCenterFreq( float freq )	{ setFreq( freq ); }
 	//! Returns the center frequency of the filter in hertz.
-	float	getCenterFreq() const		{ return mFreq; }
+	float	getCenterFreq() const		{ return getFreq(); }
 	//! Sets the width of the filtering.
 	void	setWidth( float width )		{ setQ( width ); }
 	//! Returns the width of the filtering.
-	float	getWidth() const			{ return mQ; }
+	float	getWidth() const			{ return getQ(); }
 };
 
 } } // namespace cinder::audio

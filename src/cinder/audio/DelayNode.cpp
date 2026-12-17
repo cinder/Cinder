@@ -65,32 +65,46 @@ void DelayNode::setDelaySeconds( float seconds )
 
 void DelayNode::setMaxDelaySeconds( float seconds )
 {
-	size_t delayFrames = lroundf( seconds * getSampleRate() );
-
-	size_t delayBufferFrames = max( getFramesPerBlock(), delayFrames ) + 1;
-
-	mDelayBuffer.setSize( delayBufferFrames, getNumChannels() );
-	mDelayBuffer.zero();
-
-	mMaxDelaySeconds = seconds;
-	mWriteIndex = 0;
+	seconds = math<float>::max( seconds, 0 );
+	auto ctx = getContext();
+	if( ctx ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		const size_t sr = ctx->getSampleRate();
+		const size_t fpb = ctx->getFramesPerBlock();
+		size_t delayFrames = ( sr > 0 ) ? size_t( lroundf( seconds * sr ) ) : 0;
+		size_t delayBufferFrames = max( fpb, delayFrames ) + 1;
+		mDelayBuffer.setSize( delayBufferFrames, getNumChannels() );
+		mDelayBuffer.zero();
+		mMaxDelaySeconds = seconds;
+		mWriteIndex = 0;
+	}
+	else {
+		mMaxDelaySeconds = seconds;
+		mWriteIndex = 0;
+	}
 }
 
 void DelayNode::clearBuffer()
 {
-	lock_guard<mutex> lock( getContext()->getMutex() );
-
-	mDelayBuffer.zero();
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		mDelayBuffer.zero();
+	}
+	else {
+		mDelayBuffer.zero();
+	}
 }
 
 void DelayNode::initialize()
 {
-	mSampleRate = (float)getSampleRate();
+	const size_t sr = getSampleRate();
+	const size_t fpb = getFramesPerBlock();
+	mSampleRate = static_cast<float>( sr );
 	mWriteIndex = 0;
 
-	if( mDelayBuffer.getNumChannels() != getNumChannels() )
-		mDelayBuffer.setNumChannels( getNumChannels() );
-
+	const size_t delayFrames = ( sr > 0 ) ? size_t( lroundf( mMaxDelaySeconds * sr ) ) : 0;
+	const size_t delayBufferFrames = max( fpb, delayFrames ) + 1;
+	mDelayBuffer.setSize( delayBufferFrames, getNumChannels() );
 	mDelayBuffer.zero();
 }
 
@@ -104,7 +118,7 @@ void DelayNode::process( Buffer *buffer )
 
 	// currently doesn't support delay buffer size smaller than one processing block.
 	// TODO: with more work this can support smaller delay sizes (and more effects).
-	if( delayBufferFrames < numFrames )
+	if( sampleRate <= 0.0f || delayBufferFrames < numFrames || numFrames == 0 )
 		return;
 
 	size_t writeIndex = mWriteIndex;

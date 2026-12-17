@@ -26,6 +26,9 @@
 #include "cinder/audio/Node.h"
 #include "cinder/audio/Device.h"
 
+#include <atomic>
+#include <mutex>
+
 namespace cinder { namespace audio {
 
 typedef std::shared_ptr<class OutputNode>			OutputNodeRef;
@@ -70,14 +73,24 @@ class CI_API OutputNode : public Node {
 //! If number of channels hasn't been specified via Node::Format, defaults to `min( 2, getDevice()->getNumOutputChannels() )`.
 class CI_API OutputDeviceNode : public OutputNode {
   public:
-	virtual ~OutputDeviceNode() {}
+	virtual ~OutputDeviceNode();
 
-	//! Returns a shared_ptr to the Device that this OutputDeviceNode operates.
-	const DeviceRef& getDevice() const		{ return mDevice; }
+	//! Returns a shared_ptr to the Device that this OutputDeviceNode operates (may be empty when suspended with no device).
+	DeviceRef getDevice() const;
 
-	//! Implemented to return the samplerate of the owned Device.
+	//! Configures whether this OutputDeviceNode automatically switches when the system default output device changes.
+	void setFollowsDefaultDevice( bool follow );
+	//! Returns true if this OutputDeviceNode follows the system default output device.
+	bool isFollowingDefaultDevice() const	{ return mFollowsDefaultDevice.load(); }
+
+	//! Returns true if this OutputDeviceNode is suspended awaiting an available output device to resume playback.
+	bool isPendingResume() const			{ return mResumeWhenDeviceAvailable.load(); }
+	//! Returns true if this OutputDeviceNode has no active healthy output device client.
+	bool isSuspended() const				{ return ! getDevice() || ! isDeviceClientHealthy(); }
+
+	//! Implemented to return the samplerate of the owned Device, or 0 if suspended with no Device.
 	size_t getOutputSampleRate() override;
-	//! Implemented to return the frames per block of the owned Device.
+	//! Implemented to return the frames per block of the owned Device, or 0 if suspended with no Device.
 	size_t getOutputFramesPerBlock() override;
 
 	//! Overridden to append the Device's name.
@@ -86,12 +99,38 @@ class CI_API OutputDeviceNode : public OutputNode {
   protected:
 	OutputDeviceNode( const DeviceRef &device, const Format &format = Format() );
 
+	void onContextSet() override;
+	void onDisableRequested() override;
+
 	virtual void deviceParamsWillChange();
 	virtual void deviceParamsDidChange();
+	//! Returns true if the underlying platform audio output client is initialized and healthy (not lost/suspended).
+	virtual bool isDeviceClientHealthy() const;
 
+	//! Records that the output client was lost or unavailable while enabled so the next device notification resumes playback.
+	void markPendingResume()				{ mResumeWhenDeviceAvailable.store( true ); }
+
+	void bindToDevice( const DeviceRef &newDevice );
+	void refreshDefaultDeviceBinding();
+	void handleDefaultOutputChanged( const DeviceRef &newDefault );
+	void handleDevicesChanged();
+	void rebuildForDevice( const DeviceRef &targetDevice );
+
+	mutable std::mutex			mDeviceMutex;
 	DeviceRef					mDevice;
-	bool						mWasEnabledBeforeParamsChange;
+	std::atomic<bool>			mFollowsDefaultDevice{ false };
+	bool						mSupportsDeviceChangeNotifications = false;
+	bool						mUserSpecifiedChannels = false;
+	size_t						mRequestedChannels = 0;
+	std::atomic<bool>			mResumeWhenDeviceAvailable{ false };
+	bool						mWasEnabledBeforeParamsChange = false;
+	bool						mHandledParamsWillChange = false;
+	uint64_t					mParamsChangeOutputGen = 0;
 	signals::ScopedConnection	mWillChangeConn, mDidChangeConn, mInterruptionBeganConn, mInterruptionEndedConn;
+	signals::ScopedConnection	mDevicesChangedConn, mDefaultOutputChangedConn;
+
+	friend class Context;
+	friend class InputDeviceNode;
 };
 
 } } // namespace cinder::audio

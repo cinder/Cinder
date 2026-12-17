@@ -26,6 +26,9 @@
 #include "cinder/Signals.h"
 #include "cinder/Noncopyable.h"
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -100,10 +103,11 @@ class CI_API Device : public std::enable_shared_from_this<Device>, Noncopyable {
 	static std::string printDevicesToString();
 
   private:
-	Device( const std::string &key ) : mKey( key ), mSampleRate( 0 ), mFramesPerBlock( 0 ) {}
+	Device( const std::string &key, const std::string &name = std::string() ) : mKey( key ), mName( name ), mSampleRatePacked( 0 ), mFramesPerBlockPacked( 0 ) {}
 
 	std::string mKey, mName;
-	size_t mSampleRate, mFramesPerBlock;
+	// Packed (32-bit generation << 32) | 32-bit cached value for lock-free linearizable invalidation and wait-free cache hits.
+	std::atomic<uint64_t> mSampleRatePacked, mFramesPerBlockPacked;
 	signals::Signal<void()> mSignalParamsWillChange, mSignalParamsDidChange;
 
 	friend class DeviceManager;
@@ -133,15 +137,41 @@ class CI_API DeviceManager : private Noncopyable {
 	//! override if subclass needs to update params async, and will issue formatWillChange callbacks
 	virtual bool			isFormatUpdatedAsync() const		{ return false; }
 
+	//! Returns true if \a device is currently present and active in this DeviceManager.
+	virtual bool			isDeviceActive( const DeviceRef &device );
+	//! Returns true if this DeviceManager emits live device-list and system-default change notifications.
+	virtual bool			supportsDeviceChangeNotifications() const	{ return false; }
+
+	//! Processes any queued asynchronous device notifications on the calling thread.
+	//! Applications using AppBase receive notifications automatically on the main thread; headless apps may call this periodically on their control thread.
+	virtual void			pollNotifications() {}
+
 	signals::Signal<void()> &getSignalInterruptionBegan() { return mSignalInterruptionBegan; }
 	signals::Signal<void()> &getSignalInterruptionEnded() { return mSignalInterruptionEnded; }
+
+	//! Returns a signal emitted when the set of available hardware devices changes (e.g. a device is added, removed, enabled, or disabled).
+	signals::Signal<void()>&						getSignalDevicesChanged()		{ onSignalAccessed(); return *mSignalDevicesChanged; }
+	//! Returns a signal emitted when the system default output device changes. The argument may be empty if no output device is available.
+	signals::Signal<void( const DeviceRef& )>&		getSignalDefaultOutputChanged()	{ onSignalAccessed(); return *mSignalDefaultOutputChanged; }
+	//! Returns a signal emitted when the system default input device changes. The argument may be empty if no input device is available.
+	signals::Signal<void( const DeviceRef& )>&		getSignalDefaultInputChanged()	{ onSignalAccessed(); return *mSignalDefaultInputChanged; }
   protected:
-	DeviceManager() {}
+	DeviceManager()
+		: mSignalDevicesChanged( std::make_shared<signals::Signal<void()>>() )
+		, mSignalDefaultOutputChanged( std::make_shared<signals::Signal<void( const DeviceRef& )>>() )
+		, mSignalDefaultInputChanged( std::make_shared<signals::Signal<void( const DeviceRef& )>>() )
+	{}
+
+	//! Optional hook invoked when notification signals are accessed (e.g. to attach to an AppBase created after the DeviceManager).
+	virtual void onSignalAccessed() {}
 
 	DeviceRef addDevice( const std::string &key );
+	DeviceRef createDevice( const std::string &key, const std::string &name = std::string() );
 
 	void emitParamsWillChange( const DeviceRef &device );
 	void emitParamsDidChange( const DeviceRef &device );
+	static void emitDeviceParamsWillChange( const DeviceRef &device );
+	static void emitDeviceParamsDidChange( const DeviceRef &device );
 
 	//! Forces the cached samplerate and framesPerBlock values on a DeviceRef to be cleared so the next time they are
 	//! requested, the value comes from the DeviceManager impl
@@ -149,7 +179,9 @@ class CI_API DeviceManager : private Noncopyable {
 
 	std::vector<DeviceRef> mDevices;
 
-	signals::Signal<void()> mSignalInterruptionBegan, mSignalInterruptionEnded;
+	signals::Signal<void()>										mSignalInterruptionBegan, mSignalInterruptionEnded;
+	std::shared_ptr<signals::Signal<void()>>					mSignalDevicesChanged;
+	std::shared_ptr<signals::Signal<void( const DeviceRef& )>>	mSignalDefaultOutputChanged, mSignalDefaultInputChanged;
 };
 
 } } // namespace cinder::audio

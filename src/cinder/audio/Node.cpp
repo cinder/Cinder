@@ -25,11 +25,14 @@
 #include "cinder/audio/Node.h"
 #include "cinder/audio/DelayNode.h"
 #include "cinder/audio/Context.h"
+#include "cinder/audio/OutputNode.h"
+#include "cinder/audio/Param.h"
 #include "cinder/audio/dsp/Dsp.h"
 #include "cinder/audio/dsp/Converter.h"
 #include "cinder/CinderAssert.h"
 #include "cinder/System.h"
 
+#include <algorithm>
 #include <limits>
 
 using namespace std;
@@ -57,6 +60,17 @@ Node::~Node()
 {
 }
 
+void Node::registerParam( Param *param )
+{
+	if( param && find( mParams.begin(), mParams.end(), param ) == mParams.end() )
+		mParams.push_back( param );
+}
+
+void Node::unregisterParam( Param *param )
+{
+	mParams.erase( remove( mParams.begin(), mParams.end(), param ), mParams.end() );
+}
+
 void Node::connect( const NodeRef &output )
 {
 	// make a reference to ourselves so that we aren't deallocated in the case of the last owner
@@ -69,8 +83,15 @@ void Node::connect( const NodeRef &output )
 	if( checkCycle( thisRef, output ) )
 		throw NodeCycleExc( thisRef, output );
 
-	mOutputs.push_back( output ); // set output first, so that it is visible in configureConnections()
-	output->connectInput( thisRef );
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		mOutputs.push_back( output ); // set output first, so that it is visible in configureConnections()
+		output->connectInput( thisRef );
+	}
+	else {
+		mOutputs.push_back( output );
+		output->connectInput( thisRef );
+	}
 
 	output->notifyConnectionsDidChange();
 }
@@ -80,14 +101,25 @@ void Node::disconnect( const NodeRef &output )
 	if( ! output )
 		return;
 
-	for( auto weakOutIt = mOutputs.begin(); weakOutIt != mOutputs.end(); ++weakOutIt ) {
-		if( weakOutIt->lock() == output ) {
-			mOutputs.erase( weakOutIt );
-			break;
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		for( auto weakOutIt = mOutputs.begin(); weakOutIt != mOutputs.end(); ++weakOutIt ) {
+			if( weakOutIt->lock() == output ) {
+				mOutputs.erase( weakOutIt );
+				break;
+			}
 		}
+		output->disconnectInput( shared_from_this() );
 	}
-
-	output->disconnectInput( shared_from_this() );
+	else {
+		for( auto weakOutIt = mOutputs.begin(); weakOutIt != mOutputs.end(); ++weakOutIt ) {
+			if( weakOutIt->lock() == output ) {
+				mOutputs.erase( weakOutIt );
+				break;
+			}
+		}
+		output->disconnectInput( shared_from_this() );
+	}
 	output->notifyConnectionsDidChange();
 }
 
@@ -110,10 +142,18 @@ void Node::disconnectAllInputs()
 {
 	NodeRef thisRef = shared_from_this();
 
-	for( auto &input : mInputs )
+	set<NodeRef> inputs;
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		inputs.swap( mInputs );
+	}
+	else {
+		inputs.swap( mInputs );
+	}
+
+	for( auto &input : inputs )
 		input->disconnectOutput( thisRef );
 
-	mInputs.clear();
 	notifyConnectionsDidChange();
 }
 
@@ -123,7 +163,7 @@ void Node::connectInput( const NodeRef &input )
 	if( ! ctx )
 		return;
 
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	mInputs.insert( input );
 	configureConnections();
@@ -135,7 +175,7 @@ void Node::disconnectInput( const NodeRef &input )
 	if( ! ctx )
 		return;
 
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	for( auto inIt = mInputs.begin(); inIt != mInputs.end(); ++inIt ) {
 		if( *inIt == input ) {
@@ -151,7 +191,7 @@ void Node::disconnectOutput( const NodeRef &output )
 	if( ! ctx )
 		return;
 
-	lock_guard<mutex> lock( ctx->getMutex() );
+	Context::ScopedGraphLock lock( ctx.get() );
 
 	for( auto outIt = mOutputs.begin(); outIt != mOutputs.end(); ++outIt ) {
 		if( outIt->lock() == output ) {
@@ -164,6 +204,10 @@ void Node::disconnectOutput( const NodeRef &output )
 vector<NodeRef> Node::getOutputs() const
 {
 	vector<NodeRef> result;
+	auto ctx = getContext();
+	unique_ptr<Context::ScopedGraphLock> lock;
+	if( ctx )
+		lock = make_unique<Context::ScopedGraphLock>( ctx.get() );
 	for( const weak_ptr<Node> &outputWeak : mOutputs ) {
 		NodeRef output = outputWeak.lock();
 		if( output )
@@ -175,6 +219,11 @@ vector<NodeRef> Node::getOutputs() const
 
 void Node::enable()
 {
+	if( auto ctx = getContext() ) {
+		if( ctx->mAutoPullNeedsReinit.load() && ! ctx->isAudioThread() && ( ctx->mOutput ? ( this == ctx->mOutput.get() ) : ( dynamic_cast<OutputNode *>( this ) != nullptr ) ) )
+			ctx->initializeAllNodes();
+	}
+
 	if( ! mInitialized )
 		initializeImpl();
 
@@ -195,6 +244,8 @@ void Node::enable()
 
 void Node::disable()
 {
+	onDisableRequested();
+
 	// Need to cancel events regardless if node is already disabled as one might be enabling us
 	if( mEventScheduled ) {
 		auto context = getContext();
@@ -212,12 +263,14 @@ void Node::disable()
 
 void Node::enable( double when )
 {
-	getContext()->scheduleEvent( when, shared_from_this(), true, [this] { enable(); } );
+	if( auto ctx = getContext() )
+		ctx->scheduleEvent( when, shared_from_this(), true, [this] { enable(); } );
 }
 
 void Node::disable( double when )
 {
-	getContext()->scheduleEvent( when, shared_from_this(), false, [this] { disable(); } );
+	if( auto ctx = getContext() )
+		ctx->scheduleEvent( when, shared_from_this(), false, [this] { disable(); } );
 }
 
 void Node::setEnabled( bool b )
@@ -263,19 +316,43 @@ bool Node::isConnectedToOutput( const NodeRef &output ) const
 	return false;
 }
 
+void Node::setInitializedState( bool initialized )
+{
+	if( initialized ) {
+		mInitializedSampleRate = getSampleRate();
+		mInitializedFramesPerBlock = getFramesPerBlock();
+		mLastProcessedFrame = numeric_limits<uint64_t>::max();
+		mInitialized.store( true );
+	}
+	else {
+		mInitialized.store( false );
+		mInitializedSampleRate = 0;
+		mInitializedFramesPerBlock = 0;
+	}
+}
+
 void Node::initializeImpl()
 {
 	if( mInitialized )
 		return;
 
-	if( mProcessInPlace && ! supportsProcessInPlace() )
+	if( ! mProcessInPlace || ! supportsProcessInPlace() )
 		setupProcessWithSumming();
 
 	mProcessFramesRange.first = 0;
 	mProcessFramesRange.second = getFramesPerBlock();
 
 	initialize();
-	mInitialized = true;
+	setInitializedState( true );
+
+	for( Param *param : mParams ) {
+		if( auto proc = param->getProcessor() ) {
+			if( ! proc->isInitialized() )
+				proc->initializeImpl();
+		}
+		if( param->getProcessor() || ! param->mEvents.empty() || param->getValueArrayLength() > 0 )
+			param->initInternalBuffer();
+	}
 
 	if( mAutoEnabled )
 		enable();
@@ -290,17 +367,22 @@ void Node::uninitializeImpl()
 	if( mAutoEnabled )
 		disable();
 
+	for( Param *param : mParams ) {
+		if( auto proc = param->getProcessor() )
+			proc->uninitializeImpl();
+	}
+
+	setInitializedState( false );
 	uninitialize();
-	mInitialized = false;
 }
 
 void Node::setNumChannels( size_t numChannels )
 {
-	if( mNumChannels == numChannels )
+	if( mNumChannels.load() == numChannels )
 		return;
 
 	uninitializeImpl();
-	mNumChannels = numChannels;
+	mNumChannels.store( numChannels );
 }
 
 void Node::setChannelMode( ChannelMode mode )
@@ -324,12 +406,14 @@ size_t Node::getMaxNumInputChannels() const
 
 size_t Node::getSampleRate() const
 {
-	return getContext()->getSampleRate();
+	auto ctx = getContext();
+	return ctx ? ctx->getSampleRate() : 0;
 }
 
 size_t Node::getFramesPerBlock() const
 {
-	return getContext()->getFramesPerBlock();
+	auto ctx = getContext();
+	return ctx ? ctx->getFramesPerBlock() : 0;
 }
 
 bool Node::inputChannelsAreUnequal() const
@@ -419,6 +503,12 @@ void Node::pullInputs( Buffer *inPlaceBuffer )
 {
 	CI_ASSERT( getContext() );
 
+	if( ! mInitialized ) {
+		if( mProcessInPlace && mInputs.empty() && inPlaceBuffer )
+			inPlaceBuffer->zero();
+		return;
+	}
+
 	if( mProcessInPlace ) {
 		if( mInputs.empty() ) {
 			// Fastest route: no inputs and process in-place. inPlaceBuffer must be cleared so that samples left over
@@ -430,10 +520,16 @@ void Node::pullInputs( Buffer *inPlaceBuffer )
 		else {
 			// First pull the input (can only be one when in-place), then run process() if input did any processing.
 			const NodeRef &input = *mInputs.begin();
-			input->pullInputs( inPlaceBuffer );
+			if( ! input->isInitialized() ) {
+				if( inPlaceBuffer )
+					inPlaceBuffer->zero();
+			}
+			else {
+				input->pullInputs( inPlaceBuffer );
 
-			if( ! input->getProcessesInPlace() )
-				dsp::mixBuffers( input->getInternalBuffer(), inPlaceBuffer );
+				if( ! input->getProcessesInPlace() )
+					dsp::mixBuffers( input->getInternalBuffer(), inPlaceBuffer );
+			}
 
 			if( mEnabled )
 				process( inPlaceBuffer );
@@ -460,6 +556,8 @@ void Node::sumInputs()
 	// Pull all inputs, summing the results from the buffer that input used for processing.
 	// mInternalBuffer is not zero'ed before pulling inputs to allow for feedback.
 	for( auto &input : mInputs ) {
+		if( ! input->isInitialized() )
+			continue;
 		input->pullInputs( &mInternalBuffer );
 		const Buffer *processedBuffer = input->getProcessesInPlace() ? &mInternalBuffer : input->getInternalBuffer();
 		dsp::sumBuffers( processedBuffer, &mSummingBuffer );
@@ -478,10 +576,12 @@ void Node::setupProcessWithSumming()
 	CI_ASSERT( getContext() );
 
 	mProcessInPlace = false;
-	size_t framesPerBlock = getFramesPerBlock();
-
-	mInternalBuffer.setSize( framesPerBlock, mNumChannels );
-	mSummingBuffer.setSize( framesPerBlock, mNumChannels );
+	const size_t framesPerBlock = getFramesPerBlock();
+	const size_t numChannels = mNumChannels.load();
+	if( framesPerBlock > 0 && numChannels > 0 ) {
+		mInternalBuffer.setSize( framesPerBlock, numChannels );
+		mSummingBuffer.setSize( framesPerBlock, numChannels );
+	}
 }
 
 bool Node::checkCycle( const NodeRef &sourceNode, const NodeRef &destNode ) const
@@ -571,22 +671,33 @@ void NodeAutoPullable::disconnectAllOutputs()
 	Node::disconnectAllOutputs();
 
 	// no need to query getOutputs() as we know it is empty now, so just remove from auto pull list if needed
-	if( mIsPulledByContext ) {
+	if( auto ctx = getContext() ) {
+		Context::ScopedGraphLock lock( ctx.get() );
+		if( mIsPulledByContext ) {
+			mIsPulledByContext = false;
+			ctx->removeAutoPulledNode( shared_from_this() );
+		}
+	}
+	else {
 		mIsPulledByContext = false;
-		getContext()->removeAutoPulledNode( shared_from_this() );
 	}
 }
 
 void NodeAutoPullable::updatePullMethod()
 {
+	auto ctx = getContext();
+	if( ! ctx )
+		return;
+
+	Context::ScopedGraphLock lock( ctx.get() );
 	bool hasOutputs = ! getOutputs().empty();
 	if( ! hasOutputs && ! mIsPulledByContext ) {
 		mIsPulledByContext = true;
-		getContext()->addAutoPulledNode( shared_from_this() );
+		ctx->addAutoPulledNode( shared_from_this() );
 	}
 	else if( hasOutputs && mIsPulledByContext ) {
 		mIsPulledByContext = false;
-		getContext()->removeAutoPulledNode( shared_from_this() );
+		ctx->removeAutoPulledNode( shared_from_this() );
 	}
 }
 

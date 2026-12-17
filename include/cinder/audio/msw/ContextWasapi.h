@@ -43,12 +43,14 @@ protected:
 	void enableProcessing()			override;
 	void disableProcessing()		override;
 	bool supportsProcessInPlace() const	override	{ return false; }
+	bool isDeviceClientHealthy() const override;
 
   private:
-	void renderInputs();
+	bool renderInputs( uint64_t expectedGeneration );
 
-	std::unique_ptr<WasapiRenderClientImpl>		mRenderImpl;
 	std::vector<char>							mSampleBuffer;
+	std::unique_ptr<WasapiRenderClientImpl>		mRenderImpl;
+	bool										mNeedsReconfigureConnections = false;
 
 	friend WasapiRenderClientImpl;
 };
@@ -64,6 +66,7 @@ protected:
 	void enableProcessing()			override;
 	void disableProcessing()		override;
 	void process( Buffer *buffer )	override;
+	bool isDeviceClientHealthy() const override;
 
 private:
 	std::unique_ptr<WasapiCaptureClientImpl>	mCaptureImpl;
@@ -74,6 +77,8 @@ private:
 class ContextWasapi : public Context {
   public:
 	ContextWasapi();
+	using Context::createOutputDeviceNode;
+	using Context::createInputDeviceNode;
 	OutputDeviceNodeRef	createOutputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() )	override;
 	InputDeviceNodeRef	createInputDeviceNode( const DeviceRef &device, const Node::Format &format = Node::Format() )	override;
 
@@ -85,6 +90,8 @@ class ContextWasapi : public Context {
 
   private:
 	bool	mExclusiveMode = false;
+
+	friend struct WasapiRenderClientImpl;
 };
 
 class WasapiExc : public AudioExc {

@@ -40,8 +40,7 @@ void FilterBiquadNode::initialize()
 	mBufferd = BufferT<double>( getFramesPerBlock(), getNumChannels() );
 	mBiquads.resize( getNumChannels() );
 
-	if( mCoeffsDirty )
-		updateBiquadParams();
+	updateBiquadParams();
 }
 
 void FilterBiquadNode::uninitialize()
@@ -51,12 +50,13 @@ void FilterBiquadNode::uninitialize()
 
 void FilterBiquadNode::process( Buffer *buffer )
 {
-	if( mCoeffsDirty )
+	if( mCoeffsDirty.load( std::memory_order_acquire ) )
 		updateBiquadParams();
 
-	size_t numFrames = buffer->getNumFrames();
+	const size_t numFrames = buffer->getNumFrames();
+	const size_t numChannels = std::min( getNumChannels(), mBiquads.size() );
 
-	for( size_t ch = 0; ch < getNumChannels(); ch++ ) {
+	for( size_t ch = 0; ch < numChannels; ch++ ) {
 		float *channel = buffer->getChannel( ch );
 		mBiquads[ch].process( channel, channel, numFrames );
 	}
@@ -64,41 +64,46 @@ void FilterBiquadNode::process( Buffer *buffer )
 
 void FilterBiquadNode::updateBiquadParams()
 {
-	mCoeffsDirty = false;
-	double normalizedFrequency = mFreq / mNiquist;
+	mCoeffsDirty.exchange( false, std::memory_order_seq_cst );
+	const Mode mode = mMode.load( std::memory_order_acquire );
+	const float freq = mFreq.load( std::memory_order_acquire );
+	const float q = mQ.load( std::memory_order_acquire );
+	const float gain = mGain.load( std::memory_order_acquire );
+	const double normalizedFrequency = mNiquist > 0 ? ( static_cast<double>( freq ) / static_cast<double>( mNiquist ) ) : 0.0;
+	const size_t numChannels = std::min( getNumChannels(), mBiquads.size() );
 
-	switch( mMode ) {
+	switch( mode ) {
 		case Mode::LOWPASS:
-			for( size_t ch = 0; ch < getNumChannels(); ch++ )
-				mBiquads[ch].setLowpassParams( normalizedFrequency, mQ );
+			for( size_t ch = 0; ch < numChannels; ch++ )
+				mBiquads[ch].setLowpassParams( normalizedFrequency, q );
 			break;
 		case Mode::HIGHPASS:
-			for( size_t ch = 0; ch < getNumChannels(); ch++ )
-				mBiquads[ch].setHighpassParams( normalizedFrequency, mQ );
+			for( size_t ch = 0; ch < numChannels; ch++ )
+				mBiquads[ch].setHighpassParams( normalizedFrequency, q );
 			break;
 		case Mode::BANDPASS:
-			for( size_t ch = 0; ch < getNumChannels(); ch++ )
-				mBiquads[ch].setBandpassParams( normalizedFrequency, mQ );
+			for( size_t ch = 0; ch < numChannels; ch++ )
+				mBiquads[ch].setBandpassParams( normalizedFrequency, q );
 			break;
 		case Mode::LOWSHELF:
-			for( size_t ch = 0; ch < getNumChannels(); ch++ )
-				mBiquads[ch].setLowShelfParams( mFreq, mGain );;
+			for( size_t ch = 0; ch < numChannels; ch++ )
+				mBiquads[ch].setLowShelfParams( freq, gain );
 			break;
 		case Mode::HIGHSHELF:
-			for( size_t ch = 0; ch < getNumChannels(); ch++ )
-				mBiquads[ch].setHighShelfParams( mFreq, mGain );;
+			for( size_t ch = 0; ch < numChannels; ch++ )
+				mBiquads[ch].setHighShelfParams( freq, gain );
 			break;
 		case Mode::PEAKING:
-			for( size_t ch = 0; ch < getNumChannels(); ch++ )
-				mBiquads[ch].setPeakingParams( normalizedFrequency, mQ, mGain );
+			for( size_t ch = 0; ch < numChannels; ch++ )
+				mBiquads[ch].setPeakingParams( normalizedFrequency, q, gain );
 			break;
 		case Mode::ALLPASS:
-			for( size_t ch = 0; ch < getNumChannels(); ch++ )
-				mBiquads[ch].setBandpassParams( normalizedFrequency, mQ );
+			for( size_t ch = 0; ch < numChannels; ch++ )
+				mBiquads[ch].setBandpassParams( normalizedFrequency, q );
 			break;
 		case Mode::NOTCH:
-			for( size_t ch = 0; ch < getNumChannels(); ch++ )
-				mBiquads[ch].setNotchParams( normalizedFrequency, mQ );
+			for( size_t ch = 0; ch < numChannels; ch++ )
+				mBiquads[ch].setNotchParams( normalizedFrequency, q );
 			break;
 		default:
 			break;

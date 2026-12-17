@@ -5,9 +5,11 @@
 #include "cinder/Signals.h"
 #include "cinder/app/Event.h"
 
+#include <atomic>
 #include <iostream>
 #include <iomanip>
 #include <sstream>
+#include <thread>
 
 using namespace std;
 using namespace ci;
@@ -622,6 +624,98 @@ TEST_CASE( "signals/Signals" )
 			REQUIRE( connection.isEnabled() );
 			REQUIRE( sum == 10 );
 		}
+	}
+
+	SECTION( "Thread-safe concurrent emit and cross-thread ScopedConnection destruction" )
+	{
+		Signal<void ()> sig;
+		std::atomic<bool> stop{ false };
+		std::atomic<int> emitCount{ 0 };
+
+		std::thread worker( [&]() {
+			while( ! stop.load( std::memory_order_relaxed ) ) {
+				ScopedConnection c1 = sig.connect( [&]() { emitCount.fetch_add( 1, std::memory_order_relaxed ); } );
+				ScopedConnection c2 = sig.connect( 1, [&]() { emitCount.fetch_add( 1, std::memory_order_relaxed ); } );
+				std::this_thread::yield();
+			}
+		} );
+
+		for( int i = 0; i < 500; ++i )
+			sig.emit();
+
+		stop.store( true, std::memory_order_relaxed );
+		worker.join();
+		REQUIRE( sig.getNumSlots() == 0 );
+	}
+
+	SECTION( "Slot disconnecting itself and next slot during emit does not crash or call disconnected slot" )
+	{
+		Signal<void ()> sig;
+		int called1 = 0, called2 = 0, called3 = 0;
+		Connection conn1, conn2;
+		conn1 = sig.connect( [&]() {
+			called1++;
+			conn1.disconnect();
+			conn2.disconnect();
+		} );
+		conn2 = sig.connect( [&]() { called2++; } );
+		sig.connect( [&]() { called3++; } );
+
+		sig.emit();
+		REQUIRE( called1 == 1 );
+		REQUIRE( called2 == 0 );
+		REQUIRE( called3 == 1 );
+		REQUIRE( sig.getNumSlots() == 1 );
+	}
+
+	SECTION( "Slot destroying Signal mid-emit is safe" )
+	{
+		auto sig = std::make_unique<Signal<void ()>>();
+		int called1 = 0, called2 = 0;
+		sig->connect( [&]() {
+			called1++;
+			sig.reset();
+		} );
+		sig->connect( [&]() { called2++; } );
+
+		sig->emit();
+		REQUIRE( called1 == 1 );
+		REQUIRE( called2 == 0 );
+	}
+
+	SECTION( "Mutable callback state is preserved across emissions" )
+	{
+		Signal<int ()> sig;
+		sig.connect( [count = 0]() mutable {
+			return ++count;
+		} );
+
+		REQUIRE( sig.emit() == 1 );
+		REQUIRE( sig.emit() == 2 );
+		REQUIRE( sig.emit() == 3 );
+	}
+
+	SECTION( "Disconnecting one copy of a Connection invalidates other copies safely" )
+	{
+		Signal<void ()> sig;
+		int called = 0;
+		Connection conn1 = sig.connect( [&]() { called++; } );
+		Connection conn2 = conn1;
+
+		REQUIRE( conn1.isConnected() );
+		REQUIRE( conn2.isConnected() );
+		REQUIRE( conn2.isEnabled() );
+
+		REQUIRE( conn1.disconnect() );
+		REQUIRE_FALSE( conn1.isConnected() );
+		REQUIRE_FALSE( conn2.isConnected() );
+		REQUIRE_FALSE( conn2.isEnabled() );
+		conn2.disable();
+		conn2.enable();
+		REQUIRE_FALSE( conn2.disconnect() );
+
+		sig.emit();
+		REQUIRE( called == 0 );
 	}
 
 } // Signals

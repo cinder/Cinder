@@ -14,6 +14,7 @@
 		114CE0EA1E2F03930002A384 /* Utilities.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 114CE0E81E2F03930002A384 /* Utilities.cpp */; };
 		117BC7781E836FDF003D8F25 /* FileWatcherTest.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 117BC7771E836FDF003D8F25 /* FileWatcherTest.cpp */; };
 		11E4FC491C26788A0082A67E /* BufferUnit.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 11E4FC441C26788A0082A67E /* BufferUnit.cpp */; };
+		A1C0000126C047E10082A67E /* ContextUnit.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A1C0000226C047E10082A67E /* ContextUnit.cpp */; };
 		11E4FC4D1C267DB70082A67E /* FftUnit.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 11E4FC451C26788A0082A67E /* FftUnit.cpp */; };
 		11E4FC4E1C26801E0082A67E /* RingBufferUnit.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 11E4FC471C26788A0082A67E /* RingBufferUnit.cpp */; };
 		4989E06C1DB6889500503C9A /* PolyLineTest.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4989E06B1DB6889500503C9A /* PolyLineTest.cpp */; };
@@ -69,6 +70,7 @@
 		114CE0E81E2F03930002A384 /* Utilities.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = Utilities.cpp; sourceTree = "<group>"; };
 		117BC7771E836FDF003D8F25 /* FileWatcherTest.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = FileWatcherTest.cpp; sourceTree = "<group>"; };
 		11E4FC441C26788A0082A67E /* BufferUnit.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = BufferUnit.cpp; sourceTree = "<group>"; };
+		A1C0000226C047E10082A67E /* ContextUnit.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = ContextUnit.cpp; sourceTree = "<group>"; };
 		11E4FC451C26788A0082A67E /* FftUnit.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = FftUnit.cpp; sourceTree = "<group>"; };
 		11E4FC471C26788A0082A67E /* RingBufferUnit.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = RingBufferUnit.cpp; sourceTree = "<group>"; };
 		11E4FC481C26788A0082A67E /* utils.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = utils.h; sourceTree = "<group>"; };
@@ -146,6 +148,7 @@
 			isa = PBXGroup;
 			children = (
 				11E4FC441C26788A0082A67E /* BufferUnit.cpp */,
+				A1C0000226C047E10082A67E /* ContextUnit.cpp */,
 				11E4FC451C26788A0082A67E /* FftUnit.cpp */,
 				11E4FC471C26788A0082A67E /* RingBufferUnit.cpp */,
 				11E4FC481C26788A0082A67E /* utils.h */,
@@ -308,6 +311,7 @@
 				9CA851C41C1F74000049358B /* SignalsTest.cpp in Sources */,
 				9CA851C71C1F74000049358B /* UnicodeTest.cpp in Sources */,
 				11E4FC491C26788A0082A67E /* BufferUnit.cpp in Sources */,
+				A1C0000126C047E10082A67E /* ContextUnit.cpp in Sources */,
 				000703221DEB7DE00086D6CA /* Path2dTest.cpp in Sources */,
 				AABB00011234567800CCDDEE /* CinderMathTest.cpp in Sources */,
 				114CE0EA1E2F03930002A384 /* Utilities.cpp in Sources */,
