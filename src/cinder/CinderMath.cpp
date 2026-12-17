@@ -49,6 +49,8 @@
 
 #include "cinder/CinderMath.h"
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <vector>
 
 using namespace glm;
@@ -600,77 +602,57 @@ glm::tvec2<T, glm::defaultp> getClosestPointCubic( const glm::tvec2<T, glm::defa
 template CI_API glm::tvec2<float, glm::defaultp> getClosestPointCubic<float>( const glm::tvec2<float, glm::defaultp> *controlPoints, const glm::tvec2<float, glm::defaultp> & testPoint );
 template CI_API glm::tvec2<double, glm::defaultp> getClosestPointCubic<double>( const glm::tvec2<double, glm::defaultp> *controlPoints, const glm::tvec2<double, glm::defaultp> & testPoint );
 
-union float32_t
-{
-	float f;
-	uint u;
-	struct {
-		uint Mantissa : 23;
-		uint Exponent : 8;
-		uint Sign : 1;
-	};
-};
-
 // Algorithm due to Fabian "ryg" Giesen.
-static half_float float_to_half( float32_t f )
+cinder::half_float floatToHalf( float val )
 {
-    float32_t f32infty = { 255 << 23 };
-    float32_t f16infty = { 31 << 23 };
-    float32_t magic = { 15 << 23 };
-    uint sign_mask = 0x80000000u;
-    uint round_mask = ~0xfffu; 
-    half_float o = { 0 };
- 
-    uint sign = f.u & sign_mask;
-    f.u ^= sign;
- 
-    // NOTE all the integer compares in this function can be safely
-    // compiled into signed compares since all operands are below
-    // 0x80000000. Important if you want fast straight SSE2 code
-    // (since there's no unsigned PCMPGTD).
- 
-    if (f.u >= f32infty.u) // Inf or NaN (all exponent bits set)
-        o.u = (f.u > f32infty.u) ? 0x7e00 : 0x7c00; // NaN->qNaN and Inf->Inf
-    else // (De)normalized number or zero
-    {
-        f.u &= round_mask;
-        f.f *= magic.f;
-        f.u -= round_mask;
-        if (f.u > f16infty.u) f.u = f16infty.u; // Clamp to signed infinity if overflowed
- 
-        o.u = f.u >> 13; // Take the bits!
-    }
- 
-    o.u |= sign >> 16;
-    return o;
-}
+	// Bit-pattern constants (IEEE-754 float32 layout).
+	constexpr uint32_t f32infty = 255u << 23;
+	constexpr uint32_t f16infty = 31u << 23;
+	const float magic = std::bit_cast<float>( 15u << 23 );
+	constexpr uint32_t sign_mask = 0x80000000u;
+	constexpr uint32_t round_mask = ~0xfffu;
 
-cinder::half_float floatToHalf( float f )
-{
-	return float_to_half( float32_t( { f } ) );
+	uint32_t f = std::bit_cast<uint32_t>( val );
+	uint32_t sign = f & sign_mask;
+	f ^= sign;
+
+	half_float o = { 0 };
+	if( f >= f32infty ) // Inf or NaN (all exponent bits set)
+		o.u = ( f > f32infty ) ? 0x7e00u : 0x7c00u; // NaN->qNaN and Inf->Inf
+	else { // (De)normalized number or zero
+		f &= round_mask;
+		f = std::bit_cast<uint32_t>( std::bit_cast<float>( f ) * magic );
+		f -= round_mask;
+		if( f > f16infty )
+			f = f16infty; // Clamp to signed infinity if overflowed
+
+		o.u = static_cast<uint16_t>( f >> 13 ); // Take the bits!
+	}
+
+	o.u |= static_cast<uint16_t>( sign >> 16 );
+	return o;
 }
 
 // Algorithm due to Fabian "ryg" Giesen.
 float halfToFloat( cinder::half_float h )
 {
-	static const float32_t magic = { 113 << 23 };
-	static const uint shifted_exp = 0x7c00 << 13; // exponent mask after shift
-	float32_t o;
+	const float magic = std::bit_cast<float>( 113u << 23 );
+	constexpr uint32_t shifted_exp = 0x7c00u << 13; // exponent mask after shift
 
-	o.u = (h.u & 0x7fff) << 13;     // exponent/mantissa bits
-	uint exp = shifted_exp & o.u;   // just the exponent
-	o.u += (127 - 15) << 23;        // exponent adjust
+	uint32_t o = static_cast<uint32_t>( h.u & 0x7fffu ) << 13; // exponent/mantissa bits
+	uint32_t exp = shifted_exp & o;                            // just the exponent
+	o += ( 127u - 15u ) << 23;                                 // exponent adjust
 
 	// handle exponent special cases
-	if (exp == shifted_exp) // Inf/NaN?
-		o.u += (128 - 16) << 23;    // extra exp adjust
-	else if (exp == 0) { // Zero/Denormal?
-		o.u += 1 << 23;             // extra exp adjust
-		o.f -= magic.f;             // renormalize
+	if( exp == shifted_exp ) // Inf/NaN?
+		o += ( 128u - 16u ) << 23; // extra exp adjust
+	else if( exp == 0 ) {          // Zero/Denormal?
+		o += 1u << 23;             // extra exp adjust
+		o = std::bit_cast<uint32_t>( std::bit_cast<float>( o ) - magic ); // renormalize
 	}
 
-	o.u |= (h.u & 0x8000) << 16;    // sign bit
-	return o.f;
+	o |= static_cast<uint32_t>( h.u & 0x8000u ) << 16; // sign bit
+	return std::bit_cast<float>( o );
 }
 
 } // namespace cinder
