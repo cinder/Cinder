@@ -1179,6 +1179,40 @@ void DeviceTest::updateUI()
 		app::console() << audio::Device::printDevicesToString() << endl;
 	}
 
+	if( mOutputDeviceNode ) {
+		if( auto outDev = mOutputDeviceNode->getDevice() ) {
+			im::Text( "Sample Rate:" );
+			const size_t rates[] = { 44100, 48000, 96000, 12345 };
+			for( size_t targetSr : rates ) {
+				im::SameLine();
+				string btnLabel = to_string( targetSr ) + " Hz";
+				if( im::SmallButton( btnLabel.c_str() ) ) {
+					const size_t prevSr = outDev->getSampleRate();
+					const bool wasEnabled = ctx->isEnabled();
+					try {
+						outDev->updateFormat( audio::Device::Format().sampleRate( targetSr ) );
+						if( wasEnabled && ! ctx->isEnabled() ) {
+							outDev->updateFormat( audio::Device::Format().sampleRate( prevSr ) );
+							mStatusMessage = "Sample rate " + to_string( targetSr ) + " Hz unsupported; reverted to " + to_string( prevSr ) + " Hz.";
+						}
+						else {
+							mStatusMessage = "Output sample rate updated to " + to_string( outDev->getSampleRate() ) + " Hz (ctx: " + to_string( ctx->getSampleRate() ) + " Hz).";
+						}
+					}
+					catch( const std::exception &exc ) {
+						CI_LOG_E( "Sample rate change failed: " << exc.what() );
+						try {
+							outDev->updateFormat( audio::Device::Format().sampleRate( prevSr ) );
+						}
+						catch( ... ) {
+						}
+						mStatusMessage = string( "Sample rate change failed (reverted): " ) + exc.what();
+					}
+				}
+			}
+		}
+	}
+
 	im::Separator();
 	im::Text( "Diagnostics:" );
 	if( im::Button( "Rapid Toggle (50x)" ) ) {
