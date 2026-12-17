@@ -937,7 +937,7 @@ void TriMesh::subdivide( int division, bool normalize )
 						const vec3 &v0 = mBitangents[index0];
 						const vec3 &v1 = mBitangents[index1];
 						const vec3 &v2 = mBitangents[index2];
-						appendTangent( lerpBilinear3( v0, v1, v2 ) );
+						appendBitangent( lerpBilinear3( v0, v1, v2 ) );
 					}
 
 					if( hasColorsRgb() ) {
