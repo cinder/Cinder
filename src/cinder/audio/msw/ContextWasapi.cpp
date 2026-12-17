@@ -302,7 +302,7 @@ struct WasapiAudioClientImpl {
   private:
 	  void createAudioClient( ::IMMDevice *immDevice );
 	  bool tryFormat( const PossibleFormat &possibleFormat, size_t sampleRate, size_t numChannels, DWORD channelMask, ::WAVEFORMATEXTENSIBLE *result, WasapiSampleFormat *resolvedFormat, bool *isClosestMatch ) const;
-	  bool tryInit( ::REFERENCE_TIME requestedDuration, const ::WAVEFORMATEX &format, ::IMMDevice *immDevice, bool eventDriven, HRESULT *lastHr );
+	  bool tryInit( ::REFERENCE_TIME requestedDuration, const ::WAVEFORMATEX &format, ::IMMDevice *immDevice, bool eventDriven, bool autoConvertPcm, HRESULT *lastHr );
 
 #if defined( HAVE_AUDIO_CLIENT_3 )
 	  bool testWin10SharedModeLowLatency( const ::WAVEFORMATEX &format );
@@ -324,8 +324,11 @@ struct WasapiRenderClientImpl : public WasapiAudioClientImpl {
 	std::unique_ptr<dsp::RingBufferT<char>>	mRingBuffer; // storage for raw samples attained from mRenderClient::GetBuffer()
 	std::mutex								mLifecycleMutex;
 	std::mutex								mStartStopMutex;
+	std::atomic<bool>						mStreamStarted{ false };
 	std::atomic<bool>						mNeedsRingBufferReset{ false };
 	std::atomic<uint64_t>					mLastStartTickMs{ 0 };
+	std::atomic<uint64_t>					mPlaybackEpoch{ 0 };
+	std::atomic<int>						mConsecutiveStallCount{ 0 };
 
 private:
 	struct RenderThreadInitContext {
@@ -355,6 +358,14 @@ struct WasapiCaptureClientImpl : public WasapiAudioClientImpl {
 	void init();
 	void uninit();
 	void captureAudio();
+	void clearBuffersLocked()
+	{
+		if( mConverter )
+			mConverter->clear();
+		for( auto &rb : mRingBuffers )
+			rb.clear();
+		mNumFramesBuffered = 0;
+	}
 
 	unique_ptr<::IAudioCaptureClient, ci::msw::ComDeleter>	mCaptureClient;
 
@@ -447,7 +458,7 @@ bool WasapiAudioClientImpl::tryFormat( const PossibleFormat &possibleFormat, siz
 	}
 }
 
-bool WasapiAudioClientImpl::tryInit( ::REFERENCE_TIME requestedDuration, const ::WAVEFORMATEX &format, ::IMMDevice *immDevice, bool eventDriven, HRESULT *lastHr )
+bool WasapiAudioClientImpl::tryInit( ::REFERENCE_TIME requestedDuration, const ::WAVEFORMATEX &format, ::IMMDevice *immDevice, bool eventDriven, bool autoConvertPcm, HRESULT *lastHr )
 {
 #if defined( HAVE_AUDIO_CLIENT_3 )
 	//return testWin10SharedModeLowLatency( format );
@@ -455,6 +466,16 @@ bool WasapiAudioClientImpl::tryInit( ::REFERENCE_TIME requestedDuration, const :
 
 	::REFERENCE_TIME periodicity = mExclusiveMode ? requestedDuration : 0;
 	DWORD streamFlags = eventDriven ? AUDCLNT_STREAMFLAGS_EVENTCALLBACK : 0;
+#if defined( AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM )
+	if( autoConvertPcm && ! mExclusiveMode ) {
+		streamFlags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+	#if defined( AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY )
+		streamFlags |= AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+	#endif
+	}
+#else
+	(void)autoConvertPcm;
+#endif
 	::AUDCLNT_SHAREMODE shareMode = mExclusiveMode ? ::AUDCLNT_SHAREMODE_EXCLUSIVE : ::AUDCLNT_SHAREMODE_SHARED;
 
 	HRESULT hr = mAudioClient->Initialize( shareMode, streamFlags, requestedDuration, periodicity, &format, NULL );
@@ -631,17 +652,15 @@ void WasapiAudioClientImpl::initAudioClient( const DeviceRef &device, size_t num
 		}
 	}
 
-	if( supportedFormats.empty() ) {
-		// We failed to find a supported format. For debugging purposes, print the format indicated by PKEY_AudioEngine_DeviceFormat
-		// TODO: move this to DeviceManagerWasapi so it can be printed by user too
+	auto describeAudioEngineFormat = [&]() -> string {
 		string audioEngineFormatStr = "(unavailable)";
 		::IPropertyStore *properties = nullptr;
-		hr = immDevice->OpenPropertyStore( STGM_READ, &properties );
-		if( SUCCEEDED( hr ) && properties ) {
+		HRESULT propHr = immDevice->OpenPropertyStore( STGM_READ, &properties );
+		if( SUCCEEDED( propHr ) && properties ) {
 			auto propertiesPtr = ci::msw::makeComUnique( properties );
 			ScopedPropVariant formatVar;
-			hr = properties->GetValue( PKEY_AudioEngine_DeviceFormat, &formatVar.value );
-			if( SUCCEEDED( hr ) && formatVar.value.vt == VT_BLOB && formatVar.value.blob.pBlobData && formatVar.value.blob.cbSize >= sizeof( ::WAVEFORMATEX ) ) {
+			propHr = properties->GetValue( PKEY_AudioEngine_DeviceFormat, &formatVar.value );
+			if( SUCCEEDED( propHr ) && formatVar.value.vt == VT_BLOB && formatVar.value.blob.pBlobData && formatVar.value.blob.cbSize >= sizeof( ::WAVEFORMATEX ) ) {
 				::WAVEFORMATEX *rawFormat = (::WAVEFORMATEX *)formatVar.value.blob.pBlobData;
 				const size_t availableExtra = formatVar.value.blob.cbSize - sizeof( ::WAVEFORMATEX );
 				::WAVEFORMATEXTENSIBLE safeFormat = {};
@@ -656,7 +675,11 @@ void WasapiAudioClientImpl::initAudioClient( const DeviceRef &device, size_t num
 				}
 			}
 		}
-		throw WasapiExc( "Failed to find a supported format. The PKEY_AudioEngine_DeviceFormat suggests that the format should be: " + audioEngineFormatStr );
+		return audioEngineFormatStr;
+	};
+
+	if( mExclusiveMode && supportedFormats.empty() ) {
+		throw WasapiExc( "Failed to find a supported format. The PKEY_AudioEngine_DeviceFormat suggests that the format should be: " + describeAudioEngineFormat() );
 	}
 
 	mAudioClientNumFrames = device->getFramesPerBlock();
@@ -692,7 +715,7 @@ void WasapiAudioClientImpl::initAudioClient( const DeviceRef &device, size_t num
 	for( const auto &supportedFormat : supportedFormats ) {
 		auto &wfx = supportedFormat.second;
 
-		initializeSucceeded = tryInit( requestedDuration, wfx.Format, immDevice.get(), eventDriven, &lastInitHr );
+		initializeSucceeded = tryInit( requestedDuration, wfx.Format, immDevice.get(), eventDriven, /*autoConvertPcm=*/false, &lastInitHr );
 		if( initializeSucceeded ) {
 			LOG_AUDIOCLIENT( "Initialize() succeeded with requested duration: " << requestedDuration / 10000.0 << "ms, WAVEFORMATEX: " << waveFormatToString( wfx ) );
 
@@ -703,8 +726,69 @@ void WasapiAudioClientImpl::initAudioClient( const DeviceRef &device, size_t num
 		}
 	}
 
+	const HRESULT nativeLastInitHr = lastInitHr;
+
+#if defined( AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM )
+	// In shared mode, when the requested sample rate (or channel layout) differs from the Windows Audio Engine
+	// mix format, fall back to Windows' built-in PCM resampler / channel converter via AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM.
+	if( ! initializeSucceeded && ! mExclusiveMode ) {
+		// First try the endpoint's own mix format (same channel count and speaker mask as native shared mode)
+		// at the requested sample rate so changing sample rate does not silently change channel layout or loudness.
+		DWORD fallbackChannelMask = ( numChannels == 1 ) ? SPEAKER_FRONT_CENTER
+			: ( numChannels == 2 ) ? ( SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT )
+			: 0;
+
+		::WAVEFORMATEX *mixFormatRaw = nullptr;
+		if( SUCCEEDED( mAudioClient->GetMixFormat( &mixFormatRaw ) ) && mixFormatRaw ) {
+			unique_ptr<::WAVEFORMATEX, decltype( &::CoTaskMemFree )> mixFormat( mixFormatRaw, &::CoTaskMemFree );
+			if( mixFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE
+				&& mixFormat->cbSize >= sizeof( ::WAVEFORMATEXTENSIBLE ) - sizeof( ::WAVEFORMATEX )
+				&& mixFormat->nChannels == numChannels ) {
+				fallbackChannelMask = reinterpret_cast<const ::WAVEFORMATEXTENSIBLE *>( mixFormat.get() )->dwChannelMask;
+			}
+
+			WasapiSampleFormat mixSampleFormat = WasapiSampleFormat::FLOAT_32;
+			if( resolveSampleFormat( *mixFormat, &mixSampleFormat ) ) {
+				::WAVEFORMATEXTENSIBLE mixWfx = {};
+				copyWaveFormat( *mixFormat, &mixWfx.Format );
+				mixWfx.Format.nSamplesPerSec = static_cast<DWORD>( sampleRate );
+				mixWfx.Format.nAvgBytesPerSec = mixWfx.Format.nSamplesPerSec * mixWfx.Format.nBlockAlign;
+				if( tryInit( requestedDuration, mixWfx.Format, immDevice.get(), eventDriven, /*autoConvertPcm=*/true, &lastInitHr ) ) {
+					CI_LOG_I( "WASAPI shared-mode stream initialized with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM at " << sampleRate << " Hz, " << mixWfx.Format.nChannels << " ch." );
+					mNumChannels = mixWfx.Format.nChannels;
+					mSampleFormat = mixSampleFormat;
+					mBytesPerSample = bytesPerSampleFor( mSampleFormat );
+					initializeSucceeded = true;
+				}
+			}
+		}
+
+		if( ! initializeSucceeded ) {
+			const array<PossibleFormat, 3> autoConvertFormats = { {
+				{ WasapiSampleFormat::FLOAT_32, 32, 32, true },
+				{ WasapiSampleFormat::INT_16,   16, 16, true },
+				{ WasapiSampleFormat::INT_16,   16, 16, false }
+			} };
+
+			for( const auto &candidate : autoConvertFormats ) {
+				auto wfx = makePossibleWaveFormat( candidate, sampleRate, numChannels, fallbackChannelMask );
+				initializeSucceeded = tryInit( requestedDuration, wfx.Format, immDevice.get(), eventDriven, /*autoConvertPcm=*/true, &lastInitHr );
+				if( initializeSucceeded ) {
+					CI_LOG_I( "WASAPI shared-mode stream initialized with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM at " << sampleRate << " Hz, " << wfx.Format.nChannels << " ch." );
+					mNumChannels = wfx.Format.nChannels;
+					mSampleFormat = candidate.mSampleFormat;
+					mBytesPerSample = bytesPerSampleFor( mSampleFormat );
+					break;
+				}
+			}
+		}
+	}
+#endif
+
 	if( ! initializeSucceeded ) {
-		throw WasapiExc( "Failed to initialize IAudioClient. Tried " + to_string( supportedFormats.size() ) + " supported formats.", lastInitHr );
+		if( supportedFormats.empty() )
+			throw WasapiExc( "Failed to find a supported format. The PKEY_AudioEngine_DeviceFormat suggests that the format should be: " + describeAudioEngineFormat(), lastInitHr );
+		throw WasapiExc( "Failed to initialize IAudioClient. Tried " + to_string( supportedFormats.size() ) + " supported formats.", nativeLastInitHr );
 	}
 
 	if( eventHandle ) {
@@ -776,6 +860,7 @@ void WasapiRenderClientImpl::init()
 	CI_ASSERT( success );
 	success = ::ResetEvent( mRenderSamplesReadyEvent );
 	CI_ASSERT( success );
+	mStreamStarted = false;
 	mNeedsRingBufferReset = false;
 	mLastStartTickMs = 0;
 
@@ -828,6 +913,7 @@ void WasapiRenderClientImpl::uninit()
 		mRingBuffer.reset();
 		mNumFramesBuffered = 0;
 		mAudioClientInvalidated = false;
+		mStreamStarted = false;
 		mNeedsRingBufferReset = false;
 		mLastStartTickMs = 0;
 		return;
@@ -858,6 +944,7 @@ void WasapiRenderClientImpl::uninit()
 	mRingBuffer.reset();
 	mNumFramesBuffered = 0;
 	mAudioClientInvalidated = false;
+	mStreamStarted = false;
 	mNeedsRingBufferReset = false;
 	mLastStartTickMs = 0;
 	mJoining = false;
@@ -952,6 +1039,7 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 			return;
 		{
 			lock_guard<mutex> startStopLock( mStartStopMutex );
+			mStreamStarted = false;
 			if( mAudioClient )
 				mAudioClient->Stop();
 		}
@@ -1038,6 +1126,7 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 						break;
 					}
 					bool shouldRecover = false;
+					bool markPendingResume = true;
 					{
 						unique_lock<mutex> startStopLock( mStartStopMutex, std::try_to_lock );
 						if( startStopLock.owns_lock() && mAudioClient ) {
@@ -1047,19 +1136,30 @@ void WasapiRenderClientImpl::runRenderThread( RenderThreadInitContext *initCtx )
 								CI_LOG_W( "IAudioClient::GetCurrentPadding() detected device/service loss during idle wait: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
 								mAudioClientInvalidated = true;
 								shouldRecover = true;
+								markPendingResume = true;
 							}
 							else if( mOutputDeviceNode->isEnabled() ) {
 								const uint64_t startTick = mLastStartTickMs.load();
 								if( startTick != 0 && ( ::GetTickCount64() - startTick ) >= RENDER_WAIT_TIMEOUT_MS ) {
-									CI_LOG_W( "WASAPI render event stalled for " << RENDER_WAIT_TIMEOUT_MS << " ms while enabled; triggering stream recovery." );
+									constexpr int MAX_CONSECUTIVE_STALL_RECOVERIES = 3;
+									const int stallCount = mConsecutiveStallCount.fetch_add( 1 ) + 1;
 									mAudioClientInvalidated = true;
 									shouldRecover = true;
+									if( stallCount <= MAX_CONSECUTIVE_STALL_RECOVERIES ) {
+										CI_LOG_W( "WASAPI render event stalled for " << RENDER_WAIT_TIMEOUT_MS << " ms while enabled (attempt " << stallCount << "/" << MAX_CONSECUTIVE_STALL_RECOVERIES << "); triggering stream recovery." );
+										markPendingResume = true;
+									}
+									else {
+										CI_LOG_E( "WASAPI render event stalled repeatedly (" << stallCount << " times); disabling output." );
+										mConsecutiveStallCount.store( 0 );
+										markPendingResume = false;
+									}
 								}
 							}
 						}
 					}
 					if( shouldRecover ) {
-						disableOnFailure( /*markPendingResumeOnLoss=*/true );
+						disableOnFailure( markPendingResume );
 						running = false;
 					}
 				}
@@ -1122,7 +1222,7 @@ bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioR
 	if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mAudioClient || ! renderClient || ! mRingBuffer )
 		return false;
 
-	if( ! mOutputDeviceNode->isEnabled() )
+	if( ! mOutputDeviceNode->isEnabled() || ! mStreamStarted.load() )
 		return true;
 
 	if( mNeedsRingBufferReset.exchange( false ) ) {
@@ -1131,12 +1231,14 @@ bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioR
 	}
 
 	size_t numWriteFramesAvailable = 0;
+	uint64_t myPlaybackEpoch = 0;
 	{
 		lock_guard<mutex> startStopLock( mStartStopMutex );
-		if( ! mOutputDeviceNode->isEnabled() )
+		if( ! mOutputDeviceNode->isEnabled() || ! mStreamStarted.load() )
 			return true;
 		if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mAudioClient || ! renderClient || ! mRingBuffer )
 			return false;
+		myPlaybackEpoch = mPlaybackEpoch.load();
 		if( ! getWriteFramesAvailable( &numWriteFramesAvailable ) )
 			return false;
 	}
@@ -1145,27 +1247,32 @@ bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioR
 		return true;
 
 	while( mNumFramesBuffered < numWriteFramesAvailable ) {
+		if( ! mOutputDeviceNode->isEnabled() || ! mStreamStarted.load() || mPlaybackEpoch.load() != myPlaybackEpoch )
+			break;
 		size_t prevBuffered = mNumFramesBuffered;
 		if( ! mOutputDeviceNode->renderInputs( expectedGeneration ) )
 			return false; // context is gone or stream was torn down; exit render thread cleanly
 		if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mRingBuffer )
 			return false; // torn down or replaced during renderInputs
 		if( mNumFramesBuffered == prevBuffered )
-			break; // ring buffer write failed; avoid spinning forever in Release
+			break; // stopped or ring buffer write failed; avoid spinning forever in Release
 	}
 
 	// Serialize GetBuffer()/ReleaseBuffer() with Stop()/Reset()/Start() so exclusive-mode drivers
 	// never observe concurrent buffer commits during stream state transitions.
 	lock_guard<mutex> startStopLock( mStartStopMutex );
-	if( ! mOutputDeviceNode->isEnabled() )
+	if( ! mOutputDeviceNode->isEnabled() || ! mStreamStarted.load() )
 		return true;
 	if( mStreamGeneration.load() != expectedGeneration || mAudioClientInvalidated || ! mAudioClient || ! renderClient || ! mRingBuffer )
 		return false;
 
+	bool writeSilent = false;
 	if( mNeedsRingBufferReset.exchange( false ) ) {
 		mRingBuffer->clear();
 		mNumFramesBuffered = 0;
-		return true;
+		if( ! mExclusiveMode )
+			return true;
+		writeSilent = true;
 	}
 
 	if( ! mExclusiveMode ) {
@@ -1177,7 +1284,7 @@ bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioR
 			return true;
 	}
 	else if( mNumFramesBuffered < numWriteFramesAvailable ) {
-		return true;
+		writeSilent = true;
 	}
 
 	BYTE *renderBuffer = nullptr;
@@ -1197,17 +1304,20 @@ bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioR
 		return true;
 	}
 
-	size_t numReadSamples = numWriteFramesAvailable * mNumChannels;
+	bool readSuccess = false;
+	if( ! writeSilent ) {
+		size_t numReadSamples = numWriteFramesAvailable * mNumChannels;
 
-	bool readSuccess = mRingBuffer->read( (char *)renderBuffer, numReadSamples * mBytesPerSample );
-	CI_ASSERT( readSuccess ); // since this is sync read / write, the read should always succeed.
+		readSuccess = mRingBuffer->read( (char *)renderBuffer, numReadSamples * mBytesPerSample );
+		CI_ASSERT( readSuccess ); // since this is sync read / write, the read should always succeed.
 
-	if( readSuccess && mNumFramesBuffered >= numWriteFramesAvailable ) {
-		mNumFramesBuffered -= numWriteFramesAvailable;
-	}
-	else {
-		mRingBuffer->clear();
-		mNumFramesBuffered = 0;
+		if( readSuccess && mNumFramesBuffered >= numWriteFramesAvailable ) {
+			mNumFramesBuffered -= numWriteFramesAvailable;
+		}
+		else {
+			mRingBuffer->clear();
+			mNumFramesBuffered = 0;
+		}
 	}
 
 	DWORD bufferFlags = readSuccess ? 0 : AUDCLNT_BUFFERFLAGS_SILENT;
@@ -1219,6 +1329,9 @@ bool WasapiRenderClientImpl::renderAudio( uint64_t expectedGeneration, ::IAudioR
 	}
 	else if( FAILED( hr ) ) {
 		CI_LOG_W( "IAudioRenderClient::ReleaseBuffer() failed: " << hresultToString( hr ) << " (0x" << hex << hr << dec << ")" );
+	}
+	else {
+		mConsecutiveStallCount.store( 0 );
 	}
 
 	return true;
@@ -1686,6 +1799,7 @@ void OutputDeviceNodeWasapi::enableProcessing()
 			HRESULT hr = audioClient->Start();
 			if( hr == AUDCLNT_E_NOT_STOPPED ) {
 				CI_LOG_W( "Output IAudioClient::Start() returned AUDCLNT_E_NOT_STOPPED (already running)." );
+				mRenderImpl->mStreamStarted = true;
 				mRenderImpl->mLastStartTickMs = ::GetTickCount64();
 			}
 			else if( isDeviceLostHr( hr ) ) {
@@ -1700,6 +1814,7 @@ void OutputDeviceNodeWasapi::enableProcessing()
 				startFailed = true;
 			}
 			else {
+				mRenderImpl->mStreamStarted = true;
 				mRenderImpl->mLastStartTickMs = ::GetTickCount64();
 			}
 		}
@@ -1732,6 +1847,7 @@ void OutputDeviceNodeWasapi::disableProcessing()
 		audioClient = ci::msw::makeComUnique( raw );
 	}
 
+	mRenderImpl->mStreamStarted = false;
 	HRESULT hr = audioClient->Stop();
 
 	// Note: some drivers return undocumented non-S_OK codes (e.g. 0x10000000) or AUDCLNT_E_DEVICE_INVALIDATED on Stop()
@@ -1749,11 +1865,11 @@ void OutputDeviceNodeWasapi::disableProcessing()
 			CI_LOG_W( "Output IAudioClient::Reset() device invalidated: " << hresultToString( resetHr ) );
 		}
 		else if( FAILED( resetHr ) ) {
-			mRenderImpl->mAudioClientInvalidated = true;
 			CI_LOG_W( "Output IAudioClient::Reset() failed: " << hresultToString( resetHr ) << " (0x" << hex << resetHr << dec << ")" );
 		}
 	}
 
+	mRenderImpl->mPlaybackEpoch.fetch_add( 1 );
 	mRenderImpl->mNeedsRingBufferReset = true;
 	mRenderImpl->mLastStartTickMs = 0;
 	if( mRenderImpl->mRenderSamplesReadyEvent )
@@ -1795,6 +1911,9 @@ bool OutputDeviceNodeWasapi::renderInputs( uint64_t expectedGeneration )
 	if( ! isStreamActive() )
 		return false;
 
+	if( ! isEnabled() || ! mRenderImpl->mStreamStarted.load() || mRenderImpl->mNeedsRingBufferReset.load() )
+		return true; // stopped while waiting on graph lock; bail before advancing graph state
+
 	bool completedBlock = false;
 	struct AbortGuard {
 		Context*	ctx;
@@ -1808,9 +1927,11 @@ bool OutputDeviceNodeWasapi::renderInputs( uint64_t expectedGeneration )
 
 	ctx->preProcess();
 
-	// A scheduled callback in preProcess() may have uninitialized or reinitialized this output.
+	// A scheduled callback in preProcess() may have uninitialized, reinitialized, or disabled this output.
 	if( ! isStreamActive() )
 		return false;
+	if( ! isEnabled() || ! mRenderImpl->mStreamStarted.load() || mRenderImpl->mNeedsRingBufferReset.load() )
+		return true;
 
 	auto internalBuffer = getInternalBuffer();
 	if( ! internalBuffer || internalBuffer->isEmpty() )
@@ -2044,13 +2165,14 @@ void InputDeviceNodeWasapi::disableProcessing()
 
 	if( SUCCEEDED( hr ) && ! mCaptureImpl->mAudioClientInvalidated ) {
 		HRESULT resetHr = mCaptureImpl->mAudioClient->Reset();
-		if( FAILED( resetHr ) ) {
+		if( isDeviceLostHr( resetHr ) ) {
 			mCaptureImpl->mAudioClientInvalidated = true;
+			CI_LOG_W( "Input IAudioClient::Reset() device invalidated: " << hresultToString( resetHr ) );
+		}
+		else if( FAILED( resetHr ) ) {
 			CI_LOG_W( "Input IAudioClient::Reset() failed: " << hresultToString( resetHr ) << " (0x" << hex << resetHr << dec << ")" );
 		}
-		for( auto &rb : mCaptureImpl->mRingBuffers )
-			rb.clear();
-		mCaptureImpl->mNumFramesBuffered = 0;
+		mCaptureImpl->clearBuffersLocked();
 	}
 }
 
