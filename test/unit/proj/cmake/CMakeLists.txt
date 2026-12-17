@@ -25,6 +25,7 @@ set( SOURCES
 	${UNIT_DIR}/src/PolyLineTest.cpp
 	${UNIT_DIR}/src/CinderMathTest.cpp
 	${UNIT_DIR}/src/AppBaseTest.cpp
+	${UNIT_DIR}/src/CameraTest.cpp
 	${UNIT_DIR}/src/audio/BufferUnit.cpp
 	${UNIT_DIR}/src/audio/ContextUnit.cpp
 	${UNIT_DIR}/src/audio/FftUnit.cpp
