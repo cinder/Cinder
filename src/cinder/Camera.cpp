@@ -120,11 +120,8 @@ void Camera::getBillboardVectors( vec3 *right, vec3 *up ) const
 
 vec2 Camera::worldToScreen( const vec3 &worldCoord, float screenWidth, float screenHeight ) const
 {
-	vec4 eyeCoord = getViewMatrix() * vec4( worldCoord, 1 );
-	vec4 ndc = getProjectionMatrix() * eyeCoord;
-	ndc.x /= ndc.w;
-	ndc.y /= ndc.w;
-	ndc.z /= ndc.w;
+	// Only x and y are used, and those map to [-1,1] regardless of depth mode.
+	const vec3 ndc = worldToNdc( worldCoord );
 
 	return vec2( ( ndc.x + 1.0f ) / 2.0f * screenWidth, ( 1.0f - ( ndc.y + 1.0f ) / 2.0f ) * screenHeight );
 }
@@ -304,7 +301,14 @@ void CameraPersp::calcProjection() const
 		mFrustumLeft = ci::lerp<float, float>(0.0f, 2.0f * mFrustumLeft, 0.5f - 0.5f * mLensShift.x);
 	}
 
-	mProjectionMatrix = glm::frustumRH_NO( mFrustumLeft, mFrustumRight, mFrustumBottom, mFrustumTop, mNearClip, mFarClip );
+	switch( mDepthMode ) {
+		case DepthMode::ZeroToOne:
+			mProjectionMatrix = glm::frustumRH_ZO( mFrustumLeft, mFrustumRight, mFrustumBottom, mFrustumTop, mNearClip, mFarClip );
+			break;
+		case DepthMode::NegOneToOne:
+			mProjectionMatrix = glm::frustumRH_NO( mFrustumLeft, mFrustumRight, mFrustumBottom, mFrustumTop, mNearClip, mFarClip );
+			break;
+	}
 	mInverseProjectionMatrix = glm::inverse( mProjectionMatrix );
 
 	mProjectionCached = true;
@@ -372,7 +376,14 @@ void CameraOrtho::setOrtho( float left, float right, float bottom, float top, fl
 
 void CameraOrtho::calcProjection() const
 {
-	mProjectionMatrix = glm::orthoRH_NO( mFrustumLeft, mFrustumRight, mFrustumBottom, mFrustumTop, mNearClip, mFarClip );
+	switch( mDepthMode ) {
+		case DepthMode::ZeroToOne:
+			mProjectionMatrix = glm::orthoRH_ZO( mFrustumLeft, mFrustumRight, mFrustumBottom, mFrustumTop, mNearClip, mFarClip );
+			break;
+		case DepthMode::NegOneToOne:
+			mProjectionMatrix = glm::orthoRH_NO( mFrustumLeft, mFrustumRight, mFrustumBottom, mFrustumTop, mNearClip, mFarClip );
+			break;
+	}
 
 	// Preserves Cinder's legacy orthographic aspect-ratio scaling (inconsistent for asymmetric left != -right when aspect != 1).
 	mProjectionMatrix[0][0] =  2 / ( (mFrustumRight - mFrustumLeft) * mAspectRatio );

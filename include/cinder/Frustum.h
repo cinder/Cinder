@@ -53,8 +53,10 @@ class CI_API FrustumT {
 	FrustumT( const Camera &cam );
 	//! Creates a frustum based on the corners of a near and far portal.
 	FrustumT( const Vec3T &ntl, const Vec3T &ntr, const Vec3T &nbl, const Vec3T &nbr, const Vec3T &ftl, const Vec3T &ftr, const Vec3T &fbl, const Vec3T &fbr );
-	//! Creates a frustum based on a (projection) matrix. The six planes of the frustum are derived from the matrix. To create a world space frustum, use a view-projection matrix.
+	//! Creates a frustum based on a (projection) matrix assuming [-1,1] clip depth. The six planes of the frustum are derived from the matrix. To create a world space frustum, use a view-projection matrix.
 	FrustumT( const Mat4T &mat );
+	//! Creates a frustum based on a (projection) matrix whose clip-space depth range is \a depthMode. To create a world space frustum, use a view-projection matrix.
+	FrustumT( const Mat4T &mat, Camera::DepthMode depthMode );
 
 	//! Creates a world space frustum based on the camera's parameters.
 	void set( const Camera &cam );
@@ -62,8 +64,10 @@ class CI_API FrustumT {
 	void set( const Camera &cam, const Vec3T &ntl, const Vec3T &ntr, const Vec3T &nbl, const Vec3T &nbr );
 	//! Creates a frustum based on the corners of a near and far portal.
 	void set( const Vec3T &ntl, const Vec3T &ntr, const Vec3T &nbl, const Vec3T &nbr, const Vec3T &ftl, const Vec3T &ftr, const Vec3T &fbl, const Vec3T &fbr );
-	//! Creates a frustum based on a (projection) matrix. The six planes of the frustum are derived from the matrix. To create a world space frustum, use a view-projection matrix.
+	//! Creates a frustum based on a (projection) matrix assuming [-1,1] clip depth. The six planes of the frustum are derived from the matrix. To create a world space frustum, use a view-projection matrix.
 	void set( const Mat4T &mat );
+	//! Creates a frustum based on a (projection) matrix whose clip-space depth range is \a depthMode. To create a world space frustum, use a view-projection matrix.
+	void set( const Mat4T &mat, Camera::DepthMode depthMode );
 
 	//! Returns true if point is within frustum.
 	bool contains( const Vec3T &loc ) const;
