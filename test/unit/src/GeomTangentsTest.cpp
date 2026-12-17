@@ -310,4 +310,13 @@ TEST_CASE( "TriMesh::recalculateTangents and recalculateBitangents", "[geom]" )
 		REQUIRE( ! shortNormals.recalculateTangents() );
 		REQUIRE( ! shortNormals.recalculateBitangents() );
 	}
+
+	SECTION( "TriMesh::subdivide appends bitangents to bitangents, not tangents" )
+	{
+		TriMesh mesh( geom::Cube() >> geom::Tangents() );
+		mesh.subdivide( 2 );
+		REQUIRE( mesh.getTangents().size() == mesh.getNumVertices() );
+		REQUIRE( mesh.getBitangents().size() == mesh.getNumVertices() );
+		requireOrthonormalBitangents( mesh.getNormals(), mesh.getTangents(), mesh.getBitangents() );
+	}
 }
