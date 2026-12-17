@@ -304,47 +304,8 @@ void CameraPersp::calcProjection() const
 		mFrustumLeft = ci::lerp<float, float>(0.0f, 2.0f * mFrustumLeft, 0.5f - 0.5f * mLensShift.x);
 	}
 
-	mat4 &p = mProjectionMatrix;
-	p[0][0] =  2.0f * mNearClip / ( mFrustumRight - mFrustumLeft );
-	p[1][0] =  0.0f;
-	p[2][0] =  ( mFrustumRight + mFrustumLeft ) / ( mFrustumRight - mFrustumLeft );
-	p[3][0] =  0.0f;
-
-	p[0][1] =  0.0f;
-	p[1][1] =  2.0f * mNearClip / ( mFrustumTop - mFrustumBottom );
-	p[2][1] =  ( mFrustumTop + mFrustumBottom ) / ( mFrustumTop - mFrustumBottom );
-	p[3][1] =  0.0f;
-
-	p[0][2] =  0.0f;
-	p[1][2] =  0.0f;
-	p[2][2] = -( mFarClip + mNearClip ) / ( mFarClip - mNearClip );
-	p[3][2] = -2.0f * mFarClip * mNearClip / ( mFarClip - mNearClip );
-
-	p[0][3] =  0.0f;
-	p[1][3] =  0.0f;
-	p[2][3] = -1.0f;
-	p[3][3] =  0.0f;
-
-	mat4 &m = mInverseProjectionMatrix;
-	m[0][0] =  ( mFrustumRight - mFrustumLeft ) / ( 2.0f * mNearClip );
-	m[1][0] =  0.0f;
-	m[2][0] =  0.0f;
-	m[3][0] =  ( mFrustumRight + mFrustumLeft ) / ( 2.0f * mNearClip );
-
-	m[0][1] =  0.0f;
-	m[1][1] =  ( mFrustumTop - mFrustumBottom ) / ( 2.0f * mNearClip );
-	m[2][1] =  0.0f;
-	m[3][1] =  ( mFrustumTop + mFrustumBottom ) / ( 2.0f * mNearClip );
-
-	m[0][2] =  0.0f;
-	m[1][2] =  0.0f;
-	m[2][2] =  0.0f;
-	m[3][2] = -1.0f;
-
-	m[0][3] =  0.0f;
-	m[1][3] =  0.0f;
-	m[2][3] = -( mFarClip - mNearClip ) / ( 2.0f * mFarClip*mNearClip );
-	m[3][3] =  ( mFarClip + mNearClip ) / ( 2.0f * mFarClip*mNearClip );
+	mProjectionMatrix = glm::frustumRH_NO( mFrustumLeft, mFrustumRight, mFrustumBottom, mFrustumTop, mNearClip, mFarClip );
+	mInverseProjectionMatrix = glm::inverse( mProjectionMatrix );
 
 	mProjectionCached = true;
 }
@@ -411,47 +372,13 @@ void CameraOrtho::setOrtho( float left, float right, float bottom, float top, fl
 
 void CameraOrtho::calcProjection() const
 {
-	mat4 &p = mProjectionMatrix;
-	p[0][0] =  2 / ( (mFrustumRight - mFrustumLeft) * mAspectRatio );
-	p[1][0] =  0;
-	p[2][0] =  0;
-	p[3][0] =  -(mFrustumRight + mFrustumLeft) / (mFrustumRight - mFrustumLeft) * mAspectRatio;
+	mProjectionMatrix = glm::orthoRH_NO( mFrustumLeft, mFrustumRight, mFrustumBottom, mFrustumTop, mNearClip, mFarClip );
 
-	p[0][1] =  0;
-	p[1][1] =  2 / (mFrustumTop - mFrustumBottom);
-	p[2][1] =  0;
-	p[3][1] =  -(mFrustumTop + mFrustumBottom) / (mFrustumTop - mFrustumBottom);
+	// Preserves Cinder's legacy orthographic aspect-ratio scaling (inconsistent for asymmetric left != -right when aspect != 1).
+	mProjectionMatrix[0][0] =  2 / ( (mFrustumRight - mFrustumLeft) * mAspectRatio );
+	mProjectionMatrix[3][0] *= mAspectRatio;
 
-	p[0][2] =  0;
-	p[1][2] =  0;
-	p[2][2] = -2 / (mFarClip - mNearClip);
-	p[3][2] = -(mFarClip + mNearClip) / (mFarClip - mNearClip);
-
-	p[0][3] =  0;
-	p[1][3] =  0;
-	p[2][3] =  0;
-	p[3][3] =  1;
-
-	mat4 &m = mInverseProjectionMatrix;
-	m[0][0] =  (mFrustumRight - mFrustumLeft) * 0.5f;
-	m[1][0] =  0;
-	m[2][0] =  0;
-	m[3][0] =  (mFrustumRight + mFrustumLeft) * 0.5f;
-
-	m[0][1] =  0;
-	m[1][1] =  (mFrustumTop - mFrustumBottom) * 0.5f;
-	m[2][1] =  0;
-	m[3][1] =  (mFrustumTop + mFrustumBottom) * 0.5f;
-
-	m[0][2] =  0;
-	m[1][2] =  0;
-	m[2][2] =  (mFarClip - mNearClip) * 0.5f;
-	m[3][2] =  (mNearClip + mFarClip) * 0.5f;
-
-	m[0][3] =  0;
-	m[1][3] =  0;
-	m[2][3] =  0;
-	m[3][3] =  1;
+	mInverseProjectionMatrix = glm::inverse( mProjectionMatrix );
 
 	mProjectionCached = true;
 }
@@ -497,9 +424,22 @@ const mat4& CameraStereo::getProjectionMatrix() const
 	else if( mIsLeft )
 		return mProjectionMatrixLeft; 
 	else
-		return mProjectionMatrixRight; 
+		return mProjectionMatrixRight;
 }
-	
+
+const mat4& CameraStereo::getInverseProjectionMatrix() const
+{
+	if( ! mProjectionCached )
+		calcProjection();
+
+	if( ! mIsStereo )
+		return mInverseProjectionMatrix;
+	else if( mIsLeft )
+		return mInverseProjectionMatrixLeft;
+	else
+		return mInverseProjectionMatrixRight;
+}
+
 const mat4& CameraStereo::getViewMatrix() const 
 {
 	if( ! mModelViewCached )
@@ -565,22 +505,17 @@ void CameraStereo::calcProjection() const
 	// calculate default matrices first
 	CameraPersp::calcProjection();
 	
+	// each eye shears the frustum horizontally so that the two views converge at the convergence distance
+	const float shift = mEyeSeparation * ( mNearClip / mConvergence );
+
 	mProjectionMatrixLeft = mProjectionMatrix;
-	mInverseProjectionMatrixLeft = mInverseProjectionMatrix;
-	
+	mProjectionMatrixLeft[2][0] = ( mFrustumRight + mFrustumLeft + shift ) / ( mFrustumRight - mFrustumLeft );
+	mInverseProjectionMatrixLeft = glm::inverse( mProjectionMatrixLeft );
+
 	mProjectionMatrixRight = mProjectionMatrix;
-	mInverseProjectionMatrixRight = mInverseProjectionMatrix;
+	mProjectionMatrixRight[2][0] = ( mFrustumRight + mFrustumLeft - shift ) / ( mFrustumRight - mFrustumLeft );
+	mInverseProjectionMatrixRight = glm::inverse( mProjectionMatrixRight );
 
-	// calculate left matrices
-	mInverseProjectionMatrixLeft[2][0] =  ( mFrustumRight + mFrustumLeft + mEyeSeparation * (mNearClip / mConvergence) ) / ( mFrustumRight - mFrustumLeft );
-
-	mInverseProjectionMatrixLeft[3][0] =  ( mFrustumRight + mFrustumLeft + mEyeSeparation * (mNearClip / mConvergence) ) / ( 2.0f * mNearClip );	
-
-	// calculate right matrices
-	mProjectionMatrixRight[2][0] =  ( mFrustumRight + mFrustumLeft - mEyeSeparation * (mNearClip / mConvergence) ) / ( mFrustumRight - mFrustumLeft );
-
-	mProjectionMatrixRight[3][0] =  ( mFrustumRight + mFrustumLeft - mEyeSeparation * (mNearClip / mConvergence) ) / ( 2.0f * mNearClip );
-	
 	mProjectionCached = true;
 }
 
