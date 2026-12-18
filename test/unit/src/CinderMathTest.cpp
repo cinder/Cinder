@@ -4,6 +4,8 @@
 #include "catch.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
 
 using namespace ci;
 using namespace ci::app;
@@ -764,5 +766,61 @@ TEST_CASE( "CinderMath" )
 		dvec2 q[3] = { dvec2( 0, 0 ), dvec2( 1.5, 2 ), dvec2( 3, 4 ) };
 		double t_half = calcQuadraticBezierTimeForDistance( q, 2.5 );
 		REQUIRE( std::abs( t_half - 0.5 ) < 0.001 );
+	}
+
+	SECTION( "floatToHalf and halfToFloat: Known IEEE-754 values" )
+	{
+		REQUIRE( floatToHalf(  0.0f ).u == 0x0000 );
+		REQUIRE( floatToHalf( -0.0f ).u == 0x8000 );
+		REQUIRE( floatToHalf(  1.0f ).u == 0x3c00 );
+		REQUIRE( floatToHalf( -1.0f ).u == 0xbc00 );
+		REQUIRE( floatToHalf(  0.5f ).u == 0x3800 );
+		REQUIRE( floatToHalf( -2.0f ).u == 0xc000 );
+		REQUIRE( floatToHalf(  65504.0f ).u == 0x7bff ); // max finite half
+		REQUIRE( floatToHalf(  65520.0f ).u == 0x7c00 ); // overflow to +Inf
+		REQUIRE( floatToHalf( -65520.0f ).u == 0xfc00 ); // overflow to -Inf
+		REQUIRE( floatToHalf(  std::ldexp( 1.0f, -14 ) ).u == 0x0400 ); // smallest normal
+		REQUIRE( floatToHalf(  std::ldexp( 1.0f, -24 ) ).u == 0x0001 ); // smallest subnormal
+		REQUIRE( floatToHalf( -std::ldexp( 1.0f, -24 ) ).u == 0x8001 );
+		REQUIRE( floatToHalf(  std::numeric_limits<float>::infinity() ).u == 0x7c00 );
+		REQUIRE( floatToHalf( -std::numeric_limits<float>::infinity() ).u == 0xfc00 );
+
+		half_float qnan = floatToHalf( std::numeric_limits<float>::quiet_NaN() );
+		REQUIRE( ( qnan.u & 0x7c00 ) == 0x7c00 );
+		REQUIRE( ( qnan.u & 0x03ff ) != 0 );
+
+		REQUIRE( halfToFloat( half_float{ 0x0000 } ) == 0.0f );
+		REQUIRE( ! std::signbit( halfToFloat( half_float{ 0x0000 } ) ) );
+		REQUIRE( halfToFloat( half_float{ 0x8000 } ) == 0.0f );
+		REQUIRE( std::signbit( halfToFloat( half_float{ 0x8000 } ) ) );
+		REQUIRE( halfToFloat( half_float{ 0x3c00 } ) == 1.0f );
+		REQUIRE( halfToFloat( half_float{ 0xc000 } ) == -2.0f );
+		REQUIRE( halfToFloat( half_float{ 0x7bff } ) == 65504.0f );
+		REQUIRE( halfToFloat( half_float{ 0x0400 } ) == std::ldexp( 1.0f, -14 ) );
+		REQUIRE( halfToFloat( half_float{ 0x0001 } ) == std::ldexp( 1.0f, -24 ) );
+		REQUIRE( std::isinf( halfToFloat( half_float{ 0x7c00 } ) ) );
+		REQUIRE( std::isnan( halfToFloat( half_float{ 0x7e00 } ) ) );
+	}
+
+	SECTION( "floatToHalf and halfToFloat: Exhaustive 16-bit round-trip" )
+	{
+		int mismatches = 0;
+		for( uint32_t bits = 0; bits <= 0xffffu; ++bits ) {
+			half_float h{ static_cast<uint16_t>( bits ) };
+			float f = halfToFloat( h );
+			const bool isHalfNan = ( ( bits & 0x7c00u ) == 0x7c00u ) && ( ( bits & 0x03ffu ) != 0 );
+			if( isHalfNan ) {
+				if( ! std::isnan( f ) )
+					++mismatches;
+				half_float back = floatToHalf( f );
+				if( ( back.u & 0x7c00u ) != 0x7c00u || ( back.u & 0x03ffu ) == 0 )
+					++mismatches;
+			}
+			else {
+				if( floatToHalf( f ).u != h.u )
+					++mismatches;
+			}
+		}
+		REQUIRE( mismatches == 0 );
 	}
 }
