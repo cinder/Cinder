@@ -55,6 +55,26 @@ AppImplMswBasic::AppImplMswBasic( AppMsw *app, const AppMsw::Settings &settings 
 	}
 }
 
+AppImplMswBasic::~AppImplMswBasic()
+{
+	destroyBlankingWindows();
+	mActiveWindow.reset();
+	mForegroundWindow.reset();
+
+	// Detach every window's WndProc first so destroying one HWND cannot synchronously activate a sibling into the already-destroyed app.
+	for( auto &window : mWindows ) {
+		if( window->getHwnd() )
+			::SetWindowLongPtr( window->getHwnd(), GWLP_USERDATA, 0 );
+	}
+
+	// Destroy any windows still open after quit() in reverse creation order so shared contexts outlive dependents.
+	while( ! mWindows.empty() ) {
+		std::unique_ptr<WindowImplMswBasic> window( mWindows.back() );
+		mWindows.pop_back();
+		window->privateClose();
+	}
+}
+
 void AppImplMswBasic::run()
 {
 	mApp->privateSetup__();
@@ -114,9 +134,9 @@ void AppImplMswBasic::run()
 		}
 	}
 
-//	killWindow( mFullScreen );
 	mApp->emitCleanup();
-	delete mApp;
+	// Window destruction is deferred to ~AppImplMswBasic() (after ~AppMsw() / user app destruction)
+	// so rendering contexts stay alive while app members destruct, matching AppImplGlfw.
 }
 
 void AppImplMswBasic::sleep( double seconds )

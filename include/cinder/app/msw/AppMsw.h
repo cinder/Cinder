@@ -104,6 +104,7 @@ void AppMsw::main( const RendererRef &defaultRenderer, const char *title, const 
 
 	AppMsw *app = static_cast<AppMsw *>( new AppT );
 	app->executeLaunch();
+	delete app;
 
 	AppBase::cleanupLaunch();
 }
