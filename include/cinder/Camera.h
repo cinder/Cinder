@@ -37,6 +37,9 @@ class Sphere;
 //! Base Camera class, which manages the projection and view matrices for a 3-dimensional scene, as well as providing mapping functionality.
 class CI_API Camera {
   public:
+	//! The depth range the projection matrix maps the view frustum onto. OpenGL clips depth to [-1,1]; Direct3D, Vulkan, and Metal clip it to [0,1].
+	enum class DepthMode { NegOneToOne, ZeroToOne };
+
 	virtual ~Camera() {}
 
 	//! Returns the position in world-space from which the Camera is viewing
@@ -95,6 +98,10 @@ class CI_API Camera {
 	float	getFarClip() const { return mFarClip; }
 	//! Sets the distance along the view direction to the Far clipping plane.
 	void	setFarClip( float farClip ) { mFarClip = farClip; mProjectionCached = false; }
+	//! Returns the depth range the projection matrix maps onto. Defaults to DepthMode::NegOneToOne (OpenGL).
+	DepthMode	getDepthMode() const { return mDepthMode; }
+	//! Sets the depth range the projection matrix maps onto. Use DepthMode::ZeroToOne for Direct3D, Vulkan, Metal, or OpenGL with glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE). Does not flip Vulkan clip-space Y.
+	void		setDepthMode( DepthMode depthMode ) { mDepthMode = depthMode; mProjectionCached = false; }
 
 	//! Returns the four corners of the Camera's Near clipping plane, expressed in world-space
 	virtual void	getNearClipCoordinates( vec3 *topLeft, vec3 *topRight, vec3 *bottomLeft, vec3 *bottomRight ) const { return getClipCoordinates( mNearClip, 1.0f, topLeft, topRight, bottomLeft, bottomRight ); }
@@ -108,6 +115,8 @@ class CI_API Camera {
 	
 	//! Returns the Camera's Projection matrix, which converts view-space into clip-space
 	virtual const mat4&	getProjectionMatrix() const { if( ! mProjectionCached ) calcProjection(); return mProjectionMatrix; }
+	//! Returns the Camera's Inverse Projection matrix, which converts clip-space into view-space
+	virtual const mat4&	getInverseProjectionMatrix() const { if( ! mProjectionCached ) calcProjection(); return mInverseProjectionMatrix; }
 	//! Returns the Camera's View matrix, which converts world-space into view-space
 	virtual const mat4&	getViewMatrix() const { if( ! mModelViewCached ) calcViewMatrix(); return mViewMatrix; }
 	//! Returns the Camera's Inverse View matrix, which converts view-space into world-space
@@ -128,7 +137,7 @@ class CI_API Camera {
 	vec3 worldToEye( const vec3 &worldCoord ) const	{ return vec3( getViewMatrix() * vec4( worldCoord, 1 ) ); }
 	//! Converts a world-space coordinate \a worldCoord to the z axis of eye-space, also known as camera-space. -Z is along the view direction. Suitable for depth sorting.
 	float worldToEyeDepth( const vec3 &worldCoord ) const;
-	//! Converts a world-space coordinate \a worldCoord to normalized device coordinates
+	//! Converts a world-space coordinate \a worldCoord to normalized device coordinates (x, y in [-1,1]; z follows getDepthMode())
 	vec3 worldToNdc( const vec3 &worldCoord ) const;
 
 	//! Calculates the area of the screen-space elliptical projection of \a sphere
@@ -139,7 +148,8 @@ class CI_API Camera {
   protected:
 	Camera()
 		: mWorldUp( vec3( 0, 1, 0 ) ), mFov( 35 ), mAspectRatio( 1 ), mNearClip( 0.1f ), mFarClip( 1000 )
-		, mPivotDistance( 1 ), mProjectionCached( false ), mModelViewCached( false ), mInverseModelViewCached( false )
+		, mPivotDistance( 1 ), mDepthMode( DepthMode::NegOneToOne )
+		, mProjectionCached( false ), mModelViewCached( false ), mInverseModelViewCached( false )
 		, mFrustumLeft( -1 ), mFrustumRight( 1 ), mFrustumTop( 1 ), mFrustumBottom( -1 )
 	{
 	}
@@ -163,8 +173,9 @@ class CI_API Camera {
 	float	mFov; // vertical field of view in degrees
 	float	mAspectRatio;
 	float	mNearClip;		
-	float	mFarClip;
-	float	mPivotDistance;
+	float		mFarClip;
+	float		mPivotDistance;
+	DepthMode	mDepthMode;
 
 	mutable vec3	mU;	// Right vector
 	mutable vec3	mV;	// Readjust up-vector
@@ -272,7 +283,7 @@ class CI_API CameraStereo : public CameraPersp {
 	//! Returns the distance between the camera's for the left and right eyes.
 	float			getEyeSeparation() const { return mEyeSeparation; }
 	//! Sets the distance between the camera's for the left and right eyes. This affects the parallax effect. 
-	void			setEyeSeparation( float distance ) { mEyeSeparation = distance; mModelViewCached = false; mProjectionCached = false; }
+	void			setEyeSeparation( float distance ) { mEyeSeparation = distance; dirtyViewCaches(); mProjectionCached = false; }
 	//! Returns the location of the currently enabled eye camera.
 	vec3			getEyePointShifted() const;
 	
@@ -293,6 +304,7 @@ class CI_API CameraStereo : public CameraPersp {
 	void getFarClipCoordinates( vec3 *topLeft, vec3 *topRight, vec3 *bottomLeft, vec3 *bottomRight ) const override { return getShiftedClipCoordinates( mFarClip, mFarClip / mNearClip, topLeft, topRight, bottomLeft, bottomRight ); }
 	
 	const mat4&	getProjectionMatrix() const override;
+	const mat4&	getInverseProjectionMatrix() const override;
 	const mat4&	getViewMatrix() const override;
 	const mat4&	getInverseViewMatrix() const override;
 
