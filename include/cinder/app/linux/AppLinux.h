@@ -94,7 +94,7 @@ int main( int argc, char* argv[] )											        \
 	cinder::app::Platform::get()->setCommandLineArgs( argc, argv );	\
 	cinder::app::RendererRef renderer( new RENDERER );								\
 	cinder::app::AppLinux::main<APP>( renderer, #APP, ##__VA_ARGS__ );	\
-	return 0;																		\
+	return cinder::app::AppBase::getExitCode();										\
 }
 
 }} // namespace cinder::app

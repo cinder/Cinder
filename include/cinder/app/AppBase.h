@@ -236,6 +236,11 @@ class CI_API AppBase {
 	//! Requests that the application exit gracefully upon completion of the current event loop. Use std::terminate() instead to end application immediately.
 	virtual void	quit() = 0;
 
+	//! Sets the process exit code returned from main()/WinMain() after the app shuts down (0 by default). Does not trigger a quit; uncaught exceptions still exit via onTerminate() with EXIT_FAILURE.
+	static void		setExitCode( int code );
+	//! Returns the process exit code that the CINDER_APP_* entry macro returns once the app shuts down.
+	static int		getExitCode();
+
 	//! Emitted at the start of each application update cycle
 	signals::Signal<void()>&	getSignalUpdate() { return mSignalUpdate; }
 
