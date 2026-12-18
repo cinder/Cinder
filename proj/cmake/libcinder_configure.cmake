@@ -31,17 +31,29 @@ list( APPEND CINDER_INCLUDE_USER_PRIVATE
 	${CINDER_SRC_DIR}/r8brain
 )
 
-# *_PRIVATE includes for imgui taking into account a potential custom path
-if( CINDER_IMGUI_DIR )
-	list( APPEND CINDER_INCLUDE_USER_PRIVATE 
-		${CINDER_IMGUI_DIR}
-		${CINDER_IMGUI_DIR}/backends
-		${CINDER_IMGUI_DIR}/misc/freetype
-		${CINDER_IMGUI_DIR}/misc/cpp
-	)
-	list( APPEND CINDER_DEFINES "CINDER_IMGUI_EXTERNAL" )
+if( CINDER_DISABLE_IMGUI )
+	set( CINDER_IMGUI_ENABLED FALSE )
 else()
-	list( APPEND CINDER_INCLUDE_USER_PRIVATE ${CINDER_INC_DIR}/imgui )
+	set( CINDER_IMGUI_ENABLED TRUE )
+endif()
+
+# Expose ImGui include dirs on INTERFACE as well as PRIVATE because public CinderImGui.h includes "imgui.h".
+set( CINDER_IMGUI_INCLUDES "" )
+if( CINDER_IMGUI_ENABLED )
+	if( CINDER_IMGUI_DIR )
+		get_filename_component( CINDER_IMGUI_DIR "${CINDER_IMGUI_DIR}" ABSOLUTE )
+		set( CINDER_IMGUI_INCLUDES
+			${CINDER_IMGUI_DIR}
+			${CINDER_IMGUI_DIR}/backends
+			${CINDER_IMGUI_DIR}/misc/freetype
+			${CINDER_IMGUI_DIR}/misc/cpp
+		)
+		list( APPEND CINDER_DEFINES "CINDER_IMGUI_EXTERNAL" )
+	else()
+		set( CINDER_IMGUI_INCLUDES ${CINDER_INC_DIR}/imgui )
+	endif()
+	list( APPEND CINDER_INCLUDE_USER_PRIVATE ${CINDER_IMGUI_INCLUDES} )
+	list( APPEND CINDER_INCLUDE_USER_INTERFACE ${CINDER_IMGUI_INCLUDES} )
 endif()
 
 if( CINDER_HEADLESS_GL_EGL )
@@ -77,10 +89,4 @@ else()
 		${CINDER_INC_DIR}/freetype
 	)
 	list( APPEND CINDER_DEFINES "-DFT2_BUILD_LIBRARY;-DFT_DEBUG_LEVEL_TRACE" )
-endif()
-
-if( CINDER_DISABLE_IMGUI )
-	set( CINDER_IMGUI_ENABLED FALSE )
-else()
-	set( CINDER_IMGUI_ENABLED TRUE )
 endif()
