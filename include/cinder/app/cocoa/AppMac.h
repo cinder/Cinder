@@ -103,7 +103,7 @@ int main( int argc, char* argv[] )											\
 	cinder::app::Platform::get()->setCommandLineArgs( argc, argv );					\
 	cinder::app::RendererRef renderer( new RENDERER );								\
 	cinder::app::AppMac::main<APP>( renderer, #APP, argc, argv, ##__VA_ARGS__ );	\
-	return 0;																		\
+	return cinder::app::AppBase::getExitCode();										\
 }
 
 } } // namespace cinder::app

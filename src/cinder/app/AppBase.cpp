@@ -74,6 +74,8 @@
 #include "cinder/Thread.h"
 #include "cinder/Log.h"
 
+#include <atomic>
+
 using namespace std;
 
 
@@ -87,6 +89,7 @@ namespace cinder { namespace app {
 AppBase*					AppBase::sInstance = nullptr;			// Static instance of App, effectively a singleton
 AppBase::Settings*			AppBase::sSettingsFromMain = nullptr;
 static std::thread::id		sPrimaryThreadId = std::this_thread::get_id();
+static std::atomic<int>		sExitCode{ 0 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // AppBase::Settings
@@ -201,10 +204,21 @@ AppBase* AppBase::get()
 	return sInstance; 
 }
 
+void AppBase::setExitCode( int code )
+{
+	sExitCode.store( code, std::memory_order_relaxed );
+}
+
+int AppBase::getExitCode()
+{
+	return sExitCode.load( std::memory_order_relaxed );
+}
+
 // These are called by application instantiation main functions
 // static
 void AppBase::prepareLaunch()
-{	
+{
+	sExitCode.store( 0, std::memory_order_relaxed );
 	Platform::get()->prepareLaunch();
 }
 

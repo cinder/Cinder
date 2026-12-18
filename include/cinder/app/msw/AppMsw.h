@@ -113,7 +113,7 @@ int __stdcall WinMain( HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/, LPS
 {                                                                                                                   \
 	cinder::app::RendererRef renderer( new RENDERER );                                                              \
     cinder::app::AppMsw::main<APP>( renderer, #APP, ##__VA_ARGS__ );                                                \
-    return 0;                                                                                                       \
+    return cinder::app::AppBase::getExitCode();                                                                     \
 }
 
 } } // namespace cinder::app
