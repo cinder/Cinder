@@ -39,6 +39,7 @@ class WindowImplMswBasic;
 class AppImplMswBasic : public AppImplMsw {
   public:
 	AppImplMswBasic( AppMsw *app, const AppMsw::Settings &settings );
+	~AppImplMswBasic();
 
 	void	run();
 
