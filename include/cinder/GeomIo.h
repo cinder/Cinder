@@ -73,10 +73,14 @@ CI_API std::string primitiveToString( Primitive primitive );
 CI_API void copyData( uint8_t srcDimensions, const float *srcData, size_t numElements, uint8_t dstDimensions, size_t dstStrideBytes, float *dstData );
 //! Utility function for copying attribute data. Does the right thing to convert \a srcDimensions to \a dstDimensions. Stride of \c 0 implies tightly packed data.
 CI_API void copyData( uint8_t srcDimensions, size_t srcStrideBytes, const float *srcData, size_t numElements, uint8_t dstDimensions, size_t dstStrideBytes, float *dstData );
-//! Utility function for calculating tangents and bitangents from indexed geometry. \a resultBitangents may be NULL if not needed.
+//! Utility function for calculating tangents and bitangents from indexed geometry. Bitangents are unit length, orthogonal to the normal, and oriented along +v. Either output pointer may be NULL.
 CI_API void calculateTangents( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const vec2 *texCoords, std::vector<vec3> *resultTangents, std::vector<vec3> *resultBitangents );
-//! Utility function for calculating tangents and bitangents from indexed geometry and 3D texture coordinates. \a resultBitangents may be NULL if not needed.
+//! Utility function for calculating tangents and bitangents from indexed geometry and 3D texture coordinates. Bitangents are unit length, orthogonal to the normal, and oriented along +v. Either output pointer may be NULL.
 CI_API void calculateTangents( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const vec3 *texCoords, std::vector<vec3> *resultTangents, std::vector<vec3> *resultBitangents );
+//! Utility function for calculating bitangents from indexed geometry with existing tangents. Each bitangent is unit length, orthogonal to its normal, and oriented along the UV +v direction.
+CI_API void calculateBitangents( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const vec3 *tangents, const vec2 *texCoords, std::vector<vec3> *resultBitangents );
+//! Utility function for calculating bitangents from indexed geometry and 3D texture coordinates with existing tangents. Each bitangent is unit length, orthogonal to its normal, and oriented along the UV +v direction.
+CI_API void calculateBitangents( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const vec3 *tangents, const vec3 *texCoords, std::vector<vec3> *resultBitangents );
 
 struct CI_API AttribInfo {
 	AttribInfo( const Attrib &attrib, uint8_t dims, size_t stride, size_t offset, uint32_t instanceDivisor = 0 )

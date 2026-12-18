@@ -32,6 +32,7 @@
 #include "cinder/Matrix.h"
 #include "cinder/Sphere.h"
 #include <algorithm>
+#include <cmath>
 
 #if defined( CINDER_ANDROID )
   #include "cinder/app/App.h"
@@ -390,14 +391,17 @@ void copyIndexDataForceTrianglesImpl( Primitive primitive, const uint32_t *sourc
 	}
 }
 
-// Lengyel, Eric. "Computing Tangent Space Basis Vectors for an Arbitrary Mesh". 
+// Lengyel, Eric. "Computing Tangent Space Basis Vectors for an Arbitrary Mesh".
 // Terathon Software 3D Graphics Library, 2001.
 // http://www.terathon.com/code/tangent.html
+//! Accumulates the mesh's own +u and +v directions per vertex from its positions, texture coordinates and indices. Either output may be null; a triangle whose texture coordinates are degenerate contributes nothing to any of its vertices.
 template<typename TEXTYPE>
-void calculateTangentsImpl( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const TEXTYPE *texCoords, vector<vec3> *resultTangents, vector<vec3> *resultBitangents )
+void accumulateUvDirections( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const TEXTYPE *texCoords, vector<vec3> *uDirections, vector<vec3> *vDirections )
 {
-	if( resultTangents )
-		resultTangents->assign( numVertices, vec3( 0 ) );
+	if( uDirections )
+		uDirections->assign( numVertices, vec3( 0 ) );
+	if( vDirections )
+		vDirections->assign( numVertices, vec3( 0 ) );
 
 	size_t numTriangles = numIndices / 3;
 	for( size_t i = 0; i < numTriangles; ++i ) {
@@ -409,9 +413,9 @@ void calculateTangentsImpl( size_t numIndices, const uint32_t *indices, size_t n
 		const vec3 &v1 = positions[index1];
 		const vec3 &v2 = positions[index2];
 
-		const vec2 &w0 = vec2( texCoords[index0] );
-		const vec2 &w1 = vec2( texCoords[index1] );
-		const vec2 &w2 = vec2( texCoords[index2] );
+		const vec2 w0 = vec2( texCoords[index0] );
+		const vec2 w1 = vec2( texCoords[index1] );
+		const vec2 w2 = vec2( texCoords[index2] );
 
 		float x1 = v1.x - v0.x;
 		float x2 = v2.x - v0.x;
@@ -425,31 +429,112 @@ void calculateTangentsImpl( size_t numIndices, const uint32_t *indices, size_t n
 		float t1 = w1.y - w0.y;
 		float t2 = w2.y - w0.y;
 
-		float r = (s1 * t2 - s2 * t1);
-		if( r != 0.0f ) r = 1.0f / r;
+		const float det = s1 * t2 - s2 * t1;
+		if( det == 0.0f )
+			continue;
+		const float r = 1.0f / det;
+		if( ! std::isfinite( r ) )
+			continue;
 
-		vec3 tangent( (t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r, (t2 * z1 - t1 * z2) * r );
+		if( uDirections ) {
+			vec3 uDirection( (t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r, (t2 * z1 - t1 * z2) * r );
+			(*uDirections)[index0] += uDirection;
+			(*uDirections)[index1] += uDirection;
+			(*uDirections)[index2] += uDirection;
+		}
 
-		(*resultTangents)[index0] += tangent;
-		(*resultTangents)[index1] += tangent;
-		(*resultTangents)[index2] += tangent;
+		if( vDirections ) {
+			vec3 vDirection( (s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r, (s1 * z2 - s2 * z1) * r );
+			(*vDirections)[index0] += vDirection;
+			(*vDirections)[index1] += vDirection;
+			(*vDirections)[index2] += vDirection;
+		}
 	}
+}
 
+//! Normalizes \a v safely across arbitrary finite scales; returns false on zero or non-finite inputs.
+bool safeNormalize( const vec3 &v, vec3 *out )
+{
+	if( ! ( std::isfinite( v.x ) && std::isfinite( v.y ) && std::isfinite( v.z ) ) )
+		return false;
+
+	const float largest = std::max( math<float>::abs( v.x ), std::max( math<float>::abs( v.y ), math<float>::abs( v.z ) ) );
+	if( ! ( largest > 0.0f ) )
+		return false;
+
+	*out = normalize( v / largest );
+	return true;
+}
+
+//! Projects accumulated +u directions orthogonal to each normal and normalizes them (zero on degenerate vertices).
+void orthonormalizeTangents( size_t numVertices, const vec3 *normals, vector<vec3> *tangents )
+{
 	for( size_t i = 0; i < numVertices; ++i ) {
-		vec3 normal = normals[i];
-		vec3 tangent = (*resultTangents)[i];
-		(*resultTangents)[i] = ( tangent - normal * dot( normal, tangent ) );
-
-		float len = length2( (*resultTangents)[i] );
-		if( len > 0.0f )
-			(*resultTangents)[i] /= sqrt( len );
+		vec3 n, u, t;
+		if( safeNormalize( normals[i], &n ) && safeNormalize( (*tangents)[i], &u ) && safeNormalize( u - n * dot( n, u ), &t ) )
+			(*tangents)[i] = t;
+		else
+			(*tangents)[i] = vec3( 0 );
 	}
+}
 
-	if( resultBitangents ) {
-		resultBitangents->reserve( numVertices );
-		for( size_t i = 0; i < numVertices; ++i )
-			resultBitangents->emplace_back( normalize( cross( normals[i], (*resultTangents)[i] ) ) );
+//! Returns a finite unit vector orthogonal to \a normal (arbitrary unit vector if \a normal is zero or non-finite).
+vec3 unitOrthogonal( const vec3 &normal )
+{
+	vec3 n;
+	if( ! safeNormalize( normal, &n ) )
+		return vec3( 0, 1, 0 );
+
+	const float x = math<float>::abs( n.x ), y = math<float>::abs( n.y ), z = math<float>::abs( n.z );
+	const vec3 axis = ( x <= y && x <= z ) ? vec3( 1, 0, 0 ) : ( ( y <= z ) ? vec3( 0, 1, 0 ) : vec3( 0, 0, 1 ) );
+	return normalize( cross( n, axis ) );
+}
+
+//! Computes unit-length bitangents orthogonal to normals and oriented along +v via the accumulated vDirections sign.
+void resolveBitangents( size_t numVertices, const vec3 *normals, const vec3 *tangents, const vector<vec3> &vDirections, vector<vec3> *resultBitangents )
+{
+	resultBitangents->clear();
+	resultBitangents->reserve( numVertices );
+	for( size_t i = 0; i < numVertices; ++i ) {
+		vec3 n, t, b, v;
+		const bool haveN = safeNormalize( normals[i], &n );
+		const bool haveV = safeNormalize( vDirections[i], &v );
+		if( ! ( haveN && safeNormalize( tangents[i], &t ) && safeNormalize( cross( n, t ), &b ) ) ) {
+			// Fall back to projected +v (e.g. mirrored seam where +u canceled), then any unit vector orthogonal to normal.
+			if( ! ( haveN && haveV && safeNormalize( v - n * dot( n, v ), &b ) ) )
+				b = unitOrthogonal( normals[i] );
+		}
+		if( haveV && dot( b, v ) < 0.0f )
+			b = -b;
+		resultBitangents->emplace_back( b );
 	}
+}
+
+template<typename TEXTYPE>
+void calculateTangentsImpl( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const TEXTYPE *texCoords, vector<vec3> *resultTangents, vector<vec3> *resultBitangents )
+{
+	if( ! resultTangents && ! resultBitangents )
+		return;
+
+	vector<vec3> tangents, vDirections;
+	accumulateUvDirections( numIndices, indices, numVertices, positions, texCoords, &tangents, resultBitangents ? &vDirections : nullptr );
+	orthonormalizeTangents( numVertices, normals, &tangents );
+
+	if( resultBitangents )
+		resolveBitangents( numVertices, normals, tangents.data(), vDirections, resultBitangents );
+	if( resultTangents )
+		*resultTangents = std::move( tangents );
+}
+
+template<typename TEXTYPE>
+void calculateBitangentsImpl( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const vec3 *tangents, const TEXTYPE *texCoords, vector<vec3> *resultBitangents )
+{
+	if( ! resultBitangents )
+		return;
+
+	vector<vec3> vDirections;
+	accumulateUvDirections( numIndices, indices, numVertices, positions, texCoords, nullptr, &vDirections );
+	resolveBitangents( numVertices, normals, tangents, vDirections, resultBitangents );
 }
 
 } // anonymous namespace
@@ -462,6 +547,16 @@ void calculateTangents( size_t numIndices, const uint32_t *indices, size_t numVe
 void calculateTangents( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const vec3 *texCoords, vector<vec3> *resultTangents, vector<vec3> *resultBitangents )
 {
 	calculateTangentsImpl( numIndices, indices, numVertices, positions, normals, texCoords, resultTangents, resultBitangents );
+}
+
+void calculateBitangents( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const vec3 *tangents, const vec2 *texCoords, vector<vec3> *resultBitangents )
+{
+	calculateBitangentsImpl( numIndices, indices, numVertices, positions, normals, tangents, texCoords, resultBitangents );
+}
+
+void calculateBitangents( size_t numIndices, const uint32_t *indices, size_t numVertices, const vec3 *positions, const vec3 *normals, const vec3 *tangents, const vec3 *texCoords, vector<vec3> *resultBitangents )
+{
+	calculateBitangentsImpl( numIndices, indices, numVertices, positions, normals, tangents, texCoords, resultBitangents );
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -4591,7 +4686,7 @@ void Tangents::process( SourceModsContext *ctx, const AttribSet &requestedAttrib
 		if( requestedAttribs.count( geom::TANGENT ) )
 			ctx->copyAttrib( Attrib::TANGENT, 3, 0, (const float*)tangents.data(), numVertices );
 		if( bitangentPtr )
-			ctx->copyAttrib( Attrib::BITANGENT, 3, 0, (const float*)bitangentPtr, numVertices );
+			ctx->copyAttrib( Attrib::BITANGENT, 3, 0, (const float*)bitangentPtr->data(), numVertices );
 	}
 }
 
