@@ -901,15 +901,27 @@ void WindowImplMsw::redraw()
 
 void WindowImplMsw::privateClose()
 {
+	// Detach WndProc user data first so synchronous teardown messages during DestroyWindow() cannot re-enter a dying renderer or app.
+	if( mWnd )
+		::SetWindowLongPtr( mWnd, GWLP_USERDATA, 0 );
+
 	mRenderer->kill();
 
-	if( mDC )
+	if( mDC ) {
 		::ReleaseDC( mWnd, mDC );
+		mDC = 0;
+	}
 
-	if( mWnd )
+	if( mWnd ) {
 		::DestroyWindow( mWnd );
+		mWnd = 0;
+	}
 
-	mWnd = 0;
+	if( mWindowRef ) {
+		mWindowRef->setInvalid();
+		mWindowRef->setImpl( nullptr );
+		mWindowRef->setApp( nullptr );
+	}
 }
 
 void WindowImplMsw::keyDown( const KeyEvent &event )
