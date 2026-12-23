@@ -35,7 +35,7 @@ jobs:
             cxx: g++
             parralel: ~
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
 
     - name: Install dependencies
       run: |
