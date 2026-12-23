@@ -17,6 +17,8 @@
 	#include "cinder/audio/msw/DeviceManagerWasapi.h"
 	#include <mmdeviceapi.h>
 	#include <Functiondiscoverykeys_devpkey.h>
+#elif defined( CINDER_MAC )
+	#include "cinder/audio/cocoa/DeviceManagerCoreAudio.h"
 #endif
 
 #include <atomic>
@@ -46,7 +48,7 @@ class CountingAutoPullNode : public NodeAutoPullable {
 	std::atomic<float> mLastFinalSample{ 0.0f };
 
   protected:
-	void process( Buffer *buffer ) override
+	void process( audio::Buffer *buffer ) override
 	{
 		mProcessCount.fetch_add( 1 );
 		if( buffer ) {
@@ -71,7 +73,7 @@ class ThrowingNode : public Node {
 	std::atomic<int> mProcessCount{ 0 };
 
   protected:
-	void process( Buffer * /*buffer*/ ) override
+	void process( audio::Buffer * /*buffer*/ ) override
 	{
 		mProcessCount.fetch_add( 1 );
 		if( mShouldThrow.load() )
@@ -588,7 +590,7 @@ TEST_CASE( "audio/Context" )
 			std::atomic<int> mProcessCount{ 0 };
 
 		  protected:
-			void process( Buffer * /*buffer*/ ) override
+			void process( audio::Buffer * /*buffer*/ ) override
 			{
 				mProcessCount.fetch_add( 1 );
 				if( mOnProcess )
@@ -697,7 +699,7 @@ TEST_CASE( "audio/Context" )
 			std::atomic<int> mProcessCount{ 0 };
 
 		  protected:
-			void process( Buffer * /*buffer*/ ) override
+			void process( audio::Buffer * /*buffer*/ ) override
 			{
 				mProcessCount.fetch_add( 1 );
 				disconnectAllOutputs();
@@ -735,7 +737,7 @@ TEST_CASE( "audio/Context" )
 			}
 			std::atomic<int> mProcessCount{ 0 };
 		  protected:
-			void process( Buffer * /*buffer*/ ) override
+			void process( audio::Buffer * /*buffer*/ ) override
 			{
 				mProcessCount.fetch_add( 1 );
 				disconnectAllInputs();
@@ -1925,7 +1927,7 @@ class RecoveryInputDeviceNode : public InputDeviceNode {
 	}
 
 	void disableProcessing() override {}
-	void process( Buffer *buffer ) override { buffer->zero(); }
+	void process( audio::Buffer *buffer ) override { buffer->zero(); }
 };
 
 class RecoveryContext : public Context {
@@ -2534,3 +2536,732 @@ TEST_CASE( "audio/DeviceRecovery" )
 		CHECK( ctx->getAutoPulledNodes().empty() );
 	}
 }
+
+#if defined( CINDER_MAC )
+
+namespace cinder { namespace audio { namespace cocoa {
+
+struct DeviceManagerCoreAudioTestAccess {
+	using ScannedDevice = DeviceManagerCoreAudio::ScannedDevice;
+	using ScanResult = DeviceManagerCoreAudio::ScanResult;
+
+	static std::unique_ptr<DeviceManagerCoreAudio> create( std::function<ScanResult()> scanFn )
+	{
+		return std::unique_ptr<DeviceManagerCoreAudio>( new DeviceManagerCoreAudio( std::move( scanFn ), /*registerHalListeners=*/false ) );
+	}
+
+	static void enqueueSystemChange( DeviceManagerCoreAudio &mgr, bool serviceRestarted = false )
+	{
+		mgr.enqueueSystemChange( serviceRestarted );
+	}
+
+	static void enqueueFormatChange( DeviceManagerCoreAudio &mgr, const DeviceRef &device, bool emitWillChange, bool isUserCompletion = false )
+	{
+		mgr.enqueueFormatChange( device, emitWillChange, isUserCompletion );
+	}
+
+	static void markPendingUserFormat( DeviceManagerCoreAudio &mgr, const DeviceRef &device, uint32_t propMask )
+	{
+		mgr.markPendingUserFormat( device, propMask );
+	}
+
+	static void handlePropertyFormatCallback( DeviceManagerCoreAudio &mgr, const DeviceRef &device, uint32_t firedMask )
+	{
+		mgr.handlePropertyFormatCallback( device, firedMask );
+	}
+
+	static bool hasPendingDispatch( const DeviceManagerCoreAudio &mgr )
+	{
+		return mgr.hasPendingDispatch();
+	}
+};
+
+} } } // namespace cinder::audio::cocoa
+
+TEST_CASE( "audio/DeviceManagerCoreAudio notifications" )
+{
+	using TestAccess = cinder::audio::cocoa::DeviceManagerCoreAudioTestAccess;
+	using ScannedDevice = TestAccess::ScannedDevice;
+	using ScanResult = TestAccess::ScanResult;
+
+	auto makeDevice = []( ::AudioDeviceID id, const string &key, const string &name, size_t inCh, size_t outCh, size_t sr = 48000, size_t fpb = 512 ) {
+		ScannedDevice d;
+		d.mDeviceId = id;
+		d.mKey = key;
+		d.mName = name;
+		d.mNumInputChannels = inCh;
+		d.mNumOutputChannels = outCh;
+		d.mSampleRate = sr;
+		d.mFramesPerBlock = fpb;
+		return d;
+	};
+
+	SECTION( "default output and input changes emit without spurious DevicesChanged and coalesce" )
+	{
+		ScanResult current;
+		current.mDevices = {
+			makeDevice( 10, "out-a", "Speakers A", 0, 2 ),
+			makeDevice( 20, "out-b", "Speakers B", 0, 2 ),
+			makeDevice( 30, "in-a", "Mic A", 1, 0 ),
+			makeDevice( 40, "in-b", "Mic B", 2, 0 ),
+		};
+		current.mDefaultOutputKey = "out-a";
+		current.mDefaultInputKey = "in-a";
+
+		int scanCount = 0;
+		auto mgr = TestAccess::create( [&]() {
+			++scanCount;
+			return current;
+		} );
+
+		REQUIRE( mgr->supportsDeviceChangeNotifications() );
+
+		int devicesChanged = 0;
+		int defaultOutChanged = 0;
+		int defaultInChanged = 0;
+		DeviceRef lastOut, lastIn;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() { ++devicesChanged; } );
+		auto c2 = mgr->getSignalDefaultOutputChanged().connect( [&]( const DeviceRef &d ) { ++defaultOutChanged; lastOut = d; } );
+		auto c3 = mgr->getSignalDefaultInputChanged().connect( [&]( const DeviceRef &d ) { ++defaultInChanged; lastIn = d; } );
+
+		auto outA = mgr->getDefaultOutput();
+		auto inA = mgr->getDefaultInput();
+		REQUIRE( outA );
+		REQUIRE( inA );
+		CHECK( outA->getKey() == "out-a" );
+		CHECK( inA->getKey() == "in-a" );
+
+		// Switch default output & input, enqueue multiple notifications -> coalesced into one flush
+		current.mDefaultOutputKey = "out-b";
+		current.mDefaultInputKey = "in-b";
+		const int scansBefore = scanCount;
+		TestAccess::enqueueSystemChange( *mgr );
+		TestAccess::enqueueSystemChange( *mgr );
+		TestAccess::enqueueSystemChange( *mgr );
+		CHECK( TestAccess::hasPendingDispatch( *mgr ) );
+
+		mgr->pollNotifications();
+		CHECK( ! TestAccess::hasPendingDispatch( *mgr ) );
+		CHECK( scanCount == scansBefore + 1 );
+		CHECK( devicesChanged == 0 );
+		CHECK( defaultOutChanged == 1 );
+		CHECK( defaultInChanged == 1 );
+		REQUIRE( lastOut );
+		REQUIRE( lastIn );
+		CHECK( lastOut->getKey() == "out-b" );
+		CHECK( lastIn->getKey() == "in-b" );
+	}
+
+	SECTION( "hot-unplug and replug preserves DeviceRef identity and snapshot validity" )
+	{
+		ScanResult current;
+		current.mDevices = {
+			makeDevice( 10, "usb-dac", "USB DAC", 0, 6, 48000, 256 ),
+			makeDevice( 20, "builtin", "Built-in", 0, 2, 44100, 512 ),
+		};
+		current.mDefaultOutputKey = "usb-dac";
+
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		int devicesChanged = 0;
+		int defaultOutChanged = 0;
+		DeviceRef lastOut;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() { ++devicesChanged; } );
+		auto c2 = mgr->getSignalDefaultOutputChanged().connect( [&]( const DeviceRef &d ) { ++defaultOutChanged; lastOut = d; } );
+
+		const auto &snapshot1 = mgr->getDevices();
+		REQUIRE( snapshot1.size() == 2 );
+		auto dac = mgr->findDeviceByKey( "usb-dac" );
+		REQUIRE( dac );
+		CHECK( mgr->isDeviceActive( dac ) );
+		CHECK( mgr->getSampleRate( dac ) == 48000 );
+
+		// Unplug USB DAC; default falls back to Built-in
+		current.mDevices = { makeDevice( 20, "builtin", "Built-in", 0, 2, 44100, 512 ) };
+		current.mDefaultOutputKey = "builtin";
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( devicesChanged == 1 );
+		CHECK( defaultOutChanged == 1 );
+		CHECK( ! mgr->isDeviceActive( dac ) );
+		CHECK( mgr->getDevices().size() == 1 );
+		// Earlier snapshot reference remains valid and unchanged
+		CHECK( snapshot1.size() == 2 );
+		// Querying metadata on disconnected device returns cached values without throwing
+		CHECK( mgr->getName( dac ) == "USB DAC" );
+		CHECK( mgr->getNumOutputChannels( dac ) == 6 );
+		CHECK( mgr->getSampleRate( dac ) == 48000 );
+		REQUIRE( lastOut );
+		CHECK( lastOut->getKey() == "builtin" );
+
+		// Replug USB DAC with a brand new AudioDeviceID and updated sample rate
+		current.mDevices = {
+			makeDevice( 99, "usb-dac", "USB DAC", 0, 6, 96000, 512 ),
+			makeDevice( 20, "builtin", "Built-in", 0, 2, 44100, 512 ),
+		};
+		current.mDefaultOutputKey = "usb-dac";
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( devicesChanged == 2 );
+		CHECK( defaultOutChanged == 2 );
+		auto dacReturned = mgr->findDeviceByKey( "usb-dac" );
+		CHECK( dacReturned == dac );
+		CHECK( mgr->isDeviceActive( dac ) );
+		CHECK( mgr->getSampleRate( dac ) == 96000 );
+		CHECK( lastOut == dac );
+	}
+
+	SECTION( "zero-device startup and arrival" )
+	{
+		ScanResult current;
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		int devicesChanged = 0;
+		int defaultOutChanged = 0;
+		DeviceRef lastOut;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() { ++devicesChanged; } );
+		auto c2 = mgr->getSignalDefaultOutputChanged().connect( [&]( const DeviceRef &d ) { ++defaultOutChanged; lastOut = d; } );
+
+		CHECK( mgr->getDevices().empty() );
+		CHECK( mgr->getDefaultOutput() == nullptr );
+		CHECK( mgr->getDefaultInput() == nullptr );
+
+		current.mDevices = { makeDevice( 10, "out-a", "Speakers A", 0, 2 ) };
+		current.mDefaultOutputKey = "out-a";
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( devicesChanged == 1 );
+		CHECK( defaultOutChanged == 1 );
+		REQUIRE( lastOut );
+		CHECK( lastOut->getKey() == "out-a" );
+
+		current.mDevices.clear();
+		current.mDefaultOutputKey.clear();
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( devicesChanged == 2 );
+		CHECK( defaultOutChanged == 2 );
+		CHECK( lastOut == nullptr );
+		CHECK( mgr->getDefaultOutput() == nullptr );
+	}
+
+	SECTION( "format change notifications coalesce and preserve emitWillChange" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "out-a", "Speakers A", 0, 2, 48000, 512 ) };
+		current.mDefaultOutputKey = "out-a";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		auto dev = mgr->getDefaultOutput();
+		REQUIRE( dev );
+
+		int willCount = 0;
+		int didCount = 0;
+		auto c1 = dev->getSignalParamsWillChange().connect( [&]() { ++willCount; } );
+		auto c2 = dev->getSignalParamsDidChange().connect( [&]() { ++didCount; } );
+
+		// User-initiated only (emitWillChange == false)
+		TestAccess::enqueueFormatChange( *mgr, dev, false );
+		mgr->pollNotifications();
+		CHECK( willCount == 0 );
+		CHECK( didCount == 1 );
+
+		// Coalesce user-initiated + system-initiated -> emitWillChange stays true, 1 pair emitted
+		TestAccess::enqueueFormatChange( *mgr, dev, false );
+		TestAccess::enqueueFormatChange( *mgr, dev, true );
+		mgr->pollNotifications();
+		CHECK( willCount == 1 );
+		CHECK( didCount == 2 );
+	}
+
+	SECTION( "self-destruction inside DevicesChanged slot skips remaining signals safely" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "out-a", "Speakers A", 0, 2 ) };
+		current.mDefaultOutputKey = "out-a";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		int devicesChanged = 0;
+		int defaultOutChanged = 0;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() {
+			++devicesChanged;
+			mgr.reset();
+		} );
+		auto c2 = mgr->getSignalDefaultOutputChanged().connect( [&]( const DeviceRef & ) {
+			++defaultOutChanged;
+		} );
+
+		current.mDevices = { makeDevice( 20, "out-b", "Speakers B", 0, 2 ) };
+		current.mDefaultOutputKey = "out-b";
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( mgr == nullptr );
+		CHECK( devicesChanged == 1 );
+		CHECK( defaultOutChanged == 0 );
+	}
+
+	SECTION( "live CoreAudio HAL enumeration and teardown" )
+	{
+		cinder::audio::cocoa::DeviceManagerCoreAudio liveMgr;
+		CHECK( liveMgr.supportsDeviceChangeNotifications() );
+		const auto &devs = liveMgr.getDevices();
+		for( const auto &dev : devs ) {
+			REQUIRE( dev );
+			CHECK( liveMgr.isDeviceActive( dev ) );
+			CHECK( ! liveMgr.getName( dev ).empty() );
+		}
+		if( auto defOut = liveMgr.getDefaultOutput() ) {
+			CHECK( liveMgr.isDeviceActive( defOut ) );
+			CHECK( liveMgr.getNumOutputChannels( defOut ) > 0 );
+		}
+		if( auto defIn = liveMgr.getDefaultInput() )
+			CHECK( liveMgr.isDeviceActive( defIn ) );
+		liveMgr.pollNotifications();
+	}
+
+	SECTION( "fast unplug/replug with changed AudioDeviceID in single flush forces DevicesChanged" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-dac", "USB DAC", 2, 6, 48000, 256 ) };
+		current.mDefaultOutputKey = "uid-dac";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		int devicesChanged = 0;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() { ++devicesChanged; } );
+
+		auto dac = mgr->getDefaultOutput();
+		REQUIRE( dac );
+		CHECK( mgr->getNumInputChannels( dac ) == 2 );
+		CHECK( mgr->getNumOutputChannels( dac ) == 6 );
+		const uint64_t inc1 = mgr->getDeviceIncarnation( dac );
+		REQUIRE( inc1 != 0 );
+		CHECK( mgr->isDeviceIncarnationCurrent( dac, inc1 ) );
+
+		// Same key, new HAL AudioDeviceID (unplug+replug before a single poll) and new sample rate
+		current.mDevices = { makeDevice( 77, "uid-dac", "USB DAC", 2, 6, 96000, 512 ) };
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( devicesChanged == 1 );
+		CHECK( ! mgr->isDeviceIncarnationCurrent( dac, inc1 ) );
+		const uint64_t inc2 = mgr->getDeviceIncarnation( dac );
+		CHECK( inc2 != inc1 );
+		CHECK( mgr->isDeviceIncarnationCurrent( dac, inc2 ) );
+		CHECK( mgr->getSampleRate( dac ) == 96000 );
+		CHECK( mgr->findDeviceByKey( "uid-dac" ) == dac );
+	}
+
+	SECTION( "transient scan failure preserves previous topology and emits no signals" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-a", "Speakers A", 0, 2 ) };
+		current.mDefaultOutputKey = "uid-a";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		int devicesChanged = 0;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() { ++devicesChanged; } );
+		auto devA = mgr->getDefaultOutput();
+		REQUIRE( devA );
+
+		current.mSucceeded = false;
+		current.mDevices.clear();
+		current.mDefaultOutputKey.clear();
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( devicesChanged == 0 );
+		CHECK( mgr->isDeviceActive( devA ) );
+		CHECK( mgr->getDevices().size() == 1 );
+	}
+
+	SECTION( "failed default-device read preserves previous default while device stays active" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-a", "Speakers A", 0, 2 ) };
+		current.mDefaultOutputKey = "uid-a";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+		auto devA = mgr->getDefaultOutput();
+		REQUIRE( devA );
+
+		current.mHasDefaultOutput = false;
+		current.mDefaultOutputKey.clear();
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( mgr->getDefaultOutput() == devA );
+	}
+
+	SECTION( "per-device per-property format classification isolates devices and multi-property updates" )
+	{
+		constexpr uint32_t kSr = 1u << 0;
+		constexpr uint32_t kFpb = 1u << 1;
+
+		ScanResult current;
+		current.mDevices = {
+			makeDevice( 10, "uid-out", "Out", 0, 2, 48000, 512 ),
+			makeDevice( 20, "uid-in", "In", 1, 0, 48000, 512 ),
+		};
+		current.mDefaultOutputKey = "uid-out";
+		current.mDefaultInputKey = "uid-in";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		auto outDev = mgr->getDefaultOutput();
+		auto inDev = mgr->getDefaultInput();
+		int outWill = 0, outDid = 0, inWill = 0, inDid = 0;
+		auto co1 = outDev->getSignalParamsWillChange().connect( [&]() { ++outWill; } );
+		auto co2 = outDev->getSignalParamsDidChange().connect( [&]() { ++outDid; } );
+		auto ci1 = inDev->getSignalParamsWillChange().connect( [&]() { ++inWill; } );
+		auto ci2 = inDev->getSignalParamsDidChange().connect( [&]() { ++inDid; } );
+
+		// User changes both SR and FPB on output; callbacks arrive separately; meanwhile input has a system SR change.
+		TestAccess::markPendingUserFormat( *mgr, outDev, kSr | kFpb );
+		TestAccess::handlePropertyFormatCallback( *mgr, inDev, kSr );
+		TestAccess::handlePropertyFormatCallback( *mgr, outDev, kSr );
+		TestAccess::handlePropertyFormatCallback( *mgr, outDev, kFpb );
+		mgr->pollNotifications();
+
+		CHECK( outWill == 0 );
+		CHECK( outDid == 1 );
+		CHECK( inWill == 1 );
+		CHECK( inDid == 1 );
+
+		// Subsequent unrequested SR change on output emits will + did.
+		TestAccess::handlePropertyFormatCallback( *mgr, outDev, kSr );
+		mgr->pollNotifications();
+		CHECK( outWill == 1 );
+		CHECK( outDid == 2 );
+	}
+
+	SECTION( "distinct UIDs keep identical USB devices separate and legacy fallback requires uniqueness" )
+	{
+		ScanResult current;
+		auto d1 = makeDevice( 10, "USB-UID-1", "G8", 0, 2 );
+		d1.mLegacyKey = "G8 - CreativeModel";
+		auto d2 = makeDevice( 20, "USB-UID-2", "G8", 0, 2 );
+		d2.mLegacyKey = "G8 - CreativeModel";
+		auto d3 = makeDevice( 30, "BUILTIN-UID", "Built-in", 0, 2 );
+		d3.mLegacyKey = "Built-in - Apple";
+		current.mDevices = { d1, d2, d3 };
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		CHECK( mgr->getDevices().size() == 3 );
+		CHECK( mgr->findDeviceByKey( "USB-UID-1" ) != nullptr );
+		CHECK( mgr->findDeviceByKey( "USB-UID-2" ) != nullptr );
+		CHECK( mgr->findDeviceByKey( "USB-UID-1" ) != mgr->findDeviceByKey( "USB-UID-2" ) );
+		// Ambiguous legacy key returns null; unique legacy key resolves.
+		CHECK( mgr->findDeviceByKey( "G8 - CreativeModel" ) == nullptr );
+		CHECK( mgr->findDeviceByKey( "Built-in - Apple" ) == mgr->findDeviceByKey( "BUILTIN-UID" ) );
+	}
+
+	SECTION( "reentrant pollNotifications inside DevicesChanged is serialized and preserves ordering" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-a", "A", 0, 2 ) };
+		current.mDefaultOutputKey = "uid-a";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		vector<string> observedDefaults;
+		bool injected = false;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() {
+			if( ! injected ) {
+				injected = true;
+				current.mDefaultOutputKey = "uid-c";
+				current.mDevices.push_back( makeDevice( 30, "uid-c", "C", 0, 2 ) );
+				TestAccess::enqueueSystemChange( *mgr );
+				mgr->pollNotifications(); // must defer while outer dispatch is active
+			}
+		} );
+		auto c2 = mgr->getSignalDefaultOutputChanged().connect( [&]( const DeviceRef &d ) {
+			if( d )
+				observedDefaults.push_back( d->getKey() );
+		} );
+
+		current.mDevices.push_back( makeDevice( 20, "uid-b", "B", 0, 2 ) );
+		current.mDefaultOutputKey = "uid-b";
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+		CHECK( TestAccess::hasPendingDispatch( *mgr ) );
+		mgr->pollNotifications();
+
+		REQUIRE( observedDefaults.size() == 2 );
+		CHECK( observedDefaults[0] == "uid-b" );
+		CHECK( observedDefaults[1] == "uid-c" );
+	}
+
+	SECTION( "Device::updateFormat single-field no-op and async setter completion keep context balanced" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-a", "A", 0, 2, 48000, 512 ) };
+		current.mDefaultOutputKey = "uid-a";
+		auto *rawMgr = TestAccess::create( [&]() { return current; } ).release();
+		auto *rawCtx = new RecoveryContext();
+		Context::setMaster( rawCtx, rawMgr );
+		struct MasterResetGuard {
+			~MasterResetGuard() { Context::setMaster( nullptr, nullptr ); }
+		} resetGuard;
+
+		auto dev = rawMgr->getDefaultOutput();
+		REQUIRE( dev );
+		// Prime both packed caches (48000, 512)
+		CHECK( dev->getSampleRate() == 48000 );
+		CHECK( dev->getFramesPerBlock() == 512 );
+
+		int willCount = 0, didCount = 0;
+		auto c1 = dev->getSignalParamsWillChange().connect( [&]() { ++willCount; } );
+		auto c2 = dev->getSignalParamsDidChange().connect( [&]() { ++didCount; } );
+
+		// Single-field request matching cached rate (framesPerBlock == 0) must be a no-op.
+		dev->updateFormat( Device::Format().sampleRate( 48000 ) );
+		CHECK( willCount == 0 );
+		CHECK( didCount == 0 );
+
+		// Requesting a different rate in scan-override mode enqueues async completion so will/did stay balanced and ctx resumes.
+		auto out = rawCtx->createOutputDeviceNode( dev );
+		rawCtx->setOutput( out );
+		rawCtx->enable();
+		REQUIRE( rawCtx->isEnabled() );
+
+		dev->updateFormat( Device::Format().sampleRate( 96000 ) );
+		CHECK( willCount == 1 );
+		CHECK( didCount == 0 );
+		CHECK( ! rawCtx->isEnabled() );
+		rawMgr->pollNotifications();
+		CHECK( willCount == 1 );
+		CHECK( didCount == 1 );
+		CHECK( rawCtx->isEnabled() );
+
+		// Throwing ParamsWillChange slot on async backend still emits ParamsDidChange and restores ctx.
+		auto throwConn = dev->getSignalParamsWillChange().connect( -10, []() { throw runtime_error( "boom" ); } );
+		CHECK_THROWS_AS( dev->updateFormat( Device::Format().sampleRate( 192000 ) ), runtime_error );
+		throwConn.disconnect();
+		CHECK( rawCtx->isEnabled() );
+	}
+
+	SECTION( "service restart invalidates incarnation even with identical AudioDeviceID and resolves pending user format" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-dac", "DAC", 0, 2, 48000, 512 ) };
+		current.mDefaultOutputKey = "uid-dac";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		auto dac = mgr->getDefaultOutput();
+		const uint64_t incBefore = mgr->getDeviceIncarnation( dac );
+		int devicesChanged = 0, didCount = 0;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() { ++devicesChanged; } );
+		auto c2 = dac->getSignalParamsDidChange().connect( [&]() { ++didCount; } );
+
+		TestAccess::markPendingUserFormat( *mgr, dac, 1u << 0 );
+		// Same key and same numerical AudioDeviceID (10) after coreaudiod restart
+		TestAccess::enqueueSystemChange( *mgr, /*serviceRestarted=*/true );
+		mgr->pollNotifications();
+
+		CHECK( devicesChanged == 1 );
+		CHECK( ! mgr->isDeviceIncarnationCurrent( dac, incBefore ) );
+		CHECK( mgr->getDeviceIncarnation( dac ) != incBefore );
+		CHECK( didCount == 1 );
+	}
+
+	SECTION( "merged user-completion and system format event still delivers DidChange when device disappears" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-dac", "DAC", 0, 2, 48000, 512 ) };
+		current.mDefaultOutputKey = "uid-dac";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		auto dac = mgr->getDefaultOutput();
+		int willCount = 0, didCount = 0;
+		auto c1 = dac->getSignalParamsWillChange().connect( [&]() { ++willCount; } );
+		auto c2 = dac->getSignalParamsDidChange().connect( [&]() { ++didCount; } );
+
+		TestAccess::enqueueFormatChange( *mgr, dac, /*emitWillChange=*/false, /*isUserCompletion=*/true );
+		TestAccess::enqueueFormatChange( *mgr, dac, /*emitWillChange=*/true, /*isUserCompletion=*/false );
+		current.mDevices.clear();
+		current.mDefaultOutputKey.clear();
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+
+		CHECK( willCount == 0 );
+		CHECK( didCount == 1 );
+	}
+
+	SECTION( "duplex format change preserves enabled context for both output-first and input-first connection orders" )
+	{
+		for( bool outputFirst : { true, false } ) {
+			ScanResult current;
+			current.mDevices = { makeDevice( 10, "uid-duplex", "Duplex", 2, 2, 48000, 512 ) };
+			current.mDefaultOutputKey = "uid-duplex";
+			current.mDefaultInputKey = "uid-duplex";
+			auto *rawMgr = TestAccess::create( [&]() { return current; } ).release();
+			auto *rawCtx = new RecoveryContext();
+			Context::setMaster( rawCtx, rawMgr );
+			struct Guard { ~Guard() { Context::setMaster( nullptr, nullptr ); } } guard;
+
+			auto dev = rawMgr->getDefaultOutput();
+			OutputDeviceNodeRef out;
+			InputDeviceNodeRef in;
+			if( outputFirst ) {
+				out = rawCtx->createOutputDeviceNode( dev );
+				in = rawCtx->createInputDeviceNode( dev );
+			}
+			else {
+				in = rawCtx->createInputDeviceNode( dev );
+				out = rawCtx->createOutputDeviceNode( dev );
+			}
+			rawCtx->setOutput( out );
+			in >> out;
+			rawCtx->enable();
+			in->enable();
+			REQUIRE( rawCtx->isEnabled() );
+			REQUIRE( in->isEnabled() );
+
+			// Trigger external (system-initiated) format change on the shared duplex device
+			TestAccess::handlePropertyFormatCallback( *rawMgr, dev, 1u << 0 );
+			rawMgr->pollNotifications();
+
+			CHECK( rawCtx->isEnabled() );
+			CHECK( in->isEnabled() );
+		}
+	}
+
+	SECTION( "multi-property user format callbacks separated by separate polls both stay user-initiated" )
+	{
+		constexpr uint32_t kSr = 1u << 0;
+		constexpr uint32_t kFpb = 1u << 1;
+
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-out", "Out", 0, 2, 48000, 512 ) };
+		current.mDefaultOutputKey = "uid-out";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+
+		auto dev = mgr->getDefaultOutput();
+		int willCount = 0, didCount = 0;
+		auto c1 = dev->getSignalParamsWillChange().connect( [&]() { ++willCount; } );
+		auto c2 = dev->getSignalParamsDidChange().connect( [&]() { ++didCount; } );
+
+		TestAccess::markPendingUserFormat( *mgr, dev, kSr | kFpb );
+		TestAccess::handlePropertyFormatCallback( *mgr, dev, kSr );
+		mgr->pollNotifications();
+		CHECK( willCount == 0 );
+		CHECK( didCount == 1 );
+
+		TestAccess::handlePropertyFormatCallback( *mgr, dev, kFpb );
+		mgr->pollNotifications();
+		CHECK( willCount == 0 );
+		CHECK( didCount == 2 );
+	}
+
+	SECTION( "service restart followed by failed scan retains forced recovery until scan succeeds" )
+	{
+		ScanResult current;
+		current.mDevices = { makeDevice( 10, "uid-dac", "DAC", 0, 2, 48000, 512 ) };
+		current.mDefaultOutputKey = "uid-dac";
+		auto mgr = TestAccess::create( [&]() { return current; } );
+		auto dac = mgr->getDefaultOutput();
+		const uint64_t incBefore = mgr->getDeviceIncarnation( dac );
+
+		int devicesChanged = 0;
+		auto c1 = mgr->getSignalDevicesChanged().connect( [&]() { ++devicesChanged; } );
+
+		current.mSucceeded = false;
+		TestAccess::enqueueSystemChange( *mgr, /*serviceRestarted=*/true );
+		mgr->pollNotifications();
+		CHECK( devicesChanged == 0 );
+		// Must not spin-repost mPendingRescan while CoreAudio is failing; waits for the next HAL notification.
+		CHECK( ! TestAccess::hasPendingDispatch( *mgr ) );
+		const uint64_t incAfterRestart = mgr->getDeviceIncarnation( dac );
+		CHECK( incAfterRestart != incBefore );
+
+		// Next scan succeeds with the exact same key and AudioDeviceID -> DevicesChanged still fires without bumping gen again.
+		current.mSucceeded = true;
+		TestAccess::enqueueSystemChange( *mgr );
+		mgr->pollNotifications();
+		CHECK( devicesChanged == 1 );
+		CHECK( mgr->getDeviceIncarnation( dac ) == incAfterRestart );
+	}
+
+	SECTION( "default-input switch during pending ParamsWillChange preserves enabled context" )
+	{
+		ScanResult current;
+		current.mDevices = {
+			makeDevice( 10, "uid-out", "Out", 0, 2, 48000, 512 ),
+			makeDevice( 20, "uid-in-a", "In A", 1, 0, 48000, 512 ),
+			makeDevice( 30, "uid-in-b", "In B", 1, 0, 48000, 512 ),
+		};
+		current.mDefaultOutputKey = "uid-out";
+		current.mDefaultInputKey = "uid-in-a";
+		auto *rawMgr = TestAccess::create( [&]() { return current; } ).release();
+		auto *rawCtx = new RecoveryContext();
+		Context::setMaster( rawCtx, rawMgr );
+		struct Guard { ~Guard() { Context::setMaster( nullptr, nullptr ); } } guard;
+
+		auto out = rawCtx->createOutputDeviceNode();
+		auto in = rawCtx->createInputDeviceNode();
+		rawCtx->setOutput( out );
+		in >> out;
+		rawCtx->enable();
+		in->enable();
+		REQUIRE( rawCtx->isEnabled() );
+		REQUIRE( in->getDevice()->getKey() == "uid-in-a" );
+
+		// Initiate async format change on input A (disables ctx) and switch default input to B before polling.
+		in->getDevice()->updateFormat( Device::Format().sampleRate( 96000 ) );
+		CHECK( ! rawCtx->isEnabled() );
+		current.mDefaultInputKey = "uid-in-b";
+		TestAccess::enqueueSystemChange( *rawMgr );
+		rawMgr->pollNotifications();
+
+		CHECK( in->getDevice()->getKey() == "uid-in-b" );
+		CHECK( rawCtx->isEnabled() );
+	}
+
+	SECTION( "duplex default-input switch during pending ParamsWillChange preserves playback in both orders" )
+	{
+		for( bool outputFirst : { true, false } ) {
+			ScanResult current;
+			current.mDevices = {
+				makeDevice( 10, "uid-duplex", "Duplex", 2, 2, 48000, 512 ),
+				makeDevice( 20, "uid-in-b", "In B", 1, 0, 48000, 512 ),
+			};
+			current.mDefaultOutputKey = "uid-duplex";
+			current.mDefaultInputKey = "uid-duplex";
+			auto *rawMgr = TestAccess::create( [&]() { return current; } ).release();
+			auto *rawCtx = new RecoveryContext();
+			Context::setMaster( rawCtx, rawMgr );
+			struct Guard { ~Guard() { Context::setMaster( nullptr, nullptr ); } } guard;
+
+			OutputDeviceNodeRef out;
+			InputDeviceNodeRef in;
+			if( outputFirst ) {
+				out = rawCtx->createOutputDeviceNode();
+				in = rawCtx->createInputDeviceNode();
+			}
+			else {
+				in = rawCtx->createInputDeviceNode();
+				out = rawCtx->createOutputDeviceNode();
+			}
+			rawCtx->setOutput( out );
+			in >> out;
+			rawCtx->enable();
+			in->enable();
+			REQUIRE( rawCtx->isEnabled() );
+
+			// Initiate async format change on the shared duplex device (both nodes handle ParamsWillChange),
+			// then switch default input to B before completion dispatch.
+			out->getDevice()->updateFormat( Device::Format().sampleRate( 96000 ) );
+			CHECK( ! rawCtx->isEnabled() );
+			current.mDefaultInputKey = "uid-in-b";
+			TestAccess::enqueueSystemChange( *rawMgr );
+			rawMgr->pollNotifications();
+
+			CHECK( in->getDevice()->getKey() == "uid-in-b" );
+			CHECK( rawCtx->isEnabled() );
+		}
+	}
+}
+
+#endif // defined( CINDER_MAC )
