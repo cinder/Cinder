@@ -66,12 +66,11 @@ class DeviceTest : public AudioTest {
 	uint64_t mOverrunCount = 0;
 	bool mLoopbackCheckActive = false;
 	double mLoopbackCheckEndTime = 0.0;
+	size_t mPendingSampleRate = 0;
 	std::string mStatusMessage;
 	std::deque<std::string> mEventLog;
-#if defined( CINDER_MSW )
 	ci::audio::DeviceRef mSysDefaultOutput;
 	ci::audio::DeviceRef mSysDefaultInput;
-#endif
 
 	ci::Anim<float> mInputDeviceNodeUnderrunFade, mInputDeviceNodeOverrunFade, mOutputDeviceNodeClipFade;
 	ci::Anim<float> mViewYOffset; // for iOS keyboard

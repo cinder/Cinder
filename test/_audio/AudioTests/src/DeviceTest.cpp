@@ -80,30 +80,24 @@ DeviceTest::DeviceTest()
 	auto ctx = audio::master();
 
 	if( auto *devMgr = audio::Context::deviceManager() ) {
-#if defined( CINDER_MSW )
-		mSysDefaultOutput = devMgr->getDefaultOutput();
-		mSysDefaultInput = devMgr->getDefaultInput();
-#endif
+		if( devMgr->supportsDeviceChangeNotifications() ) {
+			mSysDefaultOutput = devMgr->getDefaultOutput();
+			mSysDefaultInput = devMgr->getDefaultInput();
+		}
 		mDevicesChangedConn = devMgr->getSignalDevicesChanged().connect( -1, [this]() {
 			const auto &devs = audio::Device::getDevices();
-#if defined( CINDER_MSW )
 			mSysDefaultOutput = audio::Device::getDefaultOutput();
 			mSysDefaultInput = audio::Device::getDefaultInput();
-#endif
 			connectOutputDeviceParamSignals();
 			logDeviceEvent( "DevicesChanged (" + to_string( devs.size() ) + " active)" );
 		} );
 		mDefaultOutputChangedConn = devMgr->getSignalDefaultOutputChanged().connect( -1, [this]( const audio::DeviceRef &dev ) {
-#if defined( CINDER_MSW )
 			mSysDefaultOutput = dev;
-#endif
 			connectOutputDeviceParamSignals();
 			logDeviceEvent( "DefaultOutputChanged -> " + ( dev ? dev->getName() : string( "(none)" ) ) );
 		} );
 		mDefaultInputChangedConn = devMgr->getSignalDefaultInputChanged().connect( -1, [this]( const audio::DeviceRef &dev ) {
-#if defined( CINDER_MSW )
 			mSysDefaultInput = dev;
-#endif
 			logDeviceEvent( "DefaultInputChanged -> " + ( dev ? dev->getName() : string( "(none)" ) ) );
 		} );
 	}
@@ -156,6 +150,15 @@ void DeviceTest::connectOutputDeviceParamSignals()
 				auto d = mOutputDeviceNode->getDevice();
 				printDeviceDetails( d );
 				logDeviceEvent( "ParamsDidChange:  " + d->getName() + " (" + to_string( d->getSampleRate() ) + " Hz, " + to_string( d->getFramesPerBlock() ) + " fpb)" );
+				if( mPendingSampleRate > 0 ) {
+					const size_t actualSr = d->getSampleRate();
+					const size_t requestedSr = mPendingSampleRate;
+					mPendingSampleRate = 0;
+					if( actualSr == requestedSr )
+						mStatusMessage = "Output sample rate updated to " + to_string( actualSr ) + " Hz.";
+					else
+						mStatusMessage = "Sample rate " + to_string( requestedSr ) + " Hz unsupported; active rate is " + to_string( actualSr ) + " Hz.";
+				}
 			}
 		} );
 }
@@ -1040,9 +1043,8 @@ void DeviceTest::logDeviceEvent( const string &event )
 void DeviceTest::updateUI()
 {
 	auto ctx = audio::master();
-#if defined( CINDER_MSW )
-	auto *wasapiMgr = dynamic_cast<audio::msw::DeviceManagerWasapi *>( audio::Context::deviceManager() );
-#endif
+	auto *devMgr = audio::Context::deviceManager();
+	const bool supportsDeviceNotifications = ( devMgr && devMgr->supportsDeviceChangeNotifications() );
 
 	if( mOutputDeviceNode ) {
 		const char *followTag = mOutputDeviceNode->isFollowingDefaultDevice() ? "following default" : "pinned";
@@ -1050,10 +1052,8 @@ void DeviceTest::updateUI()
 			: ( mOutputDeviceNode->isPendingResume() ? "suspended - will resume" : "disabled" );
 		if( auto dev = mOutputDeviceNode->getDevice() ) {
 			const char *activeTag = "";
-#if defined( CINDER_MSW )
-			if( wasapiMgr )
-				activeTag = wasapiMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
-#endif
+			if( supportsDeviceNotifications )
+				activeTag = devMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
 			im::Text( "Output: %s (%zuch, %zu Hz, %zu fpb, %s, %s%s)",
 				dev->getName().c_str(), mOutputDeviceNode->getNumChannels(),
 				dev->getSampleRate(), dev->getFramesPerBlock(),
@@ -1073,10 +1073,8 @@ void DeviceTest::updateUI()
 			: ( mInputDeviceNode->isPendingResume() ? "suspended - will resume" : "disabled" );
 		if( auto dev = mInputDeviceNode->getDevice() ) {
 			const char *activeTag = "";
-#if defined( CINDER_MSW )
-			if( wasapiMgr )
-				activeTag = wasapiMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
-#endif
+			if( supportsDeviceNotifications )
+				activeTag = devMgr->isDeviceActive( dev ) ? ", active" : ", DISCONNECTED";
 			im::Text( "Input:  %s (%zuch, %zu Hz, %s, %s%s, xruns: %llu/%llu)",
 				dev->getName().c_str(), mInputDeviceNode->getNumChannels(),
 				dev->getSampleRate(),
@@ -1091,10 +1089,10 @@ void DeviceTest::updateUI()
 		im::Text( "Input:  (none)" );
 	}
 
-#if defined( CINDER_MSW )
-	im::Text( "Sys Default Out: %s", mSysDefaultOutput ? mSysDefaultOutput->getName().c_str() : "(none)" );
-	im::Text( "Sys Default In:  %s", mSysDefaultInput ? mSysDefaultInput->getName().c_str() : "(none)" );
-#endif
+	if( supportsDeviceNotifications ) {
+		im::Text( "Sys Default Out: %s", mSysDefaultOutput ? mSysDefaultOutput->getName().c_str() : "(none)" );
+		im::Text( "Sys Default In:  %s", mSysDefaultInput ? mSysDefaultInput->getName().c_str() : "(none)" );
+	}
 
 	if( ! mStatusMessage.empty() ) {
 		im::TextWrapped( "Status: %s", mStatusMessage.c_str() );
@@ -1189,24 +1187,39 @@ void DeviceTest::updateUI()
 				if( im::SmallButton( btnLabel.c_str() ) ) {
 					const size_t prevSr = outDev->getSampleRate();
 					const bool wasEnabled = ctx->isEnabled();
+					const bool isAsync = ( devMgr && devMgr->isFormatUpdatedAsync() );
+					if( isAsync && targetSr == prevSr ) {
+						mPendingSampleRate = 0;
+						mStatusMessage = "Output sample rate is already " + to_string( targetSr ) + " Hz.";
+						continue;
+					}
 					try {
-						outDev->updateFormat( audio::Device::Format().sampleRate( targetSr ) );
-						if( wasEnabled && ! ctx->isEnabled() ) {
-							outDev->updateFormat( audio::Device::Format().sampleRate( prevSr ) );
-							mStatusMessage = "Sample rate " + to_string( targetSr ) + " Hz unsupported; reverted to " + to_string( prevSr ) + " Hz.";
+						if( isAsync ) {
+							mPendingSampleRate = targetSr;
+							mStatusMessage = "Requested sample rate " + to_string( targetSr ) + " Hz (awaiting async update)...";
 						}
-						else {
-							mStatusMessage = "Output sample rate updated to " + to_string( outDev->getSampleRate() ) + " Hz (ctx: " + to_string( ctx->getSampleRate() ) + " Hz).";
+						outDev->updateFormat( audio::Device::Format().sampleRate( targetSr ) );
+						if( ! isAsync ) {
+							if( wasEnabled && ! ctx->isEnabled() ) {
+								outDev->updateFormat( audio::Device::Format().sampleRate( prevSr ) );
+								mStatusMessage = "Sample rate " + to_string( targetSr ) + " Hz unsupported; reverted to " + to_string( prevSr ) + " Hz.";
+							}
+							else {
+								mStatusMessage = "Output sample rate updated to " + to_string( outDev->getSampleRate() ) + " Hz (ctx: " + to_string( ctx->getSampleRate() ) + " Hz).";
+							}
 						}
 					}
 					catch( const std::exception &exc ) {
+						mPendingSampleRate = 0;
 						CI_LOG_E( "Sample rate change failed: " << exc.what() );
-						try {
-							outDev->updateFormat( audio::Device::Format().sampleRate( prevSr ) );
+						if( ! isAsync ) {
+							try {
+								outDev->updateFormat( audio::Device::Format().sampleRate( prevSr ) );
+							}
+							catch( ... ) {
+							}
 						}
-						catch( ... ) {
-						}
-						mStatusMessage = string( "Sample rate change failed (reverted): " ) + exc.what();
+						mStatusMessage = string( "Sample rate change failed: " ) + exc.what();
 					}
 				}
 			}
@@ -1240,10 +1253,8 @@ void DeviceTest::updateUI()
 	vector<string> inputNames;
 	for( int i = 0; i < (int)inputDevices.size(); i++ ) {
 		string label = inputDevices[i]->getName();
-#if defined( CINDER_MSW )
 		if( mSysDefaultInput && mSysDefaultInput->getKey() == inputDevices[i]->getKey() )
 			label += " [default]";
-#endif
 		inputNames.push_back( label );
 		if( mInputDeviceNode && mInputDeviceNode->getDevice() && mInputDeviceNode->getDevice()->getKey() == inputDevices[i]->getKey() ) {
 			currentInputIndex = i;
@@ -1268,10 +1279,8 @@ void DeviceTest::updateUI()
 	vector<string> outputNames;
 	for( int i = 0; i < (int)outputDevices.size(); i++ ) {
 		string label = outputDevices[i]->getName();
-#if defined( CINDER_MSW )
 		if( mSysDefaultOutput && mSysDefaultOutput->getKey() == outputDevices[i]->getKey() )
 			label += " [default]";
-#endif
 		outputNames.push_back( label );
 		if( mOutputDeviceNode && mOutputDeviceNode->getDevice() && mOutputDeviceNode->getDevice()->getKey() == outputDevices[i]->getKey() ) {
 			currentOutputIndex = i;
