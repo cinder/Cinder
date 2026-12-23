@@ -161,7 +161,7 @@ void InputDeviceNode::setFollowsDefaultDevice( bool follow )
 	DeviceRef target = ( defaultIn && mgr->isDeviceActive( defaultIn ) ) ? defaultIn : DeviceRef();
 
 	// Keep idle inputs closed: rebind without opening hardware or pausing output.
-	if( ! isInitialized() && ! isEnabled() && ! isPendingResume() ) {
+	if( ! isInitialized() && ! isEnabled() && ! isPendingResume() && ! mHandledParamsWillChange ) {
 		if( target != getDevice() )
 			bindToDevice( target );
 		return;
@@ -218,7 +218,7 @@ void InputDeviceNode::handleDefaultInputChanged( const DeviceRef &newDefault )
 	auto mgr = Context::getDeviceManagerShared();
 	DeviceRef target = ( newDefault && ( ! mgr || mgr->isDeviceActive( newDefault ) ) ) ? newDefault : DeviceRef();
 
-	if( ! isInitialized() && ! isEnabled() && ! isPendingResume() ) {
+	if( ! isInitialized() && ! isEnabled() && ! isPendingResume() && ! mHandledParamsWillChange ) {
 		if( target != getDevice() )
 			bindToDevice( target );
 		return;
@@ -237,7 +237,7 @@ void InputDeviceNode::handleDevicesChanged()
 		return;
 
 	DeviceRef curDev = getDevice();
-	const bool isIdle = ( ! isInitialized() && ! isEnabled() && ! isPendingResume() );
+	const bool isIdle = ( ! isInitialized() && ! isEnabled() && ! isPendingResume() && ! mHandledParamsWillChange );
 
 	if( mFollowsDefaultDevice.load() ) {
 		DeviceRef defaultIn = mgr->getDefaultInput();
@@ -278,14 +278,20 @@ void InputDeviceNode::rebuildForDevice( const DeviceRef &targetDevice )
 	// Stop the audio graph completely so the input and any downstream channel configs rebuild cleanly with no audio thread running.
 	lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
 	auto outDev = dynamic_pointer_cast<OutputDeviceNode>( ctx->getOutputSnapshot() );
+	const bool outWasHandlingParams = ( outDev && outDev->mHandledParamsWillChange );
+	const bool outWasEnabledBeforeParams = ( outDev && outDev->mWasEnabledBeforeParamsChange );
 	const bool outWasPendingResume = ( outDev && outDev->isPendingResume() );
-	const bool ctxWasEnabled = ctx->isEnabled();
+	const bool ctxWasEnabled = ctx->isEnabled() || ( mHandledParamsWillChange && mWasCtxEnabledBeforeParamsChange );
 	const bool inputWasEnabled = isEnabled() || mResumeWhenDeviceAvailable.load() || mWasInputEnabledBeforeParamsChange;
 	mHandledParamsWillChange = false;
 	mWasCtxEnabledBeforeParamsChange = false;
 	mWasInputEnabledBeforeParamsChange = false;
 
 	ctx->disable();
+	if( outWasHandlingParams && outDev ) {
+		outDev->mHandledParamsWillChange = true;
+		outDev->mWasEnabledBeforeParamsChange = outDev->mWasEnabledBeforeParamsChange || outWasEnabledBeforeParams;
+	}
 	if( outWasPendingResume && ! ctxWasEnabled )
 		outDev->markPendingResume();
 	if( isEnabled() )
@@ -297,6 +303,19 @@ void InputDeviceNode::rebuildForDevice( const DeviceRef &targetDevice )
 
 	auto mgr = Context::getDeviceManagerShared();
 	const bool targetActive = ( targetDevice && ( ! mgr || mgr->isDeviceActive( targetDevice ) ) );
+
+	auto restoreContextEnabled = [&]() {
+		if( ! ctxWasEnabled )
+			return;
+		if( auto curOut = dynamic_pointer_cast<OutputDeviceNode>( ctx->getOutputSnapshot() ) ) {
+			if( curOut->mHandledParamsWillChange && curOut->mParamsChangeOutputGen == ctx->mOutputGeneration.load() ) {
+				curOut->mWasEnabledBeforeParamsChange = curOut->mWasEnabledBeforeParamsChange || ctxWasEnabled;
+				return;
+			}
+		}
+		if( ! ctx->isEnabled() )
+			ctx->enable();
+	};
 
 	try {
 		ctx->initializeAllNodes();
@@ -313,8 +332,7 @@ void InputDeviceNode::rebuildForDevice( const DeviceRef &targetDevice )
 			mResumeWhenDeviceAvailable.store( inputWasEnabled );
 		}
 
-		if( ctxWasEnabled )
-			ctx->enable();
+		restoreContextEnabled();
 	}
 	catch( const exception &exc ) {
 		CI_LOG_E( "Failed to rebuild input device '" << ( targetDevice ? targetDevice->getName() : string( "none" ) ) << "': " << exc.what() );
@@ -322,8 +340,7 @@ void InputDeviceNode::rebuildForDevice( const DeviceRef &targetDevice )
 			disable();
 		uninitializeImpl();
 		mResumeWhenDeviceAvailable.store( inputWasEnabled );
-		if( ctxWasEnabled )
-			ctx->enable();
+		restoreContextEnabled();
 	}
 }
 
@@ -338,12 +355,21 @@ void InputDeviceNode::deviceParamsWillChange()
 
 	lock_guard<recursive_mutex> lock( ctx->mEnableMutex );
 	auto outDev = dynamic_pointer_cast<OutputDeviceNode>( ctx->getOutputSnapshot() );
+	const bool outWasHandlingParams = ( outDev && outDev->mHandledParamsWillChange );
+	const bool outWasEnabledBeforeParams = ( outDev && outDev->mWasEnabledBeforeParamsChange );
 	const bool outWasPendingResume = ( outDev && outDev->isPendingResume() );
-	mWasCtxEnabledBeforeParamsChange = ctx->isEnabled();
-	const bool inputWasEnabled = isEnabled() || mResumeWhenDeviceAvailable.load();
+	mWasCtxEnabledBeforeParamsChange = ctx->isEnabled() || ( mHandledParamsWillChange && mWasCtxEnabledBeforeParamsChange );
+	const bool inputWasEnabled = isEnabled() || mResumeWhenDeviceAvailable.load()
+		|| ( mHandledParamsWillChange && mWasInputEnabledBeforeParamsChange );
 	mHandledParamsWillChange = true;
 
 	ctx->disable();
+	// On a duplex device where OutputDeviceNode already handled ParamsWillChange first, ctx->disable() calls
+	// outDev->onDisableRequested() which would clear outDev's saved enabled flag; restore it.
+	if( outWasHandlingParams && outDev ) {
+		outDev->mHandledParamsWillChange = true;
+		outDev->mWasEnabledBeforeParamsChange = outDev->mWasEnabledBeforeParamsChange || outWasEnabledBeforeParams;
+	}
 	if( outWasPendingResume && ! mWasCtxEnabledBeforeParamsChange )
 		outDev->markPendingResume();
 	if( isEnabled() )
@@ -376,8 +402,19 @@ void InputDeviceNode::deviceParamsDidChange()
 	}
 	mResumeWhenDeviceAvailable.store( inputWasEnabled );
 	rebuildForDevice( getDevice() );
-	if( ctxWasEnabled && ! ctx->isEnabled() )
-		ctx->enable();
+	if( ctxWasEnabled ) {
+		bool deferredToOutput = false;
+		if( auto outDev = dynamic_pointer_cast<OutputDeviceNode>( ctx->getOutputSnapshot() ) ) {
+			// If OutputDeviceNode has not processed ParamsDidChange yet on a duplex device, defer ctx->enable() to it
+			// so OutputDeviceNode::deviceParamsDidChange() does not run initializeAllNodes() on a running audio graph.
+			if( outDev->mHandledParamsWillChange && outDev->mParamsChangeOutputGen == ctx->mOutputGeneration.load() ) {
+				outDev->mWasEnabledBeforeParamsChange = outDev->mWasEnabledBeforeParamsChange || ctxWasEnabled;
+				deferredToOutput = true;
+			}
+		}
+		if( ! deferredToOutput && ! ctx->isEnabled() )
+			ctx->enable();
+	}
 }
 
 uint64_t InputDeviceNode::getLastUnderrun() const
