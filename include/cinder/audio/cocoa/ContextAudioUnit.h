@@ -29,11 +29,13 @@
 #include "cinder/audio/cocoa/CinderCoreAudio.h"
 
 #include <AudioUnit/AudioUnit.h>
+#include <atomic>
 
 namespace cinder { namespace audio { namespace cocoa {
 
 class DeviceAudioUnit;
 class ContextAudioUnit;
+class InputDeviceNodeAudioUnit;
 
 class NodeAudioUnit {
   public:
@@ -48,6 +50,8 @@ class NodeAudioUnit {
 
 	::AudioUnit			mAudioUnit;
 	bool				mOwnsAudioUnit;
+	std::atomic<bool>	mAudioUnitInitialized{ false };
+	std::atomic<uint64_t> mBoundDeviceIncarnation{ 0 };
 	Buffer*				mProcessBuffer;
 
 	struct RenderData {
@@ -71,11 +75,13 @@ class OutputDeviceNodeAudioUnit : public OutputDeviceNode, public NodeAudioUnit 
 	void initialize()	override;
 	void uninitialize()	override;
 	bool supportsProcessInPlace() const	override	{ return false; }
+	bool isDeviceClientHealthy() const	override;
 
   private:
 	static OSStatus renderCallback( void *data, ::AudioUnitRenderActionFlags *flags, const ::AudioTimeStamp *timeStamp, UInt32 busNumber, UInt32 numFrames, ::AudioBufferList *bufferList );
 
 	bool								mSynchronousIO;
+	std::weak_ptr<InputDeviceNodeAudioUnit> mSyncInputNode;
 
 	friend class InputDeviceNodeAudioUnit;
 };
@@ -92,14 +98,17 @@ class InputDeviceNodeAudioUnit : public InputDeviceNode, public NodeAudioUnit {
 	void initialize()				override;
 	void uninitialize()				override;
 	void process( Buffer *buffer )	override;
+	bool isDeviceClientHealthy() const override;
 
   private:
 	static OSStatus inputCallback( void *data, ::AudioUnitRenderActionFlags *flags, const ::AudioTimeStamp *timeStamp, UInt32 bus, UInt32 numFrames, ::AudioBufferList *bufferList );
 
-	dsp::RingBuffer						mRingBuffer;
+	std::vector<dsp::RingBuffer>		mRingBuffers;
 	std::unique_ptr<dsp::Converter>		mConverter;
 	BufferDynamic						mReadBuffer, mConvertedReadBuffer;
 	AudioBufferListPtr					mBufferList;
+	size_t								mInputBufferCapacity = 0;
+	std::weak_ptr<OutputDeviceNodeAudioUnit> mSyncOutputNode;
 	bool								mSynchronousIO;
 };
 
