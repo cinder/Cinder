@@ -367,7 +367,8 @@ void OutputDeviceNode::deviceParamsWillChange()
 	if( ! ctx->isActiveOutput( this ) )
 		return;
 
-	const bool wasEnabled = ctx->isEnabled() || isEnabled() || mResumeWhenDeviceAvailable.load();
+	const bool wasEnabled = ctx->isEnabled() || isEnabled() || mResumeWhenDeviceAvailable.load()
+		|| ( mHandledParamsWillChange && mWasEnabledBeforeParamsChange );
 	mHandledParamsWillChange = true;
 	mParamsChangeOutputGen = ctx->mOutputGeneration.load();
 

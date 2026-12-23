@@ -178,7 +178,9 @@ void Device::updateFormat( const Format &format )
 	size_t framesPerBlock = format.getFramesPerBlock();
 	size_t curSampleRate = static_cast<size_t>( mSampleRatePacked.load( std::memory_order_acquire ) & 0xFFFFFFFFull );
 	size_t curFramesPerBlock = static_cast<size_t>( mFramesPerBlockPacked.load( std::memory_order_acquire ) & 0xFFFFFFFFull );
-	if( curSampleRate == sampleRate && curFramesPerBlock == framesPerBlock )
+	const bool sampleRateUnchanged = ( ! sampleRate || curSampleRate == sampleRate );
+	const bool framesPerBlockUnchanged = ( ! framesPerBlock || curFramesPerBlock == framesPerBlock );
+	if( sampleRateUnchanged && framesPerBlockUnchanged )
 		return;
 
 	try {
@@ -186,12 +188,11 @@ void Device::updateFormat( const Format &format )
 	}
 	catch( ... ) {
 		// Restore any high-priority listeners (e.g. OutputDeviceNode) that already uninitialized before a later slot threw.
-		if( auto mgr = Context::deviceManager(); mgr && ! mgr->isFormatUpdatedAsync() ) {
-			try {
-				mSignalParamsDidChange.emit();
-			}
-			catch( ... ) {
-			}
+		// Because no setter ran yet, async backends also will not emit a completion callback on their own.
+		try {
+			mSignalParamsDidChange.emit();
+		}
+		catch( ... ) {
 		}
 		throw;
 	}
@@ -202,22 +203,33 @@ void Device::updateFormat( const Format &format )
 		return;
 
 	DeviceManager *prevMgr = deviceMgr;
-	if( sampleRate && sampleRate != curSampleRate ) {
-		deviceMgr->setSampleRate( shared_from_this(), sampleRate );
-		// invalidate after manager update so concurrent readers cannot re-cache the old value
-		invalidatePackedCache( mSampleRatePacked );
+	try {
+		if( sampleRate && sampleRate != curSampleRate ) {
+			deviceMgr->setSampleRate( shared_from_this(), sampleRate );
+			// invalidate after manager update so concurrent readers cannot re-cache the old value
+			invalidatePackedCache( mSampleRatePacked );
+		}
+		// Re-fetch in case setSampleRate() synchronously emitted a signal whose slot replaced the manager.
+		deviceMgr = Context::deviceManager();
+		if( ! deviceMgr )
+			return;
+		const bool managerReplaced = ( deviceMgr != prevMgr );
+		if( managerReplaced )
+			invalidatePackedCache( mFramesPerBlockPacked );
+		if( framesPerBlock && ( managerReplaced || framesPerBlock != curFramesPerBlock ) ) {
+			deviceMgr->setFramesPerBlock( shared_from_this(), framesPerBlock );
+			// invalidate after manager update so concurrent readers cannot re-cache the old value
+			invalidatePackedCache( mFramesPerBlockPacked );
+		}
 	}
-	// Re-fetch in case setSampleRate() synchronously emitted a signal whose slot replaced the manager.
-	deviceMgr = Context::deviceManager();
-	if( ! deviceMgr )
-		return;
-	const bool managerReplaced = ( deviceMgr != prevMgr );
-	if( managerReplaced )
-		invalidatePackedCache( mFramesPerBlockPacked );
-	if( framesPerBlock && ( managerReplaced || framesPerBlock != curFramesPerBlock ) ) {
-		deviceMgr->setFramesPerBlock( shared_from_this(), framesPerBlock );
-		// invalidate after manager update so concurrent readers cannot re-cache the old value
-		invalidatePackedCache( mFramesPerBlockPacked );
+	catch( ... ) {
+		// Ensure listeners disabled by mSignalParamsWillChange are restored when a setter throws (including async backends).
+		try {
+			mSignalParamsDidChange.emit();
+		}
+		catch( ... ) {
+		}
+		throw;
 	}
 
 	deviceMgr = Context::deviceManager();
