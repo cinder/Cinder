@@ -301,8 +301,11 @@ if( CINDER_IMGUI_ENABLED )
 			${CINDER_IMGUI_DIR}/misc/freetype/imgui_freetype.cpp
 			${CINDER_IMGUI_DIR}/misc/cpp/imgui_stdlib.cpp
 		)
-		if( EXISTS ${CINDER_IMGUI_DIR}/imgui_tables.cpp )
+		if( EXISTS "${CINDER_IMGUI_DIR}/imgui_tables.cpp" )
 			list( APPEND SRC_SET_IMGUI ${CINDER_IMGUI_DIR}/imgui_tables.cpp )
+		endif()
+		if( CINDER_MSW )
+			list( APPEND SRC_SET_IMGUI ${CINDER_IMGUI_DIR}/backends/imgui_impl_dx12.cpp )
 		endif()
 	else()
 		list( APPEND SRC_SET_IMGUI

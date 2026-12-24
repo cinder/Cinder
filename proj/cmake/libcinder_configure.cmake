@@ -31,17 +31,33 @@ list( APPEND CINDER_INCLUDE_USER_PRIVATE
 	${CINDER_SRC_DIR}/r8brain
 )
 
-# *_PRIVATE includes for imgui taking into account a potential custom path
-if( CINDER_IMGUI_DIR )
-	list( APPEND CINDER_INCLUDE_USER_PRIVATE 
-		${CINDER_IMGUI_DIR}
-		${CINDER_IMGUI_DIR}/backends
-		${CINDER_IMGUI_DIR}/misc/freetype
-		${CINDER_IMGUI_DIR}/misc/cpp
-	)
-	list( APPEND CINDER_DEFINES "CINDER_IMGUI_EXTERNAL" )
+if( CINDER_DISABLE_IMGUI )
+	set( CINDER_IMGUI_ENABLED FALSE )
 else()
-	list( APPEND CINDER_INCLUDE_USER_PRIVATE ${CINDER_INC_DIR}/imgui )
+	set( CINDER_IMGUI_ENABLED TRUE )
+endif()
+
+# Expose external ImGui root and backends on INTERFACE (CinderImGui.h includes "imgui.h"
+# under CINDER_IMGUI_EXTERNAL, and D3D12 apps include "imgui_impl_dx12.h"), while keeping
+# bundled include/imgui and internal misc directories PRIVATE.
+if( CINDER_IMGUI_ENABLED )
+	if( CINDER_IMGUI_DIR )
+		# Note: relative paths resolve against Cinder's root source directory.
+		get_filename_component( CINDER_IMGUI_DIR "${CINDER_IMGUI_DIR}" ABSOLUTE )
+		list( APPEND CINDER_INCLUDE_USER_PRIVATE
+			${CINDER_IMGUI_DIR}
+			${CINDER_IMGUI_DIR}/backends
+			${CINDER_IMGUI_DIR}/misc/freetype
+			${CINDER_IMGUI_DIR}/misc/cpp
+		)
+		list( APPEND CINDER_INCLUDE_USER_INTERFACE
+			${CINDER_IMGUI_DIR}
+			${CINDER_IMGUI_DIR}/backends
+		)
+		list( APPEND CINDER_DEFINES "CINDER_IMGUI_EXTERNAL" )
+	else()
+		list( APPEND CINDER_INCLUDE_USER_PRIVATE ${CINDER_INC_DIR}/imgui )
+	endif()
 endif()
 
 if( CINDER_HEADLESS_GL_EGL )
@@ -77,10 +93,4 @@ else()
 		${CINDER_INC_DIR}/freetype
 	)
 	list( APPEND CINDER_DEFINES "-DFT2_BUILD_LIBRARY;-DFT_DEBUG_LEVEL_TRACE" )
-endif()
-
-if( CINDER_DISABLE_IMGUI )
-	set( CINDER_IMGUI_ENABLED FALSE )
-else()
-	set( CINDER_IMGUI_ENABLED TRUE )
 endif()
