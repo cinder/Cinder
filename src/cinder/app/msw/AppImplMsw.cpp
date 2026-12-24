@@ -899,13 +899,14 @@ void WindowImplMsw::redraw()
 	::RedrawWindow( mWnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW );
 }
 
-void WindowImplMsw::privateClose()
+void WindowImplMsw::privateClose( bool clearApp )
 {
 	// Detach WndProc user data first so synchronous teardown messages during DestroyWindow() cannot re-enter a dying renderer or app.
 	if( mWnd )
 		::SetWindowLongPtr( mWnd, GWLP_USERDATA, 0 );
 
-	mRenderer->kill();
+	if( mRenderer && mWnd && mDC )
+		mRenderer->kill();
 
 	if( mDC ) {
 		::ReleaseDC( mWnd, mDC );
@@ -917,10 +918,14 @@ void WindowImplMsw::privateClose()
 		mWnd = 0;
 	}
 
+	// Keep mWindowRef->mApp intact during synchronous runtime closeWindow() so active Window::emit* calls
+	// (e.g. a signal handler closing its window without calling setHandled()) do not dereference a null app pointer.
+	// ~AppImplMswBasic() passes clearApp=true once the app itself is destroyed.
 	if( mWindowRef ) {
 		mWindowRef->setInvalid();
 		mWindowRef->setImpl( nullptr );
-		mWindowRef->setApp( nullptr );
+		if( clearApp )
+			mWindowRef->setApp( nullptr );
 	}
 }
 

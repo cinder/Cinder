@@ -146,7 +146,7 @@ class WindowImplMsw {
 	HWND			getHwnd() const { return mWnd; }
 	HDC				getDc() const { return mDC; }
 
-	void			privateClose();
+	void			privateClose( bool clearApp = false );
   protected:
 	//! Sets 'mWindowStyle' and 'mWindowExStyle' based on 'mFullScreen' and 'mBorderless'
 	void			setWindowStyleValues();
@@ -160,8 +160,8 @@ class WindowImplMsw {
 
 	AppImplMsw				*mAppImpl;
 	WindowRef				mWindowRef;
-  	HWND					mWnd;
-	HDC						mDC;
+  	HWND					mWnd = 0;
+	HDC						mDC = 0;
 	DWORD					mWindowStyle, mWindowExStyle;
 	ivec2					mWindowOffset;
 	bool					mHidden;
