@@ -403,11 +403,16 @@ void accumulateUvDirections( size_t numIndices, const uint32_t *indices, size_t 
 	if( vDirections )
 		vDirections->assign( numVertices, vec3( 0 ) );
 
+	if( numIndices < 3 || ! indices || ! positions || ! texCoords )
+		return;
+
 	size_t numTriangles = numIndices / 3;
 	for( size_t i = 0; i < numTriangles; ++i ) {
 		uint32_t index0 = indices[i * 3];
 		uint32_t index1 = indices[i * 3 + 1];
 		uint32_t index2 = indices[i * 3 + 2];
+		if( index0 >= numVertices || index1 >= numVertices || index2 >= numVertices )
+			continue;
 
 		const vec3 &v0 = positions[index0];
 		const vec3 &v1 = positions[index1];
@@ -466,15 +471,24 @@ bool safeNormalize( const vec3 &v, vec3 *out )
 	return true;
 }
 
+//! Minimum squared orthogonal projection length for unit vectors (~sin^2(1e-5)), rejecting float32 parallel cancellation residuals.
+constexpr float kMinOrthogonalLen2 = 1e-10f;
+
 //! Projects accumulated +u directions orthogonal to each normal and normalizes them (zero on degenerate vertices).
 void orthonormalizeTangents( size_t numVertices, const vec3 *normals, vector<vec3> *tangents )
 {
 	for( size_t i = 0; i < numVertices; ++i ) {
 		vec3 n, u, t;
-		if( safeNormalize( normals[i], &n ) && safeNormalize( (*tangents)[i], &u ) && safeNormalize( u - n * dot( n, u ), &t ) )
-			(*tangents)[i] = t;
-		else
+		if( safeNormalize( normals[i], &n ) && safeNormalize( (*tangents)[i], &u ) ) {
+			const vec3 proj = u - n * dot( n, u );
+			if( length2( proj ) > kMinOrthogonalLen2 && safeNormalize( proj, &t ) )
+				(*tangents)[i] = t;
+			else
+				(*tangents)[i] = vec3( 0 );
+		}
+		else {
 			(*tangents)[i] = vec3( 0 );
+		}
 	}
 }
 
@@ -499,9 +513,18 @@ void resolveBitangents( size_t numVertices, const vec3 *normals, const vec3 *tan
 		vec3 n, t, b, v;
 		const bool haveN = safeNormalize( normals[i], &n );
 		const bool haveV = safeNormalize( vDirections[i], &v );
-		if( ! ( haveN && safeNormalize( tangents[i], &t ) && safeNormalize( cross( n, t ), &b ) ) ) {
+		bool haveB = false;
+		if( haveN && safeNormalize( tangents[i], &t ) ) {
+			const vec3 c = cross( n, t );
+			haveB = ( length2( c ) > kMinOrthogonalLen2 ) && safeNormalize( c, &b );
+		}
+		if( ! haveB ) {
 			// Fall back to projected +v (e.g. mirrored seam where +u canceled), then any unit vector orthogonal to normal.
-			if( ! ( haveN && haveV && safeNormalize( v - n * dot( n, v ), &b ) ) )
+			if( haveN && haveV ) {
+				const vec3 vProj = v - n * dot( n, v );
+				haveB = ( length2( vProj ) > kMinOrthogonalLen2 ) && safeNormalize( vProj, &b );
+			}
+			if( ! haveB )
 				b = unitOrthogonal( normals[i] );
 		}
 		if( haveV && dot( b, v ) < 0.0f )

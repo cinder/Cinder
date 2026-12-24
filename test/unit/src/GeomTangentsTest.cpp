@@ -233,10 +233,60 @@ TEST_CASE( "geom::Tangents", "[geom]" )
 		REQUIRE( length( B[0] - vec3( 0, 1, 0 ) ) < 1e-4f );
 		REQUIRE( length( B[2] - vec3( 0, 1, 0 ) ) < 1e-4f );
 	}
+
+	SECTION( "Parallel normal and UV directions reject float32 cancellation residuals" )
+	{
+		// Normal parallel to +u along (1, 1, 0): float32 dot(n, u) ~= 0.99999994 leaves a ~5.96e-8 residual parallel to n.
+		const vector<uint32_t> indices = { 0, 1, 2 };
+		const vector<vec3> pos = { { 0, 0, 0 }, { 1, 1, 0 }, { 0, 0, 1 } };
+		const vector<vec3> nrm( 3, vec3( 1, 1, 0 ) );
+		const vector<vec2> uv  = { { 0, 0 }, { 1, 0 }, { 0, 1 } };
+
+		vector<vec3> T, B;
+		geom::calculateTangents( indices.size(), indices.data(), pos.size(), pos.data(), nrm.data(), uv.data(), &T, &B );
+		for( size_t i = 0; i < 3; ++i ) {
+			REQUIRE( length( T[i] ) == 0.0f );
+		}
+		requireOrthonormalBitangents( nrm, T, B );
+
+		// Normal parallel to +v along (1, 1, 0) with zero tangent must also fall back orthogonally to n.
+		const vector<vec2> uvSwapped = { { 0, 0 }, { 0, 1 }, { 1, 0 } };
+		const vector<vec3> zeroT( 3, vec3( 0 ) );
+		geom::calculateBitangents( indices.size(), indices.data(), pos.size(), pos.data(), nrm.data(), zeroT.data(), uvSwapped.data(), &B );
+		requireOrthonormalBitangents( nrm, zeroT, B );
+
+		// Out-of-range triangle indices are skipped safely.
+		const vector<uint32_t> badIndices = { 0, 1, 99 };
+		geom::calculateTangents( badIndices.size(), badIndices.data(), pos.size(), pos.data(), nrm.data(), uv.data(), &T, &B );
+		REQUIRE( T.size() == 3 );
+		REQUIRE( B.size() == 3 );
+		requireOrthonormalBitangents( nrm, T, B );
+	}
 }
 
 TEST_CASE( "TriMesh::recalculateTangents and recalculateBitangents", "[geom]" )
 {
+	SECTION( "Computes tangents and bitangents when tangents are initially absent" )
+	{
+		const TriMesh::Format noTangentsFmt = TriMesh::Format().positions( 3 ).normals().texCoords( 2 );
+		for( bool useCube : { false, true } ) {
+			TriMesh fromModifier = useCube
+				? TriMesh( geom::Cube() >> geom::Tangents() )
+				: TriMesh( geom::Sphere().subdivisions( 16 ) >> geom::Tangents() );
+
+			TriMesh mesh = useCube ? TriMesh( geom::Cube(), noTangentsFmt ) : TriMesh( geom::Sphere().subdivisions( 16 ), noTangentsFmt );
+			REQUIRE( ! mesh.hasTangents() );
+			REQUIRE( ! mesh.hasBitangents() );
+			REQUIRE( mesh.recalculateBitangents() );
+			REQUIRE( mesh.hasTangents() );
+			REQUIRE( mesh.hasBitangents() );
+			requireUvAlignment( mesh );
+			for( size_t i = 0; i < mesh.getNumVertices(); ++i ) {
+				REQUIRE( length( mesh.getTangents()[i] - fromModifier.getTangents()[i] ) < 1e-5f );
+				REQUIRE( length( mesh.getBitangents()[i] - fromModifier.getBitangents()[i] ) < 1e-5f );
+			}
+		}
+	}
 	SECTION( "Matches geom::Tangents on both right-handed and left-handed meshes" )
 	{
 		for( bool useCube : { false, true } ) {
