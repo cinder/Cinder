@@ -520,7 +520,7 @@ void CameraStereo::calcProjection() const
 	CameraPersp::calcProjection();
 	
 	// each eye shears the frustum horizontally so that the two views converge at the convergence distance
-	const float shift = mEyeSeparation * ( mNearClip / mConvergence );
+	const float shift = ( mConvergence != 0.0f ) ? ( mEyeSeparation * ( mNearClip / mConvergence ) ) : 0.0f;
 
 	mProjectionMatrixLeft = mProjectionMatrix;
 	mProjectionMatrixLeft[2][0] = ( mFrustumRight + mFrustumLeft + shift ) / ( mFrustumRight - mFrustumLeft );
@@ -540,7 +540,7 @@ void CameraStereo::getShiftedClipCoordinates( float clipDist, float ratio, vec3*
 	const vec3 viewDirection = normalize( mViewDirection );
 	const vec3 shiftedEyePoint = getEyePointShifted();
 
-	const float shift = 0.5f * mEyeSeparation * ( mNearClip / mConvergence ) * ( mIsStereo ? ( mIsLeft ? 1.0f : -1.0f ) : 0.0f );
+	const float shift = ( mIsStereo && mConvergence != 0.0f ) ? ( 0.5f * mEyeSeparation * ( mNearClip / mConvergence ) * ( mIsLeft ? 1.0f : -1.0f ) ) : 0.0f;
 	const float left = mFrustumLeft + shift;
 	const float right = mFrustumRight + shift;
 
