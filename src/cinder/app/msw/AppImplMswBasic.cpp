@@ -57,21 +57,22 @@ AppImplMswBasic::AppImplMswBasic( AppMsw *app, const AppMsw::Settings &settings 
 
 AppImplMswBasic::~AppImplMswBasic()
 {
-	destroyBlankingWindows();
-	mActiveWindow.reset();
-	mForegroundWindow.reset();
-
-	// Detach every window's WndProc first so destroying one HWND cannot synchronously activate a sibling into the already-destroyed app.
+	// Detach every window's WndProc first so destroying blanking windows or sibling HWNDs
+	// cannot synchronously activate or focus a surviving window into the already-destroyed app.
 	for( auto &window : mWindows ) {
 		if( window->getHwnd() )
 			::SetWindowLongPtr( window->getHwnd(), GWLP_USERDATA, 0 );
 	}
 
+	destroyBlankingWindows();
+	mActiveWindow.reset();
+	mForegroundWindow.reset();
+
 	// Destroy any windows still open after quit() in reverse creation order so shared contexts outlive dependents.
 	while( ! mWindows.empty() ) {
 		std::unique_ptr<WindowImplMswBasic> window( mWindows.back() );
 		mWindows.pop_back();
-		window->privateClose();
+		window->privateClose( true );
 	}
 }
 
@@ -202,10 +203,24 @@ void AppImplMswBasic::closeWindow( WindowImplMsw *windowImpl )
 {
 	auto winIt = find( mWindows.begin(), mWindows.end(), windowImpl );
 	if( winIt != mWindows.end() ) {
-		windowImpl->getWindow()->emitClose();
+		WindowRef windowRef = windowImpl->getWindow();
+		windowRef->emitClose();
 		windowImpl->privateClose();
 		delete windowImpl; // this corresponds to winIt
 		mWindows.erase( winIt );
+
+		if( mActiveWindow == windowRef ) {
+			if( ! mWindows.empty() )
+				mActiveWindow = mWindows.front()->getWindow();
+			else
+				mActiveWindow.reset();
+		}
+		if( mForegroundWindow == windowRef ) {
+			if( ! mWindows.empty() )
+				mForegroundWindow = mWindows.front()->getWindow();
+			else
+				mForegroundWindow.reset();
+		}
 	}
 
 	if( mWindows.empty() && mQuitOnLastWindowClosed )
