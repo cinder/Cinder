@@ -51,8 +51,11 @@ float maxAbsDiff( const mat4 &a, const mat4 &b )
 {
 	float worst = 0.0f;
 	for( int c = 0; c < 4; ++c )
-		for( int r = 0; r < 4; ++r )
+		for( int r = 0; r < 4; ++r ) {
+			if( ! std::isfinite( a[c][r] ) || ! std::isfinite( b[c][r] ) )
+				return std::numeric_limits<float>::infinity();
 			worst = std::max( worst, std::abs( a[c][r] - b[c][r] ) );
+		}
 	return worst;
 }
 
@@ -413,6 +416,7 @@ TEST_CASE( "CameraFrustum", "[Camera]" )
 	SECTION( "Matrix extraction matches geometric Frustum(cam) for Ortho in both depth modes" )
 	{
 		for( int i = 0; i < kIterations; ++i ) {
+			// Cinder's legacy CameraOrtho aspect scaling only applies to the projection matrix (not geometric clip coordinates).
 			CameraOrtho cam = makeRandomOrtho( rng, /*unitAspect=*/true );
 			vec3 ntl, ntr, nbl, nbr, ftl, ftr, fbl, fbr;
 			cam.getNearClipCoordinates( &ntl, &ntr, &nbl, &nbr );
@@ -424,13 +428,37 @@ TEST_CASE( "CameraFrustum", "[Camera]" )
 
 			for( Camera::DepthMode mode : { Camera::DepthMode::NegOneToOne, Camera::DepthMode::ZeroToOne } ) {
 				cam.setDepthMode( mode );
+				Frustumf fromCam( cam );
 				Frustumf fromMat( cam.getProjectionMatrix() * cam.getViewMatrix(), mode );
 				REQUIRE( fromMat.contains( nearCenter - axis * eps ) == false );
 				REQUIRE( fromMat.contains( nearCenter + axis * eps ) == true );
 				REQUIRE( fromMat.contains( farCenter  - axis * eps ) == true );
 				REQUIRE( fromMat.contains( farCenter  + axis * eps ) == false );
+				REQUIRE( fromCam.contains( nearCenter - axis * eps ) == false );
+				REQUIRE( fromCam.contains( nearCenter + axis * eps ) == true );
+				REQUIRE( fromCam.contains( farCenter  - axis * eps ) == true );
+				REQUIRE( fromCam.contains( farCenter  + axis * eps ) == false );
 			}
 		}
+	}
+
+	SECTION( "CameraStereo zero convergence produces finite matrices and clip coordinates" )
+	{
+		CameraStereo cam( 1280, 720, 60.0f, 0.1f, 500.0f );
+		cam.setEyeSeparation( 0.1f );
+		cam.setConvergence( 0.0f );
+		cam.enableStereoLeft();
+
+		REQUIRE( maxAbsDiff( cam.getProjectionMatrix() * cam.getInverseProjectionMatrix(), mat4( 1.0f ) ) < 1e-4f );
+		cam.enableStereoRight();
+		REQUIRE( maxAbsDiff( cam.getProjectionMatrix() * cam.getInverseProjectionMatrix(), mat4( 1.0f ) ) < 1e-4f );
+
+		vec3 ntl, ntr, nbl, nbr;
+		cam.getNearClipCoordinates( &ntl, &ntr, &nbl, &nbr );
+		REQUIRE( std::isfinite( ntl.x ) );
+		REQUIRE( std::isfinite( ntr.x ) );
+		REQUIRE( std::isfinite( nbl.x ) );
+		REQUIRE( std::isfinite( nbr.x ) );
 	}
 
 	SECTION( "Matrix extraction works for CameraStereo eyes in ZeroToOne" )
