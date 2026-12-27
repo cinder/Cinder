@@ -240,6 +240,24 @@ TEST_CASE( "CameraPersp", "[Camera]" )
 		CameraPersp tile = cam.subdivide( uvec2( 2, 2 ), uvec2( 1, 0 ) );
 		REQUIRE( tile.getDepthMode() == Camera::DepthMode::ZeroToOne );
 	}
+
+	SECTION( "calcScreenArea measures a sphere's projected area in square pixels" )
+	{
+		const vec2 screenSize( 800, 600 );
+		CameraPersp cam;
+		cam.setPerspective( 90.0f, screenSize.x / screenSize.y, 0.1f, 100.0f );
+		cam.lookAt( vec3( 0, 0, 5 ), vec3( 0 ) );
+
+		// The tangent ray forms a 3-4-5 triangle. At 90 degrees the focal length is half the screen height.
+		const Sphere centered( vec3( 0 ), 3.0f );
+		const float radius = 0.5f * screenSize.y * 3.0f / 4.0f;
+		CHECK( cam.calcScreenArea( centered, screenSize ) == Approx( M_PI * radius * radius ) );
+
+		const Sphere offAxis( vec3( 1, 0.5f, 0 ), 1.0f );
+		vec2 axisA, axisB;
+		cam.calcScreenProjection( offAxis, screenSize, nullptr, &axisA, &axisB );
+		CHECK( cam.calcScreenArea( offAxis, screenSize ) == Approx( M_PI * length( axisA ) * length( axisB ) ) );
+	}
 }
 
 TEST_CASE( "CameraOrtho", "[Camera]" )

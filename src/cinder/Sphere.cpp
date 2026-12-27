@@ -247,8 +247,8 @@ float Sphere::calcProjectedArea( float focalLength, vec2 screenSizePixels ) cons
 	float l2 = dot( o, o );
 	
 	float area = -float( M_PI ) * focalLength * focalLength * r2 * sqrt( fabs((l2-r2)/(r2-z2)) ) / (r2-z2);
-	float aspectRatio = screenSizePixels.x / screenSizePixels.y;
-	return area * screenSizePixels.x * screenSizePixels.y * 0.25f / aspectRatio;
+	// Focal length is in units of screen height, so both axes scale by the height.
+	return area * screenSizePixels.y * screenSizePixels.y;
 }
 
 Sphere Sphere::transformed( const mat4 &transform ) const
