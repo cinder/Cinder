@@ -39,7 +39,7 @@ namespace cinder {
 using StreamOffset = std::int64_t;
 #else
 using StreamOffset = off_t;
-static_assert( sizeof ( StreamOffset ) == 8 && "Streams assume a 64-bit offset type. Make sure _FILE_OFFSET_BITS=64 is defined" );
+static_assert( sizeof( StreamOffset ) == 8, "Streams assume a 64-bit offset type. Make sure _FILE_OFFSET_BITS=64 is defined" );
 #endif
 
 class CI_API StreamBase : private Noncopyable {

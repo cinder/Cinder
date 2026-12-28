@@ -361,23 +361,23 @@ bool IStreamUrlImplCocoa::isEof() const
 	return [mDelegate isEof];
 }
 
-void IStreamUrlImplCocoa::seekRelative( off_t relativeOffset )
+void IStreamUrlImplCocoa::seekRelative( StreamOffset relativeOffset )
 {
 	if( [mDelegate seekRelative:relativeOffset] < 0 )
 		throw StreamExc();
 }
 
-void IStreamUrlImplCocoa::seekAbsolute( off_t absoluteOffset )
+void IStreamUrlImplCocoa::seekAbsolute( StreamOffset absoluteOffset )
 {
 	[mDelegate seekAbsolute:absoluteOffset];
 }
 
-off_t IStreamUrlImplCocoa::tell() const
+StreamOffset IStreamUrlImplCocoa::tell() const
 {
 	return [mDelegate tell];
 }
 
-off_t IStreamUrlImplCocoa::size() const
+StreamOffset IStreamUrlImplCocoa::size() const
 {
 	return [mDelegate getSize];
 }

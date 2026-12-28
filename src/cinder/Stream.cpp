@@ -32,6 +32,7 @@
 #include <string>
 #include <cstring>
 #include <algorithm>
+#include <utility>
 using std::string;
 using std::memcpy;
 
@@ -40,7 +41,7 @@ namespace cinder {
 //////////////////////////////////////////////////////////////////////////
 	namespace detail
 	{
-		inline StreamOffset fseek64 ( FILE * file, StreamOffset offset, int origin )
+		inline int fseek64 ( FILE * file, StreamOffset offset, int origin )
 		{
 #if defined( CINDER_MSW )
 			return _fseeki64 ( file, offset, origin );
@@ -233,26 +234,32 @@ size_t IStreamFile::readDataImpl( void *t, size_t size )
 		detail::fseek64( mFile, mBufferOffset, SEEK_SET );
 		mBufferFileOffset = mBufferOffset;
 		mBufferSize = fread( mBuffer.get(), 1, mDefaultBufferSize, mFile );
-		memcpy( t, mBuffer.get(), size );
-		mBufferOffset = mBufferFileOffset + size;
-		return size;
+		size_t bytesToCopy = std::min( size, mBufferSize );
+		memcpy( t, mBuffer.get(), bytesToCopy );
+		mBufferOffset = mBufferFileOffset + bytesToCopy;
+		return bytesToCopy;
 	}
 }
 
 void IStreamFile::seekAbsolute( StreamOffset absoluteOffset )
 {
 	int dir = ( absoluteOffset >= 0 ) ? SEEK_SET : SEEK_END;
-	absoluteOffset = std::abs( absoluteOffset );
 	if( detail::fseek64( mFile, absoluteOffset, dir ) )
 		throw StreamExc();
-	mBufferOffset = absoluteOffset;
+	StreamOffset pos = detail::ftell64( mFile );
+	if( pos < 0 )
+		throw StreamExc();
+	mBufferOffset = pos;
 }
 
 void IStreamFile::seekRelative( StreamOffset relativeOffset )
 {
 	if( detail::fseek64( mFile, mBufferOffset + relativeOffset, SEEK_SET ) )
 		throw StreamExc();
-	mBufferOffset = detail::ftell64( mFile );
+	StreamOffset pos = detail::ftell64( mFile );
+	if( pos < 0 )
+		throw StreamExc();
+	mBufferOffset = pos;
 }
 
 StreamOffset IStreamFile::tell() const
@@ -264,10 +271,13 @@ StreamOffset IStreamFile::size() const
 {
 	if ( ! mSizeCached ) {
 		StreamOffset curOff = detail::ftell64( mFile );
-		detail::fseek64( mFile, 0, SEEK_END );
-		mSize = detail::ftell64( mFile );
+		if( curOff < 0 || detail::fseek64( mFile, 0, SEEK_END ) )
+			throw StreamExc();
+		StreamOffset endOff = detail::ftell64( mFile );
+		if( endOff < 0 || detail::fseek64( mFile, curOff, SEEK_SET ) )
+			throw StreamExc();
+		mSize = endOff;
 		mSizeCached = true;
-		detail::fseek64( mFile, curOff, SEEK_SET );
 	}
 	
 	return mSize;
@@ -444,7 +454,6 @@ StreamOffset OStreamFile::tell() const
 void OStreamFile::seekAbsolute( StreamOffset absoluteOffset )
 {
 	int dir = ( absoluteOffset >= 0 ) ? SEEK_SET : SEEK_END;
-	absoluteOffset = std::abs( absoluteOffset );
 	if( detail::fseek64( mFile, absoluteOffset, dir ) )
 		throw StreamExc();
 }
@@ -493,17 +502,22 @@ size_t IoStreamFile::readDataAvailable( void *dest, size_t maxSize )
 void IoStreamFile::seekAbsolute( StreamOffset absoluteOffset )
 {
 	int dir = ( absoluteOffset >= 0 ) ? SEEK_SET : SEEK_END;
-	absoluteOffset = std::abs( absoluteOffset );
 	if( detail::fseek64( mFile, absoluteOffset, dir ) )
 		throw StreamExc();
-	mBufferOffset = absoluteOffset;
+	StreamOffset pos = detail::ftell64( mFile );
+	if( pos < 0 )
+		throw StreamExc();
+	mBufferOffset = pos;
 }
 
 void IoStreamFile::seekRelative( StreamOffset relativeOffset )
 {
 	if( detail::fseek64( mFile, mBufferOffset + relativeOffset, SEEK_SET ) )
 		throw StreamExc();
-	mBufferOffset = detail::ftell64( mFile );
+	StreamOffset pos = detail::ftell64( mFile );
+	if( pos < 0 )
+		throw StreamExc();
+	mBufferOffset = pos;
 }
 
 StreamOffset IoStreamFile::tell() const
@@ -515,10 +529,13 @@ StreamOffset IoStreamFile::size() const
 {
 	if ( ! mSizeCached ) {
 		StreamOffset curOff = detail::ftell64( mFile );
-		detail::fseek64( mFile, 0, SEEK_END );
-		mSize = detail::ftell64( mFile );
+		if( curOff < 0 || detail::fseek64( mFile, 0, SEEK_END ) )
+			throw StreamExc();
+		StreamOffset endOff = detail::ftell64( mFile );
+		if( endOff < 0 || detail::fseek64( mFile, curOff, SEEK_SET ) )
+			throw StreamExc();
+		mSize = endOff;
 		mSizeCached = true;
-		detail::fseek64( mFile, curOff, SEEK_SET );
 	}
 	
 	return mSize;
@@ -559,9 +576,10 @@ size_t IoStreamFile::readDataImpl( void *t, size_t size )
 		detail::fseek64( mFile, mBufferOffset, SEEK_SET );
 		mBufferFileOffset = mBufferOffset;
 		mBufferSize = (int64_t)fread( mBuffer.get(), 1, mDefaultBufferSize, mFile );
-		memcpy( t, mBuffer.get(), size );
-		mBufferOffset = mBufferFileOffset + size;
-		return size;
+		size_t bytesToCopy = std::min( size, static_cast<size_t>( mBufferSize ) );
+		memcpy( t, mBuffer.get(), bytesToCopy );
+		mBufferOffset = mBufferFileOffset + bytesToCopy;
+		return bytesToCopy;
 	}
 }
 
@@ -745,7 +763,9 @@ void loadStreamMemory( IStreamRef is, std::shared_ptr<uint8_t> *resultData, size
 		throw StreamExc();
 
 	StreamOffset fileSize = is->size();
-	if( fileSize > std::numeric_limits<StreamOffset>::max() )
+	if( fileSize < 0 )
+		throw StreamExc();
+	if( ! std::in_range<size_t>( fileSize ) )
 		throw StreamExcOutOfMemory();
 	
 	*resultData = std::shared_ptr<uint8_t>( (uint8_t*)malloc( static_cast<size_t>( fileSize ) ), free );
@@ -763,11 +783,13 @@ BufferRef loadStreamBuffer( IStreamRef is )
 		throw StreamExc();
 
 	StreamOffset fileSize = is->size();
-	if( fileSize > std::numeric_limits<StreamOffset>::max() )
+	if( fileSize < 0 )
+		throw StreamExc();
+	if( ! std::in_range<size_t>( fileSize ) )
 		throw StreamExcOutOfMemory();
 	
 	if( fileSize ) { // sometimes fileSize will be zero for a stream that doesn't know how big it is
-		auto result = std::make_shared<Buffer>( fileSize );
+		auto result = std::make_shared<Buffer>( static_cast<size_t>( fileSize ) );
 		is->readDataAvailable( result->getData(), static_cast<size_t>( fileSize ) );
 
 		return result;

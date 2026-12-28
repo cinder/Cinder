@@ -42,10 +42,10 @@ class IStreamUrlImplCocoa : public IStreamUrlImpl {
 	~IStreamUrlImplCocoa();
 
 	virtual size_t		readDataAvailable( void *dest, size_t maxSize );
-	virtual void		seekAbsolute( off_t absoluteOffset );
-	virtual void		seekRelative( off_t relativeOffset );
-	virtual off_t		tell() const;
-	virtual off_t		size() const;
+	virtual void		seekAbsolute( StreamOffset absoluteOffset );
+	virtual void		seekRelative( StreamOffset relativeOffset );
+	virtual StreamOffset		tell() const;
+	virtual StreamOffset		size() const;
 	
 	virtual bool		isEof() const;
 	virtual void		IORead( void *t, size_t size );
