@@ -27,6 +27,7 @@ set( SOURCES
 	${UNIT_DIR}/src/AppBaseTest.cpp
 	${UNIT_DIR}/src/CameraTest.cpp
 	${UNIT_DIR}/src/GeomTangentsTest.cpp
+	${UNIT_DIR}/src/StreamTest.cpp
 	${UNIT_DIR}/src/audio/BufferUnit.cpp
 	${UNIT_DIR}/src/audio/ContextUnit.cpp
 	${UNIT_DIR}/src/audio/FftUnit.cpp

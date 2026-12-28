@@ -42,8 +42,8 @@ class IStreamUrlImplWinInet : public IStreamUrlImpl {
 	virtual void		IORead( void *t, size_t size );
 
   private:
-	int					bufferDataRemaining() const { return mBufferedBytes - mBufferOffset; }
-	void				fillBuffer( int wantBytes ) const; 
+	StreamOffset		bufferDataRemaining() const { return mBufferedBytes - mBufferOffset; }
+	void				fillBuffer( size_t wantBytes ) const;
   
 	std::shared_ptr<void>		mSession, mConnection, mRequest;
 	

@@ -34,17 +34,17 @@ class IStreamUrlImplNull : public IStreamUrlImpl {
 	virtual ~IStreamUrlImplNull() {}
 
 	virtual size_t		readDataAvailable( void *dest, size_t maxSize ) { return 0; }
-	virtual void		seekAbsolute( off_t absoluteOffset ) {}
-	virtual void		seekRelative( off_t relativeOffset ) {}
-	virtual off_t		tell() const { return -1; }
-	virtual off_t		size() const { return -1; }
+	virtual void		seekAbsolute( StreamOffset absoluteOffset ) {}
+	virtual void		seekRelative( StreamOffset relativeOffset ) {}
+	virtual StreamOffset		tell() const { return -1; }
+	virtual StreamOffset		size() const { return -1; }
 	
 	virtual bool		isEof() const { return true; }
 	virtual void		IORead( void *t, size_t size ) {}
 
 private:
 	ci::BufferRef 		mData;
-	off_t 				mOffset;	
+	StreamOffset 		mOffset;
 };
 
 } // namespace cinder
