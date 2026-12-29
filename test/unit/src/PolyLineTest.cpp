@@ -183,6 +183,31 @@ TEST_CASE("PolyLine2f")
 	}
 }
 
+TEST_CASE( "PolyLine area and centroid after translation", "[PolyLine]" )
+{
+	SECTION( "Clockwise square" )
+	{
+		PolyLine2f poly( { vec2( 0, 0 ), vec2( 0, 1 ), vec2( 1, 1 ), vec2( 1, 0 ) }, true );
+		const vec2 offset( 10000 );
+		poly.offset( offset );
+
+		CHECK( poly.calcArea() == 1.0 );
+		CHECK( poly.calcCentroid() == offset + vec2( 0.5f ) );
+	}
+
+	SECTION( "Concave polygon with a repeated end point" )
+	{
+		// A 6-by-6 square with a 3-by-3 corner removed.
+		PolyLine2d poly( { dvec2( 6, 0 ), dvec2( 6, 3 ), dvec2( 3, 3 ), dvec2( 3, 6 ),
+			dvec2( 0, 6 ), dvec2( 0, 0 ), dvec2( 6, 0 ) }, true );
+		const dvec2 offset( 1e9 );
+		poly.offset( offset );
+
+		CHECK( poly.calcArea() == 27.0 );
+		CHECK( poly.calcCentroid() == offset + dvec2( 2.5 ) );
+	}
+}
+
 TEST_CASE("Triangulator")
 {
 	SECTION("addPolyLine raw pointer triangulates square accurately")
