@@ -26,7 +26,7 @@
 #include "cinder/Rect.h"
 #include "cinder/ChanTraits.h"
 
-#include <math.h>
+#include <cmath>
 #include <vector>
 using std::vector;
 using std::pair;
@@ -104,7 +104,7 @@ void scanlineShiftAccumToChannel( AT *accum, int32_t x1, int32_t y, int32_t widt
 	T *dst;
 
 	dst = channel->getData( x1, y );
-	int8_t pixelStride = channel->getIncrement();
+	uint8_t pixelStride = channel->getIncrement();
 
 	for( int32_t i = 0; i < width; i++ ) {
 		result = SCALETRAIT<T>::ACCUMTOCHANNEL( *accum++ );
@@ -123,7 +123,7 @@ void scanlineFilterChannelToBuffer( WeightTable<WT> *weights, int32_t x, int32_t
 
 	srcLine = channel.getData( x, y );
 
-	int8_t pixelStride = channel.getIncrement();
+	uint8_t pixelStride = channel.getIncrement();
 	for ( b = 0; b < width; b++ ) {
 		if( std::numeric_limits<AT>::is_integer )
 			sum = 1 << 7;
@@ -138,6 +138,16 @@ void scanlineFilterChannelToBuffer( WeightTable<WT> *weights, int32_t x, int32_t
 		*lineBuffer++ = SCALETRAIT<T>::CHANNELTOBUFFER( sum );
 		weights++;
 	}	
+}
+
+static int32_t calcFilterWidth( float supp, int32_t len )
+{
+	const double w = std::ceil( 2.0 * static_cast<double>( supp ) ) + 1.0;
+	if( !( w > 1.0 ) )
+		return 1;
+	if( w >= static_cast<double>( len ) )
+		return len;
+	return static_cast<int32_t>( w );
 }
 
 // assumes channels are of same dimensions
@@ -155,7 +165,8 @@ void resample( const vector<const ChannelT<T>*> &srcChannels, const FilterBase &
 	FilterParams filterParamsX, filterParamsY;
 	Mapping m;
 	int32_t dstWidth = (int32_t)clippedDstArea.getWidth(), dstHeight = (int32_t)clippedDstArea.getHeight();
-	int32_t srcWidth = (int32_t)clippedSrcRect.getWidth(), srcHeight = (int32_t)clippedSrcRect.getHeight();
+	int32_t srcWidth = std::max( 1, (int32_t)clippedSrcRect.getWidth() );
+	int32_t srcHeight = std::max( 1, (int32_t)clippedSrcRect.getHeight() );
 	int32_t srcOffsetX = static_cast<int32_t>( floor( clippedSrcRect.getX1() ) );
 	int32_t srcOffsetY = static_cast<int32_t>( floor( clippedSrcRect.getY1() ) );
 	vector<pair<int32_t,unique_ptr<typename SCALETRAIT<T>::SUMT[]>>> linesBuffer;
@@ -169,18 +180,18 @@ void resample( const vector<const ChannelT<T>*> &srcChannels, const FilterBase &
 
 	filterParamsX.scale = std::max( 1.0f, 1.0f / m.sx );
 	filterParamsX.supp = std::max( 0.5f, filterParamsX.scale * filter.getSupport() );
-	filterParamsX.width = (int32_t)ceil( 2.0f * filterParamsX.supp );
+	filterParamsX.width = calcFilterWidth( filterParamsX.supp, srcWidth );
 
 	filterParamsY.scale = std::max( 1.0f, 1.0f / m.sy );
 	filterParamsY.supp = std::max( 0.5f, filterParamsY.scale * filter.getSupport() );
-	filterParamsY.width = (int32_t)ceil( 2.0f * filterParamsY.supp );
+	filterParamsY.width = calcFilterWidth( filterParamsY.supp, srcHeight );
 
 	for( int32_t i = 0; i < filterParamsY.width; i++ )
 		linesBuffer.push_back( std::make_pair( -1, unique_ptr<typename SCALETRAIT<T>::SUMT[]>( new typename SCALETRAIT<T>::SUMT[dstWidth] ) ) );
 
 	WeightTable<typename SCALETRAIT<T>::SUMT> *xWeights, yWeights;
 	typename SCALETRAIT<T>::SUMT *xWeightBuffer, *xWeightPtr;
-	xWeights = (WeightTable<typename SCALETRAIT<T>::SUMT>*)malloc( sizeof(WeightTable<int32_t>) * dstWidth );
+	xWeights = (WeightTable<typename SCALETRAIT<T>::SUMT>*)malloc( sizeof(WeightTable<typename SCALETRAIT<T>::SUMT>) * dstWidth );
 	xWeightBuffer = (typename SCALETRAIT<T>::SUMT*)malloc( sizeof(typename SCALETRAIT<T>::SUMT) * dstWidth * filterParamsX.width );
 	yWeights.weight = (typename SCALETRAIT<T>::SUMT*)malloc( sizeof(typename SCALETRAIT<T>::SUMT) * filterParamsY.width );
 	unique_ptr<typename SCALETRAIT<T>::SUMT[]> accum = unique_ptr<typename SCALETRAIT<T>::SUMT[]>( new typename SCALETRAIT<T>::SUMT[dstWidth] );
@@ -198,7 +209,7 @@ void resample( const vector<const ChannelT<T>*> &srcChannels, const FilterBase &
 			// prepare a weight table for dest y position by
 			makeWeightTable<T,typename SCALETRAIT<T>::SUMT>( MAP(dstY, m.sy, m.uy), filter, &filterParamsY, srcHeight, false, &yWeights );
 
-			memset( accum.get(), 0, sizeof(int32_t) * dstWidth );
+			memset( accum.get(), 0, sizeof(typename SCALETRAIT<T>::SUMT) * dstWidth );
 
 			// loop over source scanlines that influence this dest scanline
 			for ( int32_t ayf = yWeights.start; ayf < yWeights.end; ayf++ ) {
@@ -237,12 +248,15 @@ void makeWeightTable( float cen, const FilterBase &filter, const FilterParams *p
 	float den, sc, tr;
 
 	// find the source coord range of this positioned filter: [start..end-1]
-	start = (int32_t)( cen - params->supp + 0.5f );
-	end = (int32_t)( cen + params->supp + 0.5f );
-	if ( start < 0 )
-		start = 0;
-	if ( end > len )
-		end = len;
+	const double center = static_cast<double>( cen );
+	const double support = static_cast<double>( params->supp );
+	const double lo = std::floor( center - support + 0.5 );
+	const double hi = std::floor( center + support + 0.5 );
+	start = static_cast<int32_t>( std::clamp( lo, 0.0, static_cast<double>( len ) ) );
+	end = static_cast<int32_t>( std::clamp( hi, 0.0, static_cast<double>( len ) ) );
+	start = std::clamp( start, 0, len - 1 );
+	end = std::clamp( end, start + 1, start + std::min( params->width, len - start ) );
+	lastnonzero = start;
 
 	// the range of source samples to buffer:
 	wtab->start = start;
@@ -278,7 +292,7 @@ void makeWeightTable( float cen, const FilterBase &filter, const FilterParams *p
 		
 	if ( sum == 0 ) {
 		nz = wtab->end-wtab->start;
-		wtab->start = (wtab->start+wtab->end) >> 1;
+		wtab->start = wtab->start + ( wtab->end - wtab->start ) / 2;
 		wtab->end = wtab->start+1;
 		wtab->weight[0] = SCALETRAIT<T>::WEIGHTONE;
 	}
@@ -298,11 +312,7 @@ void makeWeightTable( float cen, const FilterBase &filter, const FilterParams *p
 				* Is this the best way to normalize a discretely sampled
 				* continuous filter?
 			*/
-			i = (int32_t)( cen + 0.5f );
-			if ( i < start )
-				i = start;
-			else if ( i >= end )
-				i = end - 1;
+			i = static_cast<int32_t>( std::clamp( std::floor( center + 0.5 ), static_cast<double>( start ), static_cast<double>( end - 1 ) ) );
 			t = SCALETRAIT<T>::WEIGHTONE - sum;
 			wtab->weight[i - start] += t;	/* fudge center sample */
 		}
