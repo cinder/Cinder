@@ -722,8 +722,27 @@ void ObjWriteTarget::copyAttrib( geom::Attrib attr, uint8_t dims, size_t strideB
 	}
 }
 
-void ObjWriteTarget::copyIndices( geom::Primitive /*primitive*/, const uint32_t *source, size_t numIndices, uint8_t /*requiredBytesPerIndex*/ )
+void ObjWriteTarget::copyIndices( geom::Primitive primitive, const uint32_t *source, size_t numIndices, uint8_t /*requiredBytesPerIndex*/ )
 {
+	if( primitive == geom::Primitive::LINES || primitive == geom::Primitive::LINE_STRIP ) {
+		const size_t verticesPerLine = ( primitive == geom::Primitive::LINES ) ? 2 : numIndices;
+		for( size_t i = 0; i + 1 < numIndices; i += verticesPerLine ) {
+			ostringstream os;
+			os << "l";
+			for( size_t j = 0; j < verticesPerLine; ++j ) {
+				const auto index = source[i + j] + 1;
+				os << " " << index;
+				// OBJ line elements take a vertex index and an optional texture index.
+				if( mHasTexCoords )
+					os << "/" << index;
+			}
+			os << '\n';
+			const auto line = os.str();
+			mStream->writeData( line.data(), line.size() );
+		}
+		return;
+	}
+
 	for( size_t i = 0; i < numIndices; i += 3 ) {
 		ostringstream os;
 		os << "f ";
@@ -769,7 +788,7 @@ void writeObj( const DataTargetRef &dataTarget, const geom::Source &source, bool
 	source.loadInto( target.get(), requestedAttribs );
 
 	if( source.getNumIndices() == 0 )
-		target->generateIndices( geom::Primitive::TRIANGLES, source.getNumVertices() );
+		target->generateIndices( source.getPrimitive(), source.getNumVertices() );
 }
 
 } // namespace cinder

@@ -1,7 +1,10 @@
 
 #include "catch.hpp"
+#include "cinder/BSpline.h"
 #include "cinder/ObjLoader.h"
 #include "cinder/TriMesh.h"
+
+#include <sstream>
 
 using namespace cinder;
 
@@ -95,3 +98,37 @@ SECTION( "ObjLoader successfully parses faces with line continuations." )
 }
 
 } // ObjLoader tests
+
+TEST_CASE( "writeObj preserves line primitives", "[ObjLoader]" )
+{
+	auto getElements = []( const geom::Source &source ) {
+		auto stream = OStreamMem::create();
+		writeObj( DataTargetStream::createRef( stream ), source );
+
+		std::istringstream obj( std::string( static_cast<const char*>( stream->getBuffer() ), stream->tell() ) );
+		std::vector<std::string> elements;
+		for( std::string line; std::getline( obj, line ); ) {
+			if( line.substr( 0, 2 ) == "l " || line.substr( 0, 2 ) == "f " )
+				elements.push_back( line );
+		}
+		return elements;
+	};
+
+	SECTION( "A non-indexed spline is one continuous line" )
+	{
+		BSpline2f spline( { vec2( 0, 0 ), vec2( 1, 1 ), vec2( 2, 0 ) }, 2, false, true );
+		const auto elements = getElements( geom::BSpline( spline, 6 ) );
+		REQUIRE( elements.size() == 1 );
+		CHECK( elements.front() == "l 1 2 3 4 5 6" );
+	}
+
+	SECTION( "Indexed segments reference texture coordinates but not normals" )
+	{
+		const auto elements = getElements( geom::Plane() >> geom::Lines() );
+		const std::vector<std::string> expected = {
+			"l 1/1 2/2", "l 2/2 3/3", "l 3/3 1/1",
+			"l 3/3 2/2", "l 2/2 4/4", "l 4/4 3/3"
+		};
+		CHECK( elements == expected );
+	}
+}
