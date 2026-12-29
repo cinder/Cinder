@@ -181,41 +181,42 @@ bool PolyLineT<T>::contains( const vec2 &pt ) const
 }
 
 template<typename T>
-double PolyLineT<T>::calcArea() const
+static double calcPolygonArea( const std::vector<T> &points, T *centroid = nullptr )
 {
-	double sum = 0;
-	const size_t numPoints = mPoints.size();
-	if( numPoints > 2 ) {
-		for( size_t i = 0; i < numPoints - 1; ++i )
-			sum += mPoints[i].x * mPoints[i+1].y - mPoints[i+1].x * mPoints[i].y;
-		sum += mPoints[numPoints-1].x * mPoints[0].y - mPoints[0].x * mPoints[numPoints-1].y;
+	if( points.size() < 3 )
+		return 0.0;
+
+	// Work relative to the first vertex to avoid subtracting large, nearly equal products.
+	// The two edges incident to this vertex contribute zero in these coordinates.
+	const dvec2 origin( points.front() );
+	dvec2 prev = dvec2( points[1] ) - origin;
+	dvec2 weightedSum( 0.0 );
+	double twiceArea = 0.0;
+	for( size_t i = 2; i < points.size(); ++i ) {
+		const dvec2 cur = dvec2( points[i] ) - origin;
+		const double cross = prev.x * cur.y - cur.x * prev.y;
+		twiceArea += cross;
+		if( centroid )
+			weightedSum += ( prev + cur ) * cross;
+		prev = cur;
 	}
 
-	return glm::abs(sum * 0.5);
+	if( centroid )
+		*centroid = T( origin + weightedSum / ( 3.0 * twiceArea ) );
+	return glm::abs( twiceArea * 0.5 );
+}
+
+template<typename T>
+double PolyLineT<T>::calcArea() const
+{
+	return calcPolygonArea( mPoints );
 }
 
 template<typename T>
 T PolyLineT<T>::calcCentroid() const
 {
 	T result( 0 );
-
-	const size_t numPoints = mPoints.size();
-	double area = 0;
-	if( numPoints > 2 ) {
-		for( size_t i = 0; i < numPoints - 1; ++i ) {
-			auto subExpr = mPoints[i].x * mPoints[i+1].y - mPoints[i+1].x * mPoints[i].y;
-			result.x += ( mPoints[i].x + mPoints[i+1].x ) * subExpr;
-			result.y += ( mPoints[i].y + mPoints[i+1].y ) * subExpr;
-			area += subExpr;
-		}
-		auto subExpr = mPoints[numPoints-1].x * mPoints[0].y - mPoints[0].x * mPoints[numPoints-1].y;
-		result.x += ( mPoints[numPoints-1].x + mPoints[0].x ) * subExpr;
-		result.y += ( mPoints[numPoints-1].y + mPoints[0].y ) * subExpr;
-		area += subExpr;
-
-		result *= 1 / ( area * 3 );
-	}
-
+	calcPolygonArea( mPoints, &result );
 	return result;
 }
 
