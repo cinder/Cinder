@@ -122,17 +122,17 @@ float Perlin::fBm( const vec3 &v ) const
 	return result;
 }*/
 
+// Each octave doubles the frequency and halves the amplitude, so the
+// chain rule gives every octave's gradient the same weight of 0.5.
 vec2 Perlin::dfBm( const vec2 &v ) const
 {
-	vec2 result;
-	float amp = 0.5f;
+	vec2 result( 0.0f );
 
 	float x = v.x, y = v.y;
 
 	for( uint8_t i = 0; i < mOctaves; i++ ) {
-		result += dnoise( x, y ) * amp;
+		result += dnoise( x, y ) * 0.5f;
 		x *= 2.0f; y *= 2.0f;
-		amp *= 0.5f;
 	}
 
 	return result;
@@ -140,14 +140,12 @@ vec2 Perlin::dfBm( const vec2 &v ) const
 
 vec3 Perlin::dfBm( const vec3 &v ) const
 {
-	vec3 result;
-	float amp = 0.5f;
+	vec3 result( 0.0f );
 	float x = v.x, y = v.y, z = v.z;
 
 	for( uint8_t i = 0; i < mOctaves; i++ ) {
-		result += dnoise( x, y, z ) * amp;
+		result += dnoise( x, y, z ) * 0.5f;
 		x *= 2.0f; y *= 2.0f; z *= 2.0f;
-		amp *= 0.5f;
 	}
 
 	return result;
@@ -222,15 +220,12 @@ throw; //TODO
 // Credit for the ideas for analytical Perlin derivatives below are due to Iñigo Quílez
 vec2 Perlin::dnoise( float x, float y ) const
 {
-	int32_t X = ((int32_t)x) & 255, Y = ((int32_t)y) & 255;
+	int32_t X = ((int32_t)floorf(x)) & 255, Y = ((int32_t)floorf(y)) & 255;
 	x -= floorf(x); y -= floorf(y);
 	float u = fade( x ), v = fade( y );
 	float du = dfade( x ), dv = dfade( y );
 	int32_t A = mPerms[X  ]+Y, AA = mPerms[A]+0, AB = mPerms[A+1]+0,
 		B = mPerms[X+1]+Y, BA = mPerms[B]+0, BB = mPerms[B+1]+0;
-
-	if( du < 0.000001f ) du = 1.0f;
-	if( dv < 0.000001f ) dv = 1.0f;
 
 	float a = grad( mPerms[AA], x  , y   );
 	float b = grad( mPerms[BA], x-1, y   );
@@ -241,7 +236,15 @@ vec2 Perlin::dnoise( float x, float y ) const
     const float k2 =   c - a;
     const float k4 =   a - b - c + d;
 
-	return vec2( du * ( k1 + k4 * v ), dv * ( k2 + k4 * u ) );
+	// Each corner dot product is linear in the local coordinates. Evaluate its
+	// gradient on the basis vectors so it uses the same directions as noise().
+	auto cornerGradient = [this]( int32_t index ) {
+		const int32_t hash = mPerms[index];
+		return vec2( grad( hash, 1, 0 ), grad( hash, 0, 1 ) );
+	};
+	vec2 g0 = glm::mix( cornerGradient( AA ), cornerGradient( BA ), u );
+	vec2 g1 = glm::mix( cornerGradient( AB ), cornerGradient( BB ), u );
+	return glm::mix( g0, g1, v ) + vec2( du * ( k1 + k4 * v ), dv * ( k2 + k4 * u ) );
 }
 
 vec3 Perlin::dnoise( float x, float y, float z ) const
@@ -252,10 +255,6 @@ vec3 Perlin::dnoise( float x, float y, float z ) const
 	float du = dfade( x ), dv = dfade( y ), dw = dfade( z );
 	int32_t A = mPerms[X  ]+Y, AA = mPerms[A]+Z, AB = mPerms[A+1]+Z,
 		B = mPerms[X+1]+Y, BA = mPerms[B]+Z, BB = mPerms[B+1]+Z;
-
-	if( du < 0.000001f ) du = 1.0f;
-	if( dv < 0.000001f ) dv = 1.0f;
-	if( dw < 0.000001f ) dw = 1.0f;	
 
 	float a = grad( mPerms[AA  ], x  , y  , z   );
 	float b = grad( mPerms[BA  ], x-1, y  , z   );
@@ -274,9 +273,20 @@ vec3 Perlin::dnoise( float x, float y, float z ) const
     const float k6 =   a - b - e + f;
     const float k7 =  -a + b + c - d + e - f - g + h;
 
-	return vec3(	du * ( k1 + k4*v + k6*w + k7*v*w ),
-					dv * ( k2 + k5*w + k4*u + k7*w*u ),
-					dw * ( k3 + k6*u + k5*v + k7*u*v ) );
+	// Differentiate both the corner dot products and the interpolation weights.
+	auto cornerGradient = [this]( int32_t index ) {
+		const int32_t hash = mPerms[index];
+		return vec3( grad( hash, 1, 0, 0 ), grad( hash, 0, 1, 0 ), grad( hash, 0, 0, 1 ) );
+	};
+	auto planeGradient = [&]( int32_t offset ) {
+		vec3 g0 = glm::mix( cornerGradient( AA + offset ), cornerGradient( BA + offset ), u );
+		vec3 g1 = glm::mix( cornerGradient( AB + offset ), cornerGradient( BB + offset ), u );
+		return glm::mix( g0, g1, v );
+	};
+	return glm::mix( planeGradient( 0 ), planeGradient( 1 ), w )
+		+ vec3( du * ( k1 + k4*v + k6*w + k7*v*w ),
+				dv * ( k2 + k5*w + k4*u + k7*w*u ),
+				dw * ( k3 + k6*u + k5*v + k7*u*v ) );
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////////////

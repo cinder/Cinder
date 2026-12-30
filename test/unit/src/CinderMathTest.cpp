@@ -1,5 +1,6 @@
 #include "cinder/app/App.h"
 #include "cinder/CinderMath.h"
+#include "cinder/Perlin.h"
 
 #include "catch.hpp"
 
@@ -822,5 +823,46 @@ TEST_CASE( "CinderMath" )
 			}
 		}
 		REQUIRE( mismatches == 0 );
+	}
+}
+
+TEST_CASE( "Perlin gradients agree with the scalar noise functions", "[Perlin]" )
+{
+	Perlin perlin( 4, 42 );
+	auto checkGradient = []( const auto &point, const auto &gradient, auto sample ) {
+		const float step = 1.0f / 1024.0f;
+		for( int axis = 0; axis < point.length(); ++axis ) {
+			auto before = point, after = point;
+			before[axis] -= step;
+			after[axis] += step;
+			const float slope = ( sample( after ) - sample( before ) ) / ( 2.0f * step );
+			CAPTURE( axis );
+			CHECK( gradient[axis] == Approx( slope ).margin( 0.003f ) );
+		}
+	};
+
+	SECTION( "Single octave at lattice points and inside positive and negative cells" )
+	{
+		auto noise = [&]( const auto &p ) { return perlin.noise( p ); };
+		for( vec2 p : { vec2( 0 ), vec2( 0.25f, 0.375f ), vec2( -0.25f, -1.5f ) } )
+			checkGradient( p, perlin.dnoise( p.x, p.y ), noise );
+		for( vec3 p : { vec3( 0 ), vec3( 0.25f, 0.375f, 0.5f ), vec3( -0.25f, 1.5f, -0.625f ) } )
+			checkGradient( p, perlin.dnoise( p.x, p.y, p.z ), noise );
+	}
+
+	SECTION( "Multiple octaves include the frequency of each sample" )
+	{
+		auto fBm = [&]( const auto &p ) { return perlin.fBm( p ); };
+		const vec2 p2( -0.375f, 0.3125f );
+		const vec3 p3( 0.125f, 0.3125f, -0.625f );
+		checkGradient( p2, perlin.dfBm( p2 ), fBm );
+		checkGradient( p3, perlin.dfBm( p3 ), fBm );
+	}
+
+	SECTION( "Zero octaves have zero derivative" )
+	{
+		perlin.setOctaves( 0 );
+		CHECK( perlin.dfBm( vec2( 1 ) ) == vec2( 0 ) );
+		CHECK( perlin.dfBm( vec3( 1 ) ) == vec3( 0 ) );
 	}
 }
