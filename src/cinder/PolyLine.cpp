@@ -36,8 +36,9 @@ bool PolyLineT<T>::isClockwise( bool *isColinear ) const
 	}
 
 	size_t last = mPoints.size() - 1;
-	// If the first and last point are the same (on a closed polygon), ignore one.
-	if( mPoints.front() == mPoints.back() ) --last;
+	// Ignore repeated closing vertices.
+	while( last > 0 && mPoints.front() == mPoints[last] )
+		--last;
 
 	// Find an extreme point since we know it will be on the hull...
 	size_t smallest = 0;
@@ -49,9 +50,14 @@ bool PolyLineT<T>::isClockwise( bool *isColinear ) const
 			smallest = i;
 		}
 	};
-	// ...then get the next and previous point
-	size_t prev = ( smallest == 0 )    ? last : ( smallest - 1 );
-	size_t next = ( smallest == last ) ? 0    : ( smallest + 1 );
+	// The search found the first copy of the extreme point. Skip any
+	// consecutive copies so both edges used for the turn have length.
+	size_t prev = ( smallest == 0 ) ? last : ( smallest - 1 );
+	size_t next = smallest + 1;
+	while( next <= last && mPoints[next] == mPoints[smallest] )
+		++next;
+	if( next > last )
+		next = 0;
 	T a = mPoints[next], b = mPoints[smallest], c = mPoints[prev];
 
 	// The sign of the determinate indicates the orientation:
