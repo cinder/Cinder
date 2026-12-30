@@ -49,7 +49,7 @@ void Camera::setEyePoint( const vec3 &eyePoint )
 void Camera::setViewDirection( const vec3 &viewDirection )
 {
 	mViewDirection = normalize( viewDirection );
-	mOrientation = glm::rotation( mViewDirection, glm::vec3( 0, 0, -1 ) );
+	mOrientation = glm::rotation( glm::vec3( 0, 0, -1 ), mViewDirection );
 	dirtyViewCaches();
 }
 

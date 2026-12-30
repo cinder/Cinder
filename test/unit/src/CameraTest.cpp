@@ -176,6 +176,16 @@ TEST_CASE( "CameraPersp", "[Camera]" )
 {
 	std::mt19937 rng( kSeed );
 
+	SECTION( "setViewDirection round-trips through the camera orientation" )
+	{
+		CameraPersp cam;
+		for( vec3 direction : { vec3( 0, 1, 0 ), vec3( 2, -1, -3 ) } ) {
+			cam.setViewDirection( direction );
+			cam.setOrientation( cam.getOrientation() );
+			REQUIRE( length( cam.getViewDirection() - normalize( direction ) ) < 1e-5f );
+		}
+	}
+
 	SECTION( "Default depth mode is NegOneToOne and matches legacy projection" )
 	{
 		for( int i = 0; i < kIterations; ++i ) {
