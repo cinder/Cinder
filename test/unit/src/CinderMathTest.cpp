@@ -1,4 +1,5 @@
 #include "cinder/app/App.h"
+#include "cinder/Area.h"
 #include "cinder/CinderMath.h"
 
 #include "catch.hpp"
@@ -37,6 +38,39 @@ void verifyCubicRoots( T c0, T c1, T c2, T c3, T result[], int numRoots, T epsil
 	// Verify sorted order
 	for( int i = 1; i < numRoots; ++i ) {
 		REQUIRE( result[i - 1] <= result[i] );
+	}
+}
+
+TEST_CASE( "Area affine bounds", "[Area]" )
+{
+	SECTION( "Identity preserves odd dimensions and negative coordinates" )
+	{
+		const Area area( 1, -7, 4, -2 );
+		REQUIRE( area.transformed( mat3( 1 ) ) == area );
+	}
+
+	SECTION( "Translation agrees with getOffset and the in-place transform" )
+	{
+		const Area area( 2, 4, 6, 8 );
+		mat3 matrix( 1 );
+		matrix[2] = vec3( 5, -7, 1 );
+		const Area expected = area.getOffset( ivec2( 5, -7 ) );
+
+		REQUIRE( area.transformed( matrix ) == expected );
+		Area inPlace = area;
+		inPlace.transform( matrix );
+		REQUIRE( inPlace == expected );
+	}
+
+	SECTION( "Reflected and sheared bounds enclose all four corners" )
+	{
+		const Area area( 1, -7, 4, -2 );
+		mat3 matrix( 1 );
+		matrix[0][0] = -1;
+		matrix[1][0] = 0.5f;
+		matrix[2] = vec3( 0.25f, -0.5f, 1 );
+
+		REQUIRE( area.transformed( matrix ) == Area( -8, -8, -1, -2 ) );
 	}
 }
 
