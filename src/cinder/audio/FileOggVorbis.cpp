@@ -27,6 +27,7 @@
 
 #include "vorbis/vorbisenc.h"
 
+#include <limits>
 #include <sstream>
 
 using namespace std;
@@ -158,10 +159,10 @@ int SourceFileOggVorbis::seekFn( void *datasource, ogg_int64_t offset, int whenc
 
 	switch( whence ) {
 		case SEEK_SET:
-			sourceFile->mStream->seekAbsolute( (off_t)offset );
+			sourceFile->mStream->seekAbsolute( static_cast<StreamOffset>( offset ) );
 			break;
 		case SEEK_CUR:
-			sourceFile->mStream->seekRelative( (off_t)offset );
+			sourceFile->mStream->seekRelative( static_cast<StreamOffset>( offset ) );
 			break;
 		case SEEK_END:
 			sourceFile->mStream->seekAbsolute( sourceFile->mStream->size() );
@@ -185,7 +186,10 @@ long SourceFileOggVorbis::tellFn( void *datasource )
 {
 	auto sourceFile = (SourceFileOggVorbis *)datasource;
 	
-	return static_cast<long>( sourceFile->mStream->tell() );
+	StreamOffset pos = sourceFile->mStream->tell();
+	if( pos < 0 || pos > std::numeric_limits<long>::max() )
+		return -1;
+	return static_cast<long>( pos );
 }
 
 // ----------------------------------------------------------------------------------------------------

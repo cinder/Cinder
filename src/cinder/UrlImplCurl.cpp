@@ -154,7 +154,7 @@ bool IStreamUrlImplCurl::isEof() const
 	return ( mBufferedBytes - mBufferOffset == 0 ) && ( ! still_running );
 }
 
-void IStreamUrlImplCurl::seekRelative( off_t relativeOffset )
+void IStreamUrlImplCurl::seekRelative( StreamOffset relativeOffset )
 {
 	// if this move stays inside the current buffer, we're good
 	if( ( mBufferOffset + relativeOffset >= 0 ) && ( mBufferOffset + relativeOffset < mBufferedBytes ) ) {
@@ -169,17 +169,17 @@ void IStreamUrlImplCurl::seekRelative( off_t relativeOffset )
 	}
 }
 
-void IStreamUrlImplCurl::seekAbsolute( off_t absoluteOffset )
+void IStreamUrlImplCurl::seekAbsolute( StreamOffset absoluteOffset )
 {
 	seekRelative( absoluteOffset - ( mBufferFileOffset + mBufferOffset ) );
 }
 
-off_t IStreamUrlImplCurl::tell() const
+StreamOffset IStreamUrlImplCurl::tell() const
 {
 	return mBufferFileOffset + mBufferOffset;
 }
 
-off_t IStreamUrlImplCurl::size() const
+StreamOffset IStreamUrlImplCurl::size() const
 {
 	if( ! mStartedRead )
 		fillBuffer( 1 );
@@ -191,7 +191,7 @@ off_t IStreamUrlImplCurl::size() const
 			double tempSize = 0;
 			CURLcode result = curl_easy_getinfo( mCurl, CURLINFO_CONTENT_LENGTH_DOWNLOAD, &tempSize );
 			if( ( result == CURLE_OK ) && ( tempSize > 0 ) ) {
-				mSize = (off_t)tempSize;
+				mSize = static_cast<StreamOffset>( tempSize );
 				mSizeCached = true;
 			}
 			else
@@ -201,7 +201,7 @@ off_t IStreamUrlImplCurl::size() const
 			double tempSize = 0;
 			CURLcode result = curl_easy_getinfo( mCurl, CURLINFO_SIZE_DOWNLOAD, &tempSize );
 			if( ( result == CURLE_OK ) && ( tempSize > 0 ) ) {
-				mSize = (off_t)tempSize;
+				mSize = static_cast<StreamOffset>( tempSize );
 				mSizeCached = true;
 			}
 			else
@@ -305,7 +305,7 @@ void IStreamUrlImplCurl::IORead( void *dest, size_t size )
 	fillBuffer( size );
 	
 	// check if theres data in the buffer - if not fillBuffer() either errored or EOF
-	if( bufferRemaining() < (off_t)size )
+	if( bufferRemaining() < static_cast<StreamOffset>( size ) )
 		throw StreamExc();
 
 	memcpy( dest, mBuffer + mBufferOffset, size );
@@ -316,7 +316,7 @@ size_t IStreamUrlImplCurl::readDataAvailable( void *dest, size_t maxSize )
 {
 	fillBuffer( maxSize );
 	
-	if( bufferRemaining() < (off_t)maxSize )
+	if( bufferRemaining() < static_cast<StreamOffset>( maxSize ) )
 		maxSize = bufferRemaining();
 		
 	memcpy( dest, mBuffer + mBufferOffset, maxSize );

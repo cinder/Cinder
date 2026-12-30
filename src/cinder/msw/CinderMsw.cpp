@@ -26,6 +26,7 @@
 #include "cinder/ip/Fill.h"
 #include "cinder/Exception.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace cinder { namespace msw {
@@ -113,7 +114,8 @@ ULONG STDMETHODCALLTYPE ComOStream::Release()
 HRESULT STDMETHODCALLTYPE ComOStream::Write( void const* pv, ULONG cb, ULONG* pcbWritten )
 {
 	mOStream->writeData( pv, cb );
-	*pcbWritten = cb;
+	if( pcbWritten )
+		*pcbWritten = cb;
     return S_OK;
 }
 
@@ -121,20 +123,21 @@ HRESULT STDMETHODCALLTYPE ComOStream::Seek( LARGE_INTEGER liDistanceToMove, DWOR
 { 
 	switch( dwOrigin ) {
 		case STREAM_SEEK_SET:
-			mOStream->seekAbsolute( (off_t)liDistanceToMove.QuadPart );
+			mOStream->seekAbsolute( static_cast<StreamOffset>( liDistanceToMove.QuadPart ) );
 		break;
 		case STREAM_SEEK_CUR:
-			mOStream->seekRelative( (off_t)liDistanceToMove.QuadPart );
+			mOStream->seekRelative( static_cast<StreamOffset>( liDistanceToMove.QuadPart ) );
 		break;
 		case STREAM_SEEK_END:
-			mOStream->seekAbsolute( (off_t)(-liDistanceToMove.QuadPart) );
+			mOStream->seekAbsolute( static_cast<StreamOffset>( liDistanceToMove.QuadPart ) );
 		break;
 		default:   
 			return STG_E_INVALIDFUNCTION;
 		break;
 	}
 
-	lpNewFilePointer->QuadPart = mOStream->tell();
+	if( lpNewFilePointer )
+		lpNewFilePointer->QuadPart = static_cast<ULONGLONG>( mOStream->tell() );
 
 	return S_OK;
 }
@@ -205,38 +208,34 @@ ULONG STDMETHODCALLTYPE ComIStream::Release()
 
 HRESULT STDMETHODCALLTYPE ComIStream::Read( void* pv, ULONG cb, ULONG* pcbRead )
 {
-	ULONG dataLeft = mIStream->size() - mIStream->tell();
-	if( dataLeft < cb ) {
-		mIStream->readData( pv, dataLeft );
-		*pcbRead = dataLeft;
-		return S_FALSE;
-	}
-	else {
-		mIStream->readData( pv, cb );
-		*pcbRead = cb;
-		return S_OK;
-	}
+	const StreamOffset remaining = std::max<StreamOffset>( 0, mIStream->size() - mIStream->tell() );
+	const ULONG toRead = static_cast<ULONG>( std::min<StreamOffset>( remaining, static_cast<StreamOffset>( cb ) ) );
+	if( toRead > 0 )
+		mIStream->readData( pv, toRead );
+	if( pcbRead )
+		*pcbRead = toRead;
+	return ( toRead < cb ) ? S_FALSE : S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE ComIStream::Seek( LARGE_INTEGER liDistanceToMove, DWORD dwOrigin, ULARGE_INTEGER* lpNewFilePointer )
 { 
 	switch( dwOrigin ) {
 	case STREAM_SEEK_SET:
-		mIStream->seekAbsolute( (off_t)liDistanceToMove.QuadPart );
+		mIStream->seekAbsolute( static_cast<StreamOffset>( liDistanceToMove.QuadPart ) );
 		break;
 	case STREAM_SEEK_CUR:
-		mIStream->seekRelative( (off_t)liDistanceToMove.QuadPart );
+		mIStream->seekRelative( static_cast<StreamOffset>( liDistanceToMove.QuadPart ) );
 		break;
 	case STREAM_SEEK_END:
-		mIStream->seekAbsolute( (off_t)( - liDistanceToMove.QuadPart ) );
+		mIStream->seekAbsolute( mIStream->size() + static_cast<StreamOffset>( liDistanceToMove.QuadPart ) );
 		break;
 	default:   
 		return STG_E_INVALIDFUNCTION;
 		break;
 	}
-	off_t pos = mIStream->tell();
+	StreamOffset pos = mIStream->tell();
 	if( lpNewFilePointer )
-		lpNewFilePointer->QuadPart = pos;
+		lpNewFilePointer->QuadPart = static_cast<ULONGLONG>( pos );
 
 	return S_OK;
 }

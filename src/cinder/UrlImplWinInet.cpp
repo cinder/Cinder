@@ -161,7 +161,7 @@ bool IStreamUrlImplWinInet::isEof() const
 	return ( mBufferedBytes - mBufferOffset == 0 ) && ( mIsFinished );
 }
 
-void IStreamUrlImplWinInet::seekRelative( off_t relativeOffset )
+void IStreamUrlImplWinInet::seekRelative( StreamOffset relativeOffset )
 {
 	// if this move stays inside the current buffer, we're good
 	if( ( mBufferOffset + relativeOffset >= 0 ) && ( mBufferOffset + relativeOffset < mBufferedBytes ) ) {
@@ -176,82 +176,88 @@ void IStreamUrlImplWinInet::seekRelative( off_t relativeOffset )
 	}
 }
 
-void IStreamUrlImplWinInet::seekAbsolute( off_t absoluteOffset )
+void IStreamUrlImplWinInet::seekAbsolute( StreamOffset absoluteOffset )
 {
 	seekRelative( absoluteOffset - ( mBufferFileOffset + mBufferOffset ) );
 }
 
-off_t IStreamUrlImplWinInet::tell() const
+StreamOffset IStreamUrlImplWinInet::tell() const
 {
 	return mBufferFileOffset + mBufferOffset;
 }
 
-off_t IStreamUrlImplWinInet::size() const
+StreamOffset IStreamUrlImplWinInet::size() const
 {
 	return 0; // we don't know the size
 }
 
-void IStreamUrlImplWinInet::fillBuffer( int wantBytes ) const
+void IStreamUrlImplWinInet::fillBuffer( size_t wantBytes ) const
 {
 	// we've already got all the data we need
-	if( bufferDataRemaining() > wantBytes )
+	const size_t remaining = static_cast<size_t>( bufferDataRemaining() );
+	if( remaining >= wantBytes )
 		return;
-	
+
+	size_t bytesNeeded = wantBytes - remaining;
+
 	// if we want more bytes than will fit in the rest of the buffer, let's make some room
-	if( wantBytes > (int)mBuffer.size() - mBufferedBytes ) {
-		memmove( mBuffer.data(), mBuffer.data() + mBufferOffset, mBufferedBytes - mBufferOffset );
-		mBufferedBytes -= mBufferOffset;
+	if( bytesNeeded > mBuffer.size() - static_cast<size_t>( mBufferedBytes ) ) {
+		memmove( mBuffer.data(), mBuffer.data() + mBufferOffset, remaining );
+		mBufferedBytes = static_cast<StreamOffset>( remaining );
 		mBufferFileOffset += mBufferOffset;
 		mBufferOffset = 0;
 	}
-	
+
 	// now if we've made all the room there is to make, and we still aren't big enough, reallocate
-	if( wantBytes > (int)mBuffer.size() - mBufferedBytes ) {
-		mBuffer.resize( mBufferedBytes + wantBytes );
+	if( bytesNeeded > mBuffer.size() - static_cast<size_t>( mBufferedBytes ) ) {
+		mBuffer.resize( static_cast<size_t>( mBufferedBytes ) + bytesNeeded );
 	}
-	
-	do {
+
+	while( bytesNeeded > 0 ) {
 		::DWORD bytesAvailable, bytesRead;
 		if( ! ::InternetQueryDataAvailable( mRequest.get(), &bytesAvailable, 0, 0 ) )
 			throw StreamExc();
-		
+
 		if( bytesAvailable == 0 ) {
 			mIsFinished = true;
 			break;
 		}
-		
-		::DWORD bytesToRead = std::min<int>( bytesAvailable, wantBytes );
+
+		::DWORD bytesToRead = static_cast<::DWORD>( std::min<size_t>( bytesAvailable, bytesNeeded ) );
 		if( ! ::InternetReadFile( mRequest.get(), mBuffer.data() + mBufferedBytes, bytesToRead, &bytesRead ) )
 			throw StreamExc();
+		if( bytesRead == 0 ) {
+			mIsFinished = true;
+			break;
+		}
 		mBufferedBytes += bytesRead;
-		wantBytes -= bytesRead;
-		if( wantBytes < 0 )
-			wantBytes = 0;
-	} while( wantBytes );
+		bytesNeeded -= std::min<size_t>( bytesNeeded, static_cast<size_t>( bytesRead ) );
+	}
 }
 
 void IStreamUrlImplWinInet::IORead( void *dest, size_t size )
 {
-	fillBuffer( static_cast<int>( size ) );
+	fillBuffer( size );
 
 	// check if theres data in the buffer - if not fillBuffer() either errored or EOF
-	if( bufferDataRemaining() < (off_t)size )
+	if( static_cast<size_t>( bufferDataRemaining() ) < size )
 		throw StreamExc();
 
 	memcpy( dest, mBuffer.data() + mBufferOffset, size );
-	mBufferOffset += static_cast<int>( size );
+	mBufferOffset += static_cast<StreamOffset>( size );
 }
 
 size_t IStreamUrlImplWinInet::readDataAvailable( void *dest, size_t maxSize )
 {
-	fillBuffer( static_cast<int>( maxSize ) );
+	fillBuffer( maxSize );
 
-	if( bufferDataRemaining() < (off_t)maxSize )
-		maxSize = bufferDataRemaining();
+	const size_t available = static_cast<size_t>( bufferDataRemaining() );
+	if( available < maxSize )
+		maxSize = available;
 
 	memcpy( dest, mBuffer.data() + mBufferOffset, maxSize );
 
-	mBufferOffset += static_cast<int>( maxSize );
+	mBufferOffset += static_cast<StreamOffset>( maxSize );
 	return maxSize;
 }
 
