@@ -14,6 +14,7 @@
 		AABB00031234567800CCDDEE /* CameraTest.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AABB00021234567800CCDDEE /* CameraTest.cpp */; };
 		AABB00051234567800CCDDEE /* GeomTangentsTest.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AABB00041234567800CCDDEE /* GeomTangentsTest.cpp */; };
 		AABB00091234567800CCDDEE /* StreamTest.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AABB00081234567800CCDDEE /* StreamTest.cpp */; };
+		38EF95F6CDCE3EB024F80AEC /* TimelineTest.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 304F8A6B11C94A896404E5C6 /* TimelineTest.cpp */; };
 		00C7BBC024120160001D5238 /* MediaTime.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 00C7BBBF24120160001D5238 /* MediaTime.cpp */; };
 		114CE0E91E2F03930002A384 /* ShaderPreprocessorTest.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 114CE0E71E2F03930002A384 /* ShaderPreprocessorTest.cpp */; };
 		114CE0EA1E2F03930002A384 /* Utilities.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 114CE0E81E2F03930002A384 /* Utilities.cpp */; };
@@ -64,6 +65,7 @@
 		AABB00021234567800CCDDEE /* CameraTest.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = CameraTest.cpp; sourceTree = "<group>"; };
 		AABB00041234567800CCDDEE /* GeomTangentsTest.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = GeomTangentsTest.cpp; sourceTree = "<group>"; };
 		AABB00081234567800CCDDEE /* StreamTest.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = StreamTest.cpp; sourceTree = "<group>"; };
+		304F8A6B11C94A896404E5C6 /* TimelineTest.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = TimelineTest.cpp; sourceTree = "<group>"; };
 		006D720219952D00008149E2 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		006D720319952D00008149E2 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
 		0091D8F80E81B9330029341E /* OpenGL.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = OpenGL.framework; path = /System/Library/Frameworks/OpenGL.framework; sourceTree = "<absolute>"; };
@@ -241,6 +243,7 @@
 				AABB00021234567800CCDDEE /* CameraTest.cpp */,
 				AABB00041234567800CCDDEE /* GeomTangentsTest.cpp */,
 				AABB00081234567800CCDDEE /* StreamTest.cpp */,
+				304F8A6B11C94A896404E5C6 /* TimelineTest.cpp */,
 				114CE0E81E2F03930002A384 /* Utilities.cpp */,
 			);
 			name = Source;
@@ -334,6 +337,7 @@
 				AABB00031234567800CCDDEE /* CameraTest.cpp in Sources */,
 				AABB00051234567800CCDDEE /* GeomTangentsTest.cpp in Sources */,
 				AABB00091234567800CCDDEE /* StreamTest.cpp in Sources */,
+				38EF95F6CDCE3EB024F80AEC /* TimelineTest.cpp in Sources */,
 				114CE0EA1E2F03930002A384 /* Utilities.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

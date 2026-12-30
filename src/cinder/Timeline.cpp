@@ -296,6 +296,11 @@ void Timeline::reset( bool unsetStarted )
 
 void Timeline::loopStart()
 {
+	// A loop advances from zero. Comparing with the previous loop's time
+	// would make stepTo() run later tweens backwards on the first frame.
+	if( mLoop && ! mPingPong )
+		mCurrentTime = 0;
+
 	reset( false );
 }
 
