@@ -92,6 +92,31 @@ TEST_CASE("PolyLine2f")
 			REQUIRE_FALSE( colinear );
 		}
 
+		SECTION( "Repeated extreme vertex" )
+		{
+			PolyLine2f p( { vec2( 2, 0 ), vec2( 0, 0 ), vec2( 0, 0 ), vec2( 0, 1 ), vec2( 2, 1 ) } );
+			bool colinear;
+			CHECK( p.isClockwise( &colinear ) );
+			CHECK_FALSE( colinear );
+			CHECK( p.reversed().isCounterclockwise( &colinear ) );
+			CHECK_FALSE( colinear );
+		}
+
+		SECTION( "Repeated closing vertex" )
+		{
+			PolyLine2f p( { vec2( 0, 0 ), vec2( 2, 0 ), vec2( 0, 1 ), vec2( 0, 0 ), vec2( 0, 0 ) } );
+			CHECK( p.isCounterclockwise() );
+		}
+
+		SECTION( "All vertices coincide" )
+		{
+			PolyLine2f p( vector<vec2>( 4, vec2( 1, 2 ) ) );
+			bool colinear;
+			CHECK_FALSE( p.isClockwise( &colinear ) );
+			CHECK( colinear );
+			CHECK_FALSE( p.isCounterclockwise() );
+		}
+
 		SECTION("Closed polygon")
 		{
 			vector<vec2> input({
