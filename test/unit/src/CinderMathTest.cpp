@@ -1,4 +1,5 @@
 #include "cinder/app/App.h"
+#include "cinder/Area.h"
 #include "cinder/CinderMath.h"
 
 #include "catch.hpp"
@@ -822,5 +823,71 @@ TEST_CASE( "CinderMath" )
 			}
 		}
 		REQUIRE( mismatches == 0 );
+	}
+}
+
+TEST_CASE( "Area" )
+{
+	SECTION( "intersects is symmetric and matches half-open pixel containment" )
+	{
+		Area a( 0, 0, 10, 10 );
+		Area rightAdj( 10, 0, 20, 10 );
+		Area bottomAdj( 0, 10, 10, 20 );
+		Area cornerAdj( 10, 10, 20, 20 );
+		Area overlap( 9, 9, 20, 20 );
+		Area emptyInside( 5, 5, 5, 10 );
+		Area emptyZero( 0, 0, 0, 0 );
+
+		REQUIRE_FALSE( a.intersects( rightAdj ) );
+		REQUIRE_FALSE( rightAdj.intersects( a ) );
+		REQUIRE_FALSE( a.intersects( bottomAdj ) );
+		REQUIRE_FALSE( bottomAdj.intersects( a ) );
+		REQUIRE_FALSE( a.intersects( cornerAdj ) );
+		REQUIRE_FALSE( cornerAdj.intersects( a ) );
+
+		REQUIRE( a.intersects( overlap ) );
+		REQUIRE( overlap.intersects( a ) );
+
+		REQUIRE_FALSE( a.intersects( emptyInside ) );
+		REQUIRE_FALSE( emptyInside.intersects( a ) );
+		REQUIRE_FALSE( emptyZero.intersects( emptyZero ) );
+
+		int mismatches = 0;
+		for( int32_t ax1 = -1; ax1 <= 2; ++ax1 )
+			for( int32_t ax2 = ax1; ax2 <= 2; ++ax2 )
+				for( int32_t ay1 = -1; ay1 <= 2; ++ay1 )
+					for( int32_t ay2 = ay1; ay2 <= 2; ++ay2 ) {
+						Area p( ax1, ay1, ax2, ay2 );
+						for( int32_t bx1 = -1; bx1 <= 2; ++bx1 )
+							for( int32_t bx2 = bx1; bx2 <= 2; ++bx2 )
+								for( int32_t by1 = -1; by1 <= 2; ++by1 )
+									for( int32_t by2 = by1; by2 <= 2; ++by2 ) {
+										Area q( bx1, by1, bx2, by2 );
+										bool common = false;
+										for( int32_t x = -1; x < 2 && ! common; ++x )
+											for( int32_t y = -1; y < 2 && ! common; ++y )
+												if( p.contains( ivec2( x, y ) ) && q.contains( ivec2( x, y ) ) )
+													common = true;
+										if( p.intersects( q ) != common || p.intersects( q ) != q.intersects( p ) )
+											++mismatches;
+									}
+					}
+		REQUIRE( mismatches == 0 );
+	}
+
+	SECTION( "proportionalFit handles zero-size inputs and avoids int32 overflow" )
+	{
+		Area dst( 10, 20, 110, 80 );
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 0, 0 ), dst, false, false ) == Area( 10, 20, 10, 20 ) );
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 0, 10 ), dst, true, false ) == Area( 60, 50, 60, 50 ) );
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 10, 0 ), dst, true, true ) == Area( 60, 50, 60, 50 ) );
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 100, 50 ), Area( 10, 20, 10, 80 ), true, true ) == Area( 10, 50, 10, 50 ) );
+
+		// Wide & tall large areas that previously overflowed 32-bit multiplication
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 50000, 50000 ), Area( 0, 0, 50000, 40000 ), false, false ) == Area( 0, 0, 40000, 40000 ) );
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 40000, 60000 ), Area( 0, 0, 50000, 60000 ), false, false ) == Area( 0, 0, 40000, 60000 ) );
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 60000, 40000 ), Area( 0, 0, 60000, 30000 ), true, false ) == Area( 7500, 0, 52500, 30000 ) );
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 40000, 60000 ), Area( 0, 0, 30000, 60000 ), true, false ) == Area( 0, 7500, 30000, 52500 ) );
+		REQUIRE( Area::proportionalFit( Area( 0, 0, 100, 50 ), dst, true, false ) == Area( 10, 25, 110, 75 ) );
 	}
 }

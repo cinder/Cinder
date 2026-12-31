@@ -117,7 +117,9 @@ bool Area::contains( const ivec2 &offset ) const
 
 bool Area::intersects( const Area &area ) const
 {
-	if( ( x1 >= area.x2 ) || ( x2 < area.x1 ) || ( y1 >= area.y2 ) || ( y2 < area.y1 ) )
+	if( ( x1 >= x2 ) || ( y1 >= y2 ) || ( area.x1 >= area.x2 ) || ( area.y1 >= area.y2 ) )
+		return false;
+	if( ( x1 >= area.x2 ) || ( x2 <= area.x1 ) || ( y1 >= area.y2 ) || ( y2 <= area.y1 ) )
 		return false;
 	else
 		return true;
@@ -155,27 +157,33 @@ bool Area::operator<( const Area &aArea ) const
 
 Area Area::proportionalFit( const Area &srcArea, const Area &dstArea, bool center, bool expand )
 {
-	int32_t resultWidth, resultHeight;
-	if( srcArea.getWidth() >= srcArea.getHeight() ) { // wider than tall
-		resultWidth = ( expand ) ? dstArea.getWidth() : std::min( dstArea.getWidth(), srcArea.getWidth() );
-		resultHeight = resultWidth * srcArea.getHeight() / srcArea.getWidth();
-		if( resultHeight > dstArea.getHeight() ) { // maximized proportional would be too tall
-			resultHeight = dstArea.getHeight();
-			resultWidth = resultHeight * srcArea.getWidth() / srcArea.getHeight();
+	const int32_t srcWidth = srcArea.getWidth();
+	const int32_t srcHeight = srcArea.getHeight();
+	const int32_t dstWidth = dstArea.getWidth();
+	const int32_t dstHeight = dstArea.getHeight();
+	int32_t resultWidth = 0, resultHeight = 0;
+	if( srcWidth > 0 && srcHeight > 0 && dstWidth > 0 && dstHeight > 0 ) {
+		if( srcWidth >= srcHeight ) { // wider than tall
+			resultWidth = ( expand ) ? dstWidth : std::min( dstWidth, srcWidth );
+			resultHeight = static_cast<int32_t>( static_cast<int64_t>( resultWidth ) * srcHeight / srcWidth );
+			if( resultHeight > dstHeight ) { // maximized proportional would be too tall
+				resultHeight = dstHeight;
+				resultWidth = static_cast<int32_t>( static_cast<int64_t>( resultHeight ) * srcWidth / srcHeight );
+			}
 		}
-	}
-	else { // taller than wide
-		resultHeight = ( expand ) ? dstArea.getHeight() : std::min( dstArea.getHeight(), srcArea.getHeight() );
-		resultWidth = resultHeight * srcArea.getWidth() / srcArea.getHeight();
-		if( resultWidth > dstArea.getWidth() ) { // maximized proportional would be too wide
-			resultWidth = dstArea.getWidth();
-			resultHeight = resultWidth * srcArea.getHeight() / srcArea.getWidth();
+		else { // taller than wide
+			resultHeight = ( expand ) ? dstHeight : std::min( dstHeight, srcHeight );
+			resultWidth = static_cast<int32_t>( static_cast<int64_t>( resultHeight ) * srcWidth / srcHeight );
+			if( resultWidth > dstWidth ) { // maximized proportional would be too wide
+				resultWidth = dstWidth;
+				resultHeight = static_cast<int32_t>( static_cast<int64_t>( resultWidth ) * srcHeight / srcWidth );
+			}
 		}
 	}
 
 	Area resultArea( 0, 0, resultWidth, resultHeight );
 	if ( center )
-		resultArea.offset( ivec2( ( dstArea.getWidth() - resultWidth ) / 2, ( dstArea.getHeight() - resultHeight ) / 2 ) );
+		resultArea.offset( ivec2( ( dstWidth - resultWidth ) / 2, ( dstHeight - resultHeight ) / 2 ) );
 	resultArea.offset( dstArea.getUL() );
 	return resultArea;
 }
