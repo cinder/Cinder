@@ -497,4 +497,109 @@ TEST_CASE( "CameraFrustum", "[Camera]" )
 			REQUIRE( fromMat.contains( eye + dir * ( cam.getFarClip()  * 1.1f ) ) == false );
 		}
 	}
+
+	SECTION( "Portal Frustum::set matches Frustum(cam) for Persp and Ortho" )
+	{
+		for( int i = 0; i < kIterations; ++i ) {
+			CameraPersp persp = makeRandomPersp( rng );
+			vec3 ntl, ntr, nbl, nbr;
+			persp.getNearClipCoordinates( &ntl, &ntr, &nbl, &nbr );
+
+			Frustumf fromCam( persp );
+			Frustumf fromPortal;
+			fromPortal.set( persp, ntl, ntr, nbl, nbr );
+			Frustumd fromPortalD;
+			fromPortalD.set( persp, dvec3( ntl ), dvec3( ntr ), dvec3( nbl ), dvec3( nbr ) );
+
+			for( int p = 0; p < 6; ++p ) {
+				auto section = static_cast<Frustumf::FrustumSection>( p );
+				const Planef &expected = fromCam.getPlane( section );
+				const Planef &actual   = fromPortal.getPlane( section );
+				REQUIRE( dot( expected.getNormal(), actual.getNormal() ) == Approx( 1.0f ).margin( 1e-4f ) );
+				REQUIRE( std::abs( expected.getDistance() - actual.getDistance() ) < 1e-3f * ( 1.0f + std::abs( expected.getDistance() ) ) );
+			}
+
+			vec3 ftl, ftr, fbl, fbr;
+			persp.getFarClipCoordinates( &ftl, &ftr, &fbl, &fbr );
+			vec3 farCenter = 0.25f * ( ftl + ftr + fbl + fbr );
+			vec3 nearCenter = 0.25f * ( ntl + ntr + nbl + nbr );
+			vec3 axis = normalize( farCenter - nearCenter );
+			float eps = 0.01f * ( persp.getFarClip() - persp.getNearClip() );
+			REQUIRE( fromPortalD.contains( dvec3( farCenter - axis * eps ) ) == true );
+			REQUIRE( fromPortalD.contains( dvec3( farCenter + axis * eps ) ) == false );
+
+			CameraOrtho ortho = makeRandomOrtho( rng, /*unitAspect=*/true );
+			ortho.getNearClipCoordinates( &ntl, &ntr, &nbl, &nbr );
+			Frustumf orthoFromCam( ortho );
+			Frustumf orthoFromPortal;
+			orthoFromPortal.set( ortho, ntl, ntr, nbl, nbr );
+			for( int p = 0; p < 6; ++p ) {
+				auto section = static_cast<Frustumf::FrustumSection>( p );
+				const Planef &expected = orthoFromCam.getPlane( section );
+				const Planef &actual   = orthoFromPortal.getPlane( section );
+				REQUIRE( dot( expected.getNormal(), actual.getNormal() ) == Approx( 1.0f ).margin( 1e-4f ) );
+				REQUIRE( std::abs( expected.getDistance() - actual.getDistance() ) < 1e-3f * ( 1.0f + std::abs( expected.getDistance() ) ) );
+			}
+		}
+	}
+
+	SECTION( "Portal Frustum::set projects off-center sub-portals onto far clip plane" )
+	{
+		vec3 eye( 10.0f, 5.0f, 20.0f );
+		CameraPersp persp;
+		persp.setPerspective( 60.0f, 1.5f, 1.0f, 100.0f );
+		persp.lookAt( eye, eye + vec3( 0.0f, 0.0f, -10.0f ), vec3( 0.0f, 1.0f, 0.0f ) );
+
+		// Asymmetric portal at depth 5 in front of a non-origin camera.
+		vec3 ntl = eye + vec3( -1.0f,  1.5f, -5.0f );
+		vec3 ntr = eye + vec3(  2.0f,  1.5f, -5.0f );
+		vec3 nbl = eye + vec3( -1.0f, -0.5f, -5.0f );
+		vec3 nbr = eye + vec3(  2.0f, -0.5f, -5.0f );
+
+		Frustumf portal;
+		portal.set( persp, ntl, ntr, nbl, nbr );
+
+		vec3 portalCenter = 0.25f * ( ntl + ntr + nbl + nbr );
+		vec3 centerRay = portalCenter - eye;
+		REQUIRE( portal.contains( eye + centerRay * ( 4.9f / 5.0f ) ) == false );
+		REQUIRE( portal.contains( eye + centerRay * ( 5.1f / 5.0f ) ) == true );
+		REQUIRE( portal.contains( eye + centerRay * ( 99.0f / 5.0f ) ) == true );
+		REQUIRE( portal.contains( eye + centerRay * ( 101.0f / 5.0f ) ) == false );
+		// At depth 50 (10x portal depth), x spans [eye.x - 10, eye.x + 20] and y spans [eye.y - 5, eye.y + 15].
+		REQUIRE( portal.contains( eye + vec3( -9.5f,  0.0f, -50.0f ) ) == true );
+		REQUIRE( portal.contains( eye + vec3( -10.5f, 0.0f, -50.0f ) ) == false );
+		REQUIRE( portal.contains( eye + vec3(  19.5f, 0.0f, -50.0f ) ) == true );
+		REQUIRE( portal.contains( eye + vec3(  20.5f, 0.0f, -50.0f ) ) == false );
+		REQUIRE( std::abs( portal.getPlane( Frustumf::FAR ).distance( eye + vec3( 0.0f, 0.0f, -100.0f ) ) ) < 1e-3f );
+
+		// Orthographic sub-portal extrudes parallel to viewDirection without perspective scaling.
+		CameraOrtho ortho( -20.0f, 20.0f, -20.0f, 20.0f, 1.0f, 100.0f );
+		ortho.lookAt( eye, eye + vec3( 0.0f, 0.0f, -10.0f ), vec3( 0.0f, 1.0f, 0.0f ) );
+		Frustumf orthoPortal;
+		orthoPortal.set( ortho, ntl, ntr, nbl, nbr );
+		REQUIRE( orthoPortal.contains( eye + vec3( 0.5f, 0.5f, -50.0f ) ) == true );
+		REQUIRE( orthoPortal.contains( eye + vec3( 0.5f, 0.5f, -99.0f ) ) == true );
+		REQUIRE( orthoPortal.contains( eye + vec3( 0.5f, 0.5f, -101.0f ) ) == false );
+		REQUIRE( orthoPortal.contains( eye + vec3( 2.5f, 0.5f, -50.0f ) ) == false );
+		REQUIRE( orthoPortal.contains( eye + vec3( -1.5f, 0.5f, -50.0f ) ) == false );
+
+		// Stereo eyes project from getEyePointShifted() and match Frustum(stereoCam).
+		CameraStereo stereo = makeRandomStereo( rng );
+		for( bool left : { true, false } ) {
+			if( left ) stereo.enableStereoLeft();
+			else       stereo.enableStereoRight();
+			vec3 sntl, sntr, snbl, snbr;
+			stereo.getNearClipCoordinates( &sntl, &sntr, &snbl, &snbr );
+			Frustumf stereoFromCam( stereo );
+			Frustumf stereoFromPortal;
+			stereoFromPortal.set( stereo, sntl, sntr, snbl, snbr );
+			for( int p = 0; p < 6; ++p ) {
+				auto section = static_cast<Frustumf::FrustumSection>( p );
+				const Planef &expected = stereoFromCam.getPlane( section );
+				const Planef &actual   = stereoFromPortal.getPlane( section );
+				REQUIRE( dot( expected.getNormal(), actual.getNormal() ) == Approx( 1.0f ).margin( 1e-4f ) );
+				REQUIRE( std::abs( expected.getDistance() - actual.getDistance() ) < 1e-3f * ( 1.0f + std::abs( expected.getDistance() ) ) );
+			}
+		}
+	}
 }

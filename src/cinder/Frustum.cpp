@@ -73,13 +73,27 @@ template<typename T>
 void FrustumT<T>::set( const Camera &cam, const Vec3T &ntl, const Vec3T &ntr, const Vec3T &nbl, const Vec3T &nbr )
 {
 	Vec3T eye = Vec3T( cam.getEyePoint() );
-	T farClip = cam.getFarClip();
+	if( const auto *stereo = dynamic_cast<const CameraStereo *>( &cam ) )
+		eye = Vec3T( stereo->getEyePointShifted() );
+	Vec3T viewDir = normalize( Vec3T( cam.getViewDirection() ) );
+	T farClip = static_cast<T>( cam.getFarClip() );
 
-	Vec3T ftl = normalize( ntl - eye ) * farClip;
-	Vec3T ftr = normalize( ntr - eye ) * farClip;
-	Vec3T fbl = normalize( nbl - eye ) * farClip;
-	Vec3T fbr = normalize( nbr - eye ) * farClip;
-	
+	auto projectToFarPlane = [&]( const Vec3T &corner ) -> Vec3T {
+		Vec3T offset = corner - eye;
+		T depth = dot( offset, viewDir );
+		if( cam.isPersp() ) {
+			if( depth > T( 0 ) )
+				return eye + offset * ( farClip / depth );
+			return eye + normalize( offset ) * farClip;
+		}
+		return corner + viewDir * ( farClip - depth );
+	};
+
+	Vec3T ftl = projectToFarPlane( ntl );
+	Vec3T ftr = projectToFarPlane( ntr );
+	Vec3T fbl = projectToFarPlane( nbl );
+	Vec3T fbr = projectToFarPlane( nbr );
+
 	set( ntl, ntr, nbl, nbr, ftl, ftr, fbl, fbr );
 }
 	
