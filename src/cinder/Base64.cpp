@@ -35,11 +35,11 @@ typedef struct {
 } base64_decodestate;
 
 int base64_decode_value( char value_in ) {
-	static const char decoding[] = {62,static_cast<char>(-1),static_cast<char>(-1),static_cast<char>(-1),63,52,53,54,55,56,57,58,59,60,61,static_cast<char>(-1),static_cast<char>(-1),static_cast<char>(-1),static_cast<char>(-2),static_cast<char>(-1),static_cast<char>(-1),static_cast<char>(-1),0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,static_cast<char>(-1),static_cast<char>(-1),static_cast<char>(-1),static_cast<char>(-1),static_cast<char>(-1),static_cast<char>(-1),26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51};
-	static const char decoding_size = sizeof(decoding);
-	value_in -= 43;
-	if (value_in < 0 || value_in > decoding_size) return -1;
-	return decoding[(int)value_in];
+	static const signed char decoding[] = {62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,-1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,-1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51};
+	static const int decoding_size = static_cast<int>( sizeof(decoding) );
+	int index = static_cast<unsigned char>( value_in ) - 43;
+	if (index < 0 || index >= decoding_size) return -1;
+	return decoding[index];
 }
 
 void base64_init_decodestate( base64_decodestate* state_in )
@@ -52,7 +52,7 @@ ptrdiff_t base64_decode_block( const char* code_in, const size_t length_in, char
 {
 	const char* codechar = code_in;
 	char* plainchar = plaintext_out;
-	char fragment;
+	int fragment;
 	
 	*plainchar = state_in->plainchar;
 	
@@ -68,9 +68,10 @@ ptrdiff_t base64_decode_block( const char* code_in, const size_t length_in, char
 					state_in->plainchar = 0;
 					return plainchar - plaintext_out;
 				}
-				fragment = (char)base64_decode_value(*codechar++);
+				fragment = base64_decode_value(*codechar++);
 			} while (fragment < 0);
 			*plainchar    = (fragment & 0x03f) << 2;
+			[[fallthrough]];
 	case step_b:
 			do {
 				if (codechar == code_in+length_in)
@@ -79,10 +80,11 @@ ptrdiff_t base64_decode_block( const char* code_in, const size_t length_in, char
 					state_in->plainchar = *plainchar;
 					return plainchar - plaintext_out;
 				}
-				fragment = (char)base64_decode_value(*codechar++);
+				fragment = base64_decode_value(*codechar++);
 			} while (fragment < 0);
 			*plainchar++ |= (fragment & 0x030) >> 4;
 			*plainchar    = (fragment & 0x00f) << 4;
+			[[fallthrough]];
 	case step_c:
 			do {
 				if (codechar == code_in+length_in)
@@ -91,10 +93,11 @@ ptrdiff_t base64_decode_block( const char* code_in, const size_t length_in, char
 					state_in->plainchar = *plainchar;
 					return plainchar - plaintext_out;
 				}
-				fragment = (char)base64_decode_value(*codechar++);
+				fragment = base64_decode_value(*codechar++);
 			} while (fragment < 0);
 			*plainchar++ |= (fragment & 0x03c) >> 2;
 			*plainchar    = (fragment & 0x003) << 6;
+			[[fallthrough]];
 	case step_d:
 			do {
 				if (codechar == code_in+length_in)
@@ -103,7 +106,7 @@ ptrdiff_t base64_decode_block( const char* code_in, const size_t length_in, char
 					state_in->plainchar = *plainchar;
 					return plainchar - plaintext_out;
 				}
-				fragment = (char)base64_decode_value(*codechar++);
+				fragment = base64_decode_value(*codechar++);
 			} while (fragment < 0);
 			*plainchar++   |= (fragment & 0x03f);
 		}
@@ -161,6 +164,7 @@ ptrdiff_t base64_encode_block(const char* plaintext_in, size_t length_in, char* 
 			result = (fragment & 0x0fc) >> 2;
 			*codechar++ = base64_encode_value(result);
 			result = (fragment & 0x003) << 4;
+			[[fallthrough]];
 	case step_B:
 			if (plainchar == plaintextend)
 			{
@@ -172,6 +176,7 @@ ptrdiff_t base64_encode_block(const char* plaintext_in, size_t length_in, char* 
 			result |= (fragment & 0x0f0) >> 4;
 			*codechar++ = base64_encode_value(result);
 			result = (fragment & 0x00f) << 2;
+			[[fallthrough]];
 	case step_C:
 			if (plainchar == plaintextend)
 			{
@@ -265,14 +270,15 @@ Buffer fromBase64( const Buffer &input )
 
 Buffer fromBase64( const void *input, size_t inputSize )
 {
-	size_t outputSize = inputSize / 4 * 3;
+	if( ! input || inputSize == 0 )
+		return Buffer( 0 );
+
+	size_t outputSize = ( inputSize / 4 ) * 3 + ( inputSize % 4 );
 	Buffer result( outputSize );
-	if( inputSize >= 4 ) {
-		base64_decodestate decs;
-		base64_init_decodestate( &decs );
-		ptrdiff_t actualSize = base64_decode_block( reinterpret_cast<const char*>(input), inputSize, (char*)result.getData(), &decs );
-		result.setSize( actualSize );
-	}
+	base64_decodestate decs;
+	base64_init_decodestate( &decs );
+	ptrdiff_t actualSize = base64_decode_block( reinterpret_cast<const char*>(input), inputSize, (char*)result.getData(), &decs );
+	result.setSize( actualSize );
 	return result;
 }
 
