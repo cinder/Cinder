@@ -4,6 +4,8 @@
 #include "cinder/app/App.h"
 #include "cinder/MediaTime.h"
 
+#include <limits>
+
 using namespace std;
 using namespace ci;
 
@@ -166,5 +168,152 @@ TEST_CASE( "MediaTime" )
 			REQUIRE( oneOverTwo.as( 4, 1 ).base == 4 );
 			REQUIRE( oneOverTwo.as( 4, 1 ).epoch == 1 );
 		}
+	}
+
+	SECTION( "Negative Base Normalization" )
+	{
+		MediaTime zero( 0 );
+
+		MediaTime negBase( 1, -2 );
+		REQUIRE( negBase.getBase() == 2 );
+		REQUIRE( negBase.getValue() == -1 );
+		REQUIRE( negBase < zero );
+		REQUIRE( ! ( negBase > zero ) );
+		REQUIRE( negBase <= zero );
+		REQUIRE( ! ( negBase >= zero ) );
+
+		MediaTime bothNeg( -3, -4 );
+		REQUIRE( bothNeg.getBase() == 4 );
+		REQUIRE( bothNeg.getValue() == 3 );
+		REQUIRE( bothNeg > zero );
+
+		MediaTime zeroNegBase( 0, -2 );
+		REQUIRE( zeroNegBase.getBase() == 2 );
+		REQUIRE( zeroNegBase.getValue() == 0 );
+		REQUIRE( zeroNegBase == zero );
+	}
+
+	SECTION( "Negative Division" )
+	{
+		MediaTime zero( 0 );
+		MediaTime oneOverOne( 1, 1 );
+		MediaTime oneOverTwo( 1, 2 );
+		MediaTime twoOverOne( 2, 1 );
+		MediaTime oneOverTwoBigBase( 500000, 1000000 );
+		MediaTime oneOverFourBigBase( 500000, 2000000 );
+
+		auto divSmallNeg = oneOverTwo / MediaTime( -1, 2 );
+		REQUIRE( divSmallNeg.getBase() > 0 );
+		REQUIRE( divSmallNeg == MediaTime( -1, 1 ) );
+		REQUIRE( divSmallNeg < zero );
+		REQUIRE( ! ( divSmallNeg > zero ) );
+		REQUIRE( divSmallNeg <= zero );
+		REQUIRE( ! ( divSmallNeg >= zero ) );
+
+		auto divNegByNeg = MediaTime( -1, 2 ) / MediaTime( -1, 4 );
+		REQUIRE( divNegByNeg.getBase() > 0 );
+		REQUIRE( divNegByNeg == twoOverOne );
+		REQUIRE( divNegByNeg > zero );
+
+		auto divByNegInt = oneOverTwo / -2;
+		REQUIRE( divByNegInt.getBase() > 0 );
+		REQUIRE( divByNegInt == MediaTime( -1, 4 ) );
+		REQUIRE( divByNegInt < zero );
+
+		auto negDivTemp = oneOverTwo;
+		negDivTemp /= MediaTime( -1, 2 );
+		REQUIRE( negDivTemp.getBase() > 0 );
+		REQUIRE( negDivTemp == MediaTime( -1, 1 ) );
+		REQUIRE( negDivTemp < zero );
+
+		auto divBigNeg = oneOverTwoBigBase / ( -oneOverFourBigBase );
+		REQUIRE( divBigNeg.getBase() == MediaTime::DEFAULT_TIME_BASE );
+		REQUIRE( divBigNeg.getSeconds() == Approx( -2.0 ) );
+		REQUIRE( divBigNeg < zero );
+
+		auto divBeyondDefaultNeg = oneOverOne / MediaTime( -2000000, 1 );
+		REQUIRE( divBeyondDefaultNeg.getBase() == MediaTime::DEFAULT_TIME_BASE );
+		REQUIRE( divBeyondDefaultNeg <= zero );
+
+		auto divWrapNeg = MediaTime( 1, 1000 ) / MediaTime( -3000000, 1 );
+		REQUIRE( divWrapNeg.getBase() == MediaTime::DEFAULT_TIME_BASE );
+		REQUIRE( divWrapNeg <= zero );
+		REQUIRE( ! ( divWrapNeg > zero ) );
+
+		auto divExactNegBound = oneOverOne / MediaTime( -MediaTime::DEFAULT_TIME_BASE, 1 );
+		REQUIRE( divExactNegBound.getBase() == MediaTime::DEFAULT_TIME_BASE );
+		REQUIRE( divExactNegBound.getValue() == -1 );
+		REQUIRE( divExactNegBound < zero );
+
+		auto divMinInt64 = MediaTime( 1, 1000 ) / MediaTime( numeric_limits<int64_t>::min(), 1 );
+		REQUIRE( divMinInt64.getBase() == MediaTime::DEFAULT_TIME_BASE );
+		REQUIRE( divMinInt64 == zero );
+
+		auto divMaxInt64 = MediaTime( 1, 1000 ) / MediaTime( numeric_limits<int64_t>::max(), 1 );
+		REQUIRE( divMaxInt64.getBase() == MediaTime::DEFAULT_TIME_BASE );
+		REQUIRE( divMaxInt64 == zero );
+	}
+
+	SECTION( "Simplify Negative Values" )
+	{
+		MediaTime zero( 0 );
+
+		struct SimplifyCase {
+			int64_t value;
+			int32_t base;
+			int64_t expectedValue;
+			int32_t expectedBase;
+		};
+		const SimplifyCase negCases[] = {
+			{ -1, 2, -1, 2 },
+			{ -2, 4, -1, 2 },
+			{ -6, 4, -3, 2 },
+			{ -4, 6, -2, 3 },
+			{ -3, 6, -1, 2 },
+		};
+		for( const auto &tc : negCases ) {
+			MediaTime orig( tc.value, tc.base, 2 );
+			MediaTime mt = orig;
+			mt.simplify();
+			REQUIRE( mt.getBase() > 0 );
+			REQUIRE( mt.getValue() == tc.expectedValue );
+			REQUIRE( mt.getBase() == tc.expectedBase );
+			REQUIRE( mt.getEpoch() == 2 );
+			REQUIRE( mt == orig );
+			REQUIRE( mt < MediaTime( 0, 1, 2 ) );
+			REQUIRE( ! ( mt > MediaTime( 0, 1, 2 ) ) );
+			REQUIRE( mt <= MediaTime( 0, 1, 2 ) );
+			REQUIRE( ! ( mt >= MediaTime( 0, 1, 2 ) ) );
+
+			mt.simplify();
+			REQUIRE( mt.getBase() > 0 );
+			REQUIRE( mt.getValue() == tc.expectedValue );
+			REQUIRE( mt.getBase() == tc.expectedBase );
+
+			auto sum = mt + MediaTime( 1, 3, 2 );
+			REQUIRE( sum.getBase() > 0 );
+			REQUIRE( sum == MediaTime( tc.expectedValue * 3 + tc.expectedBase, tc.expectedBase * 3, 2 ) );
+
+			auto diff = mt - MediaTime( 1, 3, 2 );
+			REQUIRE( diff.getBase() > 0 );
+			REQUIRE( diff == MediaTime( tc.expectedValue * 3 - tc.expectedBase, tc.expectedBase * 3, 2 ) );
+		}
+
+		MediaTime minEven( numeric_limits<int64_t>::min(), 2 );
+		minEven.simplify();
+		REQUIRE( minEven.getBase() == 1 );
+		REQUIRE( minEven.getValue() == numeric_limits<int64_t>::min() / 2 );
+		REQUIRE( minEven < zero );
+	}
+
+	SECTION( "Simplify INT64_MIN Coprime" )
+	{
+		MediaTime minCoprime( numeric_limits<int64_t>::min(), 5 );
+		minCoprime.simplify();
+		REQUIRE( minCoprime.getBase() == 5 );
+		REQUIRE( minCoprime.getValue() == numeric_limits<int64_t>::min() );
+		minCoprime.simplify();
+		REQUIRE( minCoprime.getBase() == 5 );
+		REQUIRE( minCoprime.getValue() == numeric_limits<int64_t>::min() );
 	}
 }
