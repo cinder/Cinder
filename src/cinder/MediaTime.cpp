@@ -24,6 +24,7 @@
 #include "cinder/CinderAssert.h"
 #include <algorithm>
 #include <iostream>
+#include <limits>
 
 namespace cinder {
 
@@ -33,11 +34,13 @@ const int64_t MediaTime::MAX_TIME_BASE;
 MediaTime::MediaTime( int64_t value, int32_t base, int64_t epoch )
 	: value( value ), base( base ), epoch( epoch )
 {
-	if( base < 0 ) {
-		value = -value;
-		base = -base;
+	if( this->base < 0 ) {
+		CI_ASSERT( this->base > std::numeric_limits<int32_t>::min() );
+		CI_ASSERT( this->value > std::numeric_limits<int64_t>::min() );
+		this->value = -this->value;
+		this->base = -this->base;
 	}
-	CI_ASSERT( base > 0 );
+	CI_ASSERT( this->base > 0 );
 }
 
 void MediaTime::setBase( int32_t newBase )
@@ -61,6 +64,8 @@ void MediaTime::simplify()
 		u = v;
 		v = r;
 	}
+	if( u < 0 )
+		u = -u;
 	value /= u;
 	base /= (int32_t)u;
 }
