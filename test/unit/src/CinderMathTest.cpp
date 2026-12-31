@@ -1,4 +1,5 @@
 #include "cinder/app/App.h"
+#include "cinder/BandedMatrix.h"
 #include "cinder/CinderMath.h"
 
 #include "catch.hpp"
@@ -822,5 +823,53 @@ TEST_CASE( "CinderMath" )
 			}
 		}
 		REQUIRE( mismatches == 0 );
+	}
+
+	SECTION( "BandedMatrix: self-assignment preserves entries" )
+	{
+		BandedMatrixd m( 4, 1, 2 );
+		m( 0, 0 ) = 1.5;
+		m( 1, 1 ) = 2.5;
+		m( 2, 2 ) = 3.5;
+		m( 3, 3 ) = 4.5;
+		m( 1, 0 ) = -1.25;
+		m( 2, 1 ) = -2.25;
+		m( 0, 1 ) = 5.5;
+		m( 0, 2 ) = 6.5;
+		m( 1, 3 ) = 7.5;
+
+		BandedMatrixd &self = m;
+		m = self;
+
+		REQUIRE( m.getSize() == 4 );
+		REQUIRE( m.getLBands() == 1 );
+		REQUIRE( m.getUBands() == 2 );
+		REQUIRE( m( 0, 0 ) == 1.5 );
+		REQUIRE( m( 1, 1 ) == 2.5 );
+		REQUIRE( m( 2, 2 ) == 3.5 );
+		REQUIRE( m( 3, 3 ) == 4.5 );
+		REQUIRE( m( 1, 0 ) == -1.25 );
+		REQUIRE( m( 2, 1 ) == -2.25 );
+		REQUIRE( m( 0, 1 ) == 5.5 );
+		REQUIRE( m( 0, 2 ) == 6.5 );
+		REQUIRE( m( 1, 3 ) == 7.5 );
+	}
+
+	SECTION( "BandedMatrix: out-of-band writes do not corrupt subsequent reads" )
+	{
+		BandedMatrixd a( 4, 1, 1 );
+		BandedMatrixd b( 4, 1, 1 );
+		a( 0, 3 ) = 42.0; // out of upper band
+
+		REQUIRE( a( 3, 0 ) == 0.0 );
+		REQUIRE( b( 0, 3 ) == 0.0 );
+		REQUIRE( static_cast<const BandedMatrixd &>( a )( 0, 3 ) == 0.0 );
+
+		BandedMatrixf af( 4, 1, 1 );
+		BandedMatrixf bf( 4, 1, 1 );
+		af( 3, 0 ) = -17.0f; // out of lower band
+
+		REQUIRE( af( 0, 3 ) == 0.0f );
+		REQUIRE( bf( 3, 0 ) == 0.0f );
 	}
 }

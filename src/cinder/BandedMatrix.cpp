@@ -50,6 +50,9 @@ BandedMatrix<T>::BandedMatrix( int iSize, int iLBands, int iUBands )
 template<typename T>
 BandedMatrix<T>::BandedMatrix( const BandedMatrix& rkM )
 {
+	m_iSize = 0;
+	m_iLBands = 0;
+	m_iUBands = 0;
 	m_afDBand = 0;
 	m_aafLBand = 0;
 	m_aafUBand = 0;
@@ -65,6 +68,9 @@ BandedMatrix<T>::~BandedMatrix()
 template<typename T>
 BandedMatrix<T>& BandedMatrix<T>::operator=( const BandedMatrix& rkM)
 {
+	if( this == &rkM ) {
+		return *this;
+	}
 	deallocate();
 	m_iSize = rkM.m_iSize;
 	m_iLBands = rkM.m_iLBands;
@@ -202,7 +208,8 @@ T& BandedMatrix<T>::operator()( int iRow, int iCol )
         return m_afDBand[iRow];
     }
 
-    static T s_fDummy = (T)0.0;
+    static thread_local T s_fDummy = (T)0.0;
+    s_fDummy = (T)0.0;
     return s_fDummy;
 }
 
@@ -319,6 +326,7 @@ template<typename T>
 void BandedMatrix<T>::deallocate()
 {
     delete [] m_afDBand;
+    m_afDBand = 0;
 
     int i;
 
