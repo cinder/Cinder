@@ -43,4 +43,114 @@ TEST_CASE("Base64")
 			}
 		}
 	}
+	SECTION("Invalid and out-of-range characters are ignored")
+	{
+		Buffer brace = fromBase64( "{{{{" );
+		REQUIRE( brace.getSize() == 0 );
+		REQUIRE( brace.getSize() <= brace.getAllocatedSize() );
+		REQUIRE( toString( brace ) == "" );
+
+		Buffer highBytes = fromBase64( std::string( 4, static_cast<char>( 0x80 ) ) );
+		REQUIRE( highBytes.getSize() == 0 );
+		REQUIRE( highBytes.getSize() <= highBytes.getAllocatedSize() );
+		REQUIRE( toString( highBytes ) == "" );
+
+		for( int c = 0; c < 256; ++c ) {
+			const bool isBase64 = ( c >= 'A' && c <= 'Z' )
+				|| ( c >= 'a' && c <= 'z' )
+				|| ( c >= '0' && c <= '9' )
+				|| c == '+' || c == '/';
+			if( isBase64 )
+				continue;
+
+			std::string invalid( 4, static_cast<char>( c ) );
+			Buffer b = fromBase64( invalid );
+			INFO( "byte value: " << c );
+			REQUIRE( b.getSize() == 0 );
+			REQUIRE( b.getSize() <= b.getAllocatedSize() );
+		}
+
+		REQUIRE( toString( fromBase64( "{Y{Q{={=" ) ) == "a" );
+		std::string mixedHigh = std::string( 1, static_cast<char>( 0x80 ) ) + "Y"
+			+ std::string( 1, static_cast<char>( 0xff ) ) + "W"
+			+ std::string( 1, static_cast<char>( 0x7b ) ) + "55";
+		REQUIRE( toString( fromBase64( mixedHigh ) ) == "any" );
+	}
+	SECTION("Unpadded and non-multiple-of-4 inputs decode within bounds")
+	{
+		struct Case {
+			const char *encoded;
+			std::string expected;
+		};
+		const Case cases[] = {
+			{ "A", "" },
+			{ "QQ", "A" },
+			{ "QUI", "AB" },
+			{ "QUJD", "ABC" },
+			{ "AAAAA", std::string( 3, '\0' ) },
+			{ "QUJDRA", "ABCD" },
+			{ "QUJDREV", "ABCDE" },
+		};
+
+		for( const auto &tc : cases ) {
+			Buffer b = fromBase64( std::string( tc.encoded ) );
+			INFO( "encoded: " << tc.encoded );
+			REQUIRE( b.getSize() <= b.getAllocatedSize() );
+			REQUIRE( b.getSize() == tc.expected.size() );
+			REQUIRE( toString( b ) == tc.expected );
+		}
+
+		// Strip '=' padding across lengths 0..32 with full 0x00..0xFF byte values
+		for( size_t len = 0; len <= 32; ++len ) {
+			std::string payload;
+			payload.reserve( len );
+			for( size_t i = 0; i < len; ++i )
+				payload.push_back( static_cast<char>( ( i * 37 + 13 ) & 0xff ) );
+
+			std::string encoded = toBase64( payload );
+			while( ! encoded.empty() && encoded.back() == '=' )
+				encoded.pop_back();
+
+			Buffer b = fromBase64( encoded );
+			REQUIRE( b.getSize() <= b.getAllocatedSize() );
+			REQUIRE( toString( b ) == payload );
+		}
+	}
+	SECTION("Binary, padded, and line-wrapped inputs")
+	{
+		std::string allBytes;
+		allBytes.reserve( 256 );
+		for( int i = 0; i < 256; ++i )
+			allBytes.push_back( static_cast<char>( i ) );
+
+		const int wraps[] = { 0, 4, 16, 64, 76 };
+		for( int wrap : wraps ) {
+			std::string encoded = toBase64( allBytes, wrap );
+			Buffer b = fromBase64( encoded );
+			REQUIRE( b.getSize() <= b.getAllocatedSize() );
+			REQUIRE( toString( b ) == allBytes );
+		}
+
+		REQUIRE( toString( fromBase64( "YW55\nIGNh\ncm5h\nbCBw\nbGVh\nc3Vy\nZQ==" ) ) == "any carnal pleasure" );
+		REQUIRE( toString( fromBase64( "YW55\r\nIGNh\r\ncm5h\r\nbCBw\r\nbGVh\r\nc3Vy\r\nZQ==" ) ) == "any carnal pleasure" );
+	}
+	SECTION("Empty and null inputs")
+	{
+		Buffer emptyStr = fromBase64( "" );
+		REQUIRE( emptyStr.getSize() == 0 );
+		REQUIRE( emptyStr.getSize() <= emptyStr.getAllocatedSize() );
+
+		Buffer nullZero = fromBase64( static_cast<const void *>( nullptr ), 0 );
+		REQUIRE( nullZero.getSize() == 0 );
+		REQUIRE( nullZero.getSize() <= nullZero.getAllocatedSize() );
+
+		Buffer nullNonZero = fromBase64( static_cast<const void *>( nullptr ), 8 );
+		REQUIRE( nullNonZero.getSize() == 0 );
+		REQUIRE( nullNonZero.getSize() <= nullNonZero.getAllocatedSize() );
+
+		Buffer emptyBufInput;
+		Buffer emptyBufOut = fromBase64( emptyBufInput );
+		REQUIRE( emptyBufOut.getSize() == 0 );
+		REQUIRE( emptyBufOut.getSize() <= emptyBufOut.getAllocatedSize() );
+	}
 }
